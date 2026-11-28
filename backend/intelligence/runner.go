@@ -137,22 +137,25 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 			if in.Enabled && (!prev.Enabled || nextRunAt == nil) {
 				t := now
 				nextRunAt = &t
-			} else if in.Enabled && interval < prev.IntervalSeconds && nextRunAt != nil {
-				// 缩短间隔时收敛下一次执行时间：优先基于原 last_run_at 锚点重算，已到期则立即执行。
+			} else if in.Enabled && interval != prev.IntervalSeconds && nextRunAt != nil {
 				newDur := time.Duration(interval) * time.Second
-				capNext := now.Add(newDur)
-				if nextRunAt.After(capNext) {
+				if prev.LastRunAt != nil {
+					// 间隔变化时基于最近一次运行锚点重算下一次执行时间；已到期则立即执行。
+					anchored := prev.LastRunAt.UTC().Add(newDur)
 					candidate := now
-					if prev.LastRunAt != nil {
-						anchored := prev.LastRunAt.UTC().Add(newDur)
-						if anchored.After(now) {
-							candidate = anchored
+					if anchored.After(now) {
+						candidate = anchored
+					}
+					if interval < prev.IntervalSeconds {
+						if capNext := now.Add(newDur); candidate.After(capNext) {
+							candidate = capNext
 						}
 					}
-					if candidate.After(capNext) {
-						candidate = capNext
-					}
 					nextRunAt = &candidate
+				} else if interval < prev.IntervalSeconds {
+					if capNext := now.Add(newDur); nextRunAt.After(capNext) {
+						nextRunAt = &capNext
+					}
 				}
 			}
 		} else if in.Enabled {
@@ -578,7 +581,8 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, sem chan stru
 		}
 
 		// 拿到槽位后再抢先推进 next_run_at，避免下个 Tick 重复拾取仍在执行中的慢任务。
-		if err := s.Configs.UpdateSchedule(cfg.ID, now, now.Add(interval)); err != nil {
+		preAdvancedNext := now.Add(interval)
+		if err := s.Configs.UpdateSchedule(cfg.ID, now, preAdvancedNext); err != nil {
 			<-sem
 			if s.Log != nil {
 				s.Log.Warn("advance probe schedule failed", "config_id", cfg.ID, "err", err)
@@ -595,9 +599,20 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, sem chan stru
 			if jobCtx.Err() != nil {
 				return
 			}
-			decision := ComputeNextSchedule(s.currentBackoffPolicy(), &cfg, res, execErr, finished, nil)
+			// 重新读取最新配置，避免在途探测结束时用旧间隔覆盖并发保存的新周期或禁用状态。
+			latestCfg, findErr := s.Configs.Find(cfg.TargetID, cfg.DetectorKey)
+			if findErr != nil || latestCfg == nil || !latestCfg.Enabled {
+				return
+			}
+			scheduleCfg := *latestCfg
+			if scheduleCfg.IntervalSeconds == cfg.IntervalSeconds &&
+				scheduleCfg.NextRunAt != nil &&
+				scheduleCfg.NextRunAt.UTC().Sub(preAdvancedNext.UTC()).Abs() < time.Second {
+				scheduleCfg.NextRunAt = cfg.NextRunAt
+			}
+			decision := ComputeNextSchedule(s.currentBackoffPolicy(), &scheduleCfg, res, execErr, finished, nil)
 			_ = s.Configs.UpdateScheduleWithBackoff(
-				cfg.ID,
+				scheduleCfg.ID,
 				finished,
 				decision.NextRunAt,
 				decision.ConsecutiveErrors,

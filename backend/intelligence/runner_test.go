@@ -620,3 +620,120 @@ func TestSaveTargetDetectorsShorteningIntervalPullsNextRunForward(t *testing.T) 
 		t.Fatalf("expected NextRunAt pulled forward after shortening interval to 60s, got %v", updated.NextRunAt)
 	}
 }
+
+type blockingStubLLM struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingStubLLM) Complete(ctx context.Context, _ llmclient.Request) (*llmclient.Response, error) {
+	b.once.Do(func() { close(b.started) })
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return &llmclient.Response{
+		Content:    "ok",
+		Complete:   true,
+		HTTPStatus: 200,
+		ErrorClass: llmclient.ErrorClassOK,
+	}, nil
+}
+
+func (b *blockingStubLLM) ListModels(_ context.Context, _ llmclient.Endpoint) ([]string, error) {
+	return []string{"gpt-6.2-sol"}, nil
+}
+
+func TestSaveTargetDetectorsScheduleAdjustmentsAndInFlightConfigReload(t *testing.T) {
+	db := openIntelTestDB(t)
+	cipher, _ := crypto.NewCipher("schedule-adjust-secret-32-bytes!!")
+	blocker := &blockingStubLLM{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	svc := NewService(db, cipher, nil, blocker, nil)
+	target, err := svc.CreateTarget(TargetInput{
+		Name: "schedule-target", SourceKind: storage.ProbeSourceDirect,
+		BaseURL: "https://sched.example.com", APIKey: "sk-sched-1", Protocol: storage.ProbeProtocolOpenAIChat, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("create target: %v", err)
+	}
+	if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{
+		{DetectorKey: DetectorKeyLiveness, Enabled: true, ModelName: "gpt-6.2-sol", IntervalSeconds: 300},
+	}); err != nil {
+		t.Fatalf("save initial detector: %v", err)
+	}
+	cfg, _ := svc.Configs.Find(target.ID, DetectorKeyLiveness)
+
+	// 1) 缩短间隔但原 NextRunAt 尚未超过 now+newDur 时，若距 LastRunAt 已超过新周期，必须立即到期。
+	now := time.Now().UTC()
+	if err := svc.Configs.UpdateSchedule(cfg.ID, now.Add(-210*time.Second), now.Add(90*time.Second)); err != nil {
+		t.Fatalf("seed overdue-after-shorten schedule: %v", err)
+	}
+	if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{
+		{DetectorKey: DetectorKeyLiveness, Enabled: true, ModelName: "gpt-6.2-sol", IntervalSeconds: 120},
+	}); err != nil {
+		t.Fatalf("shorten interval 300->120: %v", err)
+	}
+	shortened, _ := svc.Configs.Find(target.ID, DetectorKeyLiveness)
+	if shortened.NextRunAt == nil || shortened.NextRunAt.After(time.Now().UTC().Add(5*time.Second)) {
+		t.Fatalf("expected immediate run when last_run+120s is already past, got %v", shortened.NextRunAt)
+	}
+
+	// 2) 拉长间隔时（60s -> 3600s），NextRunAt 应基于 LastRunAt 向后推迟到 ~1 小时后。
+	if err := svc.Configs.UpdateSchedule(cfg.ID, now.Add(-20*time.Second), now.Add(40*time.Second)); err != nil {
+		t.Fatalf("seed short schedule: %v", err)
+	}
+	if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{
+		{DetectorKey: DetectorKeyLiveness, Enabled: true, ModelName: "gpt-6.2-sol", IntervalSeconds: 60},
+	}); err != nil {
+		t.Fatalf("set 60s interval: %v", err)
+	}
+	if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{
+		{DetectorKey: DetectorKeyLiveness, Enabled: true, ModelName: "gpt-6.2-sol", IntervalSeconds: 3600},
+	}); err != nil {
+		t.Fatalf("lengthen interval 60->3600: %v", err)
+	}
+	lengthened, _ := svc.Configs.Find(target.ID, DetectorKeyLiveness)
+	if lengthened.NextRunAt == nil || lengthened.NextRunAt.Before(time.Now().UTC().Add(3500*time.Second)) {
+		t.Fatalf("expected NextRunAt delayed ~3600s after lengthening interval, got %v", lengthened.NextRunAt)
+	}
+
+	// 3) 在途探测执行期间修改周期（60s -> 3600s），探测完成后必须按最新 3600s 排期，不能被旧 cfg 覆盖。
+	if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{
+		{DetectorKey: DetectorKeyLiveness, Enabled: true, ModelName: "gpt-6.2-sol", IntervalSeconds: 60},
+	}); err != nil {
+		t.Fatalf("reset 60s interval: %v", err)
+	}
+	if err := svc.Configs.UpdateSchedule(cfg.ID, now.Add(-2*time.Minute), now.Add(-time.Second)); err != nil {
+		t.Fatalf("seed due schedule: %v", err)
+	}
+	svc.Start(20*time.Millisecond, 1)
+	defer svc.Stop()
+	select {
+	case <-blocker.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight probe did not start")
+	}
+	if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{
+		{DetectorKey: DetectorKeyLiveness, Enabled: true, ModelName: "gpt-6.2-sol", IntervalSeconds: 3600},
+	}); err != nil {
+		t.Fatalf("update interval during in-flight probe: %v", err)
+	}
+	close(blocker.release)
+	svc.Stop()
+
+	afterFinish, err := svc.Configs.Find(target.ID, DetectorKeyLiveness)
+	if err != nil {
+		t.Fatalf("find config after in-flight completion: %v", err)
+	}
+	if afterFinish.IntervalSeconds != 3600 {
+		t.Fatalf("expected IntervalSeconds=3600, got %d", afterFinish.IntervalSeconds)
+	}
+	if afterFinish.NextRunAt == nil || afterFinish.NextRunAt.Before(time.Now().UTC().Add(3500*time.Second)) {
+		t.Fatalf("stale in-flight cfg overwrote NextRunAt after completion: %v", afterFinish.NextRunAt)
+	}
+}

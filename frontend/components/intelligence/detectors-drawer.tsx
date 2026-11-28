@@ -49,12 +49,33 @@ interface EditableDetector {
   enabled: boolean
   model_name: string
   reasoning_effort: string
-  interval_seconds: number
-  timeout_seconds: number
+  interval_seconds: string
+  timeout_seconds: string
   alert_enabled: boolean
-  alert_threshold: number
+  alert_threshold: string
   embed_visible: boolean
   params: Record<string, unknown>
+}
+
+function parseDetectorIntInput(
+  raw: string,
+  fallback: number,
+  min: number,
+  max?: number,
+  allowEmptyFallback = false,
+): number | null {
+  const trimmed = raw.trim()
+  if (trimmed === "") {
+    return allowEmptyFallback ? fallback : null
+  }
+  const n = Number(trimmed)
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < min) {
+    return null
+  }
+  if (max !== undefined && n > max) {
+    return null
+  }
+  return n
 }
 
 function parseParamsObject(raw?: string): Record<string, unknown> {
@@ -246,13 +267,16 @@ export function DetectorsDrawer({
             enabled: existing ? existing.enabled : false,
             model_name: existing?.model_name ?? "",
             reasoning_effort: existing?.reasoning_effort || "omit",
-            interval_seconds:
+            interval_seconds: String(
               existing?.interval_seconds || meta.default_interval_seconds,
-            timeout_seconds:
+            ),
+            timeout_seconds: String(
               existing?.timeout_seconds || meta.default_timeout_seconds,
+            ),
             alert_enabled: existing ? existing.alert_enabled : true,
-            alert_threshold:
+            alert_threshold: String(
               existing?.alert_threshold || meta.default_alert_threshold,
+            ),
             embed_visible: existing
               ? existing.embed_visible
               : meta.supports_embed,
@@ -422,6 +446,39 @@ export function DetectorsDrawer({
           }
         }
       }
+      const intervalSeconds = parseDetectorIntInput(
+        row.interval_seconds,
+        meta.default_interval_seconds,
+        60,
+        undefined,
+        !row.enabled,
+      )
+      if (intervalSeconds === null) {
+        toast.error(`「${meta.name}」执行周期须为不少于 60 的整数秒`)
+        return
+      }
+      const timeoutSeconds = parseDetectorIntInput(
+        row.timeout_seconds,
+        meta.default_timeout_seconds,
+        5,
+        undefined,
+        !row.enabled,
+      )
+      if (timeoutSeconds === null) {
+        toast.error(`「${meta.name}」单次超时须为不少于 5 的整数秒`)
+        return
+      }
+      const alertThreshold = parseDetectorIntInput(
+        row.alert_threshold,
+        meta.default_alert_threshold,
+        1,
+        20,
+        !row.enabled,
+      )
+      if (alertThreshold === null) {
+        toast.error(`「${meta.name}」连续异常次数须为 1~20 的整数`)
+        return
+      }
       items.push({
         detector_key: meta.key,
         enabled: row.enabled,
@@ -429,10 +486,10 @@ export function DetectorsDrawer({
         reasoning_effort: meta.supports_reasoning
           ? row.reasoning_effort || "omit"
           : "omit",
-        interval_seconds: Math.max(60, Number(row.interval_seconds || meta.default_interval_seconds)),
-        timeout_seconds: Math.max(5, Number(row.timeout_seconds || meta.default_timeout_seconds)),
+        interval_seconds: intervalSeconds,
+        timeout_seconds: timeoutSeconds,
         alert_enabled: row.alert_enabled,
-        alert_threshold: Math.max(1, Number(row.alert_threshold || meta.default_alert_threshold)),
+        alert_threshold: alertThreshold,
         params_json: serializeParams(meta, row.params),
         embed_visible: meta.supports_embed ? row.embed_visible : false,
       })
@@ -686,16 +743,16 @@ export function DetectorsDrawer({
                       <div className="min-w-0 space-y-1.5">
                         <Label className="text-xs">
                           执行周期（秒 · 当前{" "}
-                          {formatIntervalHuman(row.interval_seconds)}）
+                          {formatIntervalHuman(Number(row.interval_seconds))}）
                         </Label>
                         <Input
                           type="number"
                           min={60}
                           className="h-8 font-mono text-xs"
-                          value={String(row.interval_seconds)}
+                          value={row.interval_seconds}
                           onChange={(e) =>
                             updateRow(meta.key, {
-                              interval_seconds: Number(e.target.value || 60),
+                              interval_seconds: e.target.value,
                             })
                           }
                         />
@@ -707,10 +764,10 @@ export function DetectorsDrawer({
                           type="number"
                           min={5}
                           className="h-8 font-mono text-xs"
-                          value={String(row.timeout_seconds)}
+                          value={row.timeout_seconds}
                           onChange={(e) =>
                             updateRow(meta.key, {
-                              timeout_seconds: Number(e.target.value || 30),
+                              timeout_seconds: e.target.value,
                             })
                           }
                         />
@@ -735,10 +792,10 @@ export function DetectorsDrawer({
                         min={1}
                         max={20}
                         className="h-7 w-16 font-mono text-xs"
-                        value={String(row.alert_threshold)}
+                        value={row.alert_threshold}
                         onChange={(e) =>
                           updateRow(meta.key, {
-                            alert_threshold: Number(e.target.value || 1),
+                            alert_threshold: e.target.value,
                           })
                         }
                       />
