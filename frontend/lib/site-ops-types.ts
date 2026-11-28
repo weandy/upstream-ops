@@ -1009,3 +1009,268 @@ export interface SiteOpsAnalyticsGroupOption {
   platform: string
   reference_price: SiteOpsAnalyticsReferencePriceView | null
 }
+
+// ---------- 风控中心（/api/v1/admin/risk-control/*） ----------
+
+export type SiteOpsRiskControlMode = "off" | "observe" | "pre_block" | string
+export type SiteOpsRiskControlEngine = "openai" | "typesafe" | string
+export type SiteOpsRiskControlKeywordMode = "keyword_only" | "keyword_and_api" | "api_only" | string
+export type SiteOpsRiskControlModelFilterType = "all" | "include" | "exclude" | string
+export type SiteOpsRiskControlAPIKeyStatusValue = "unknown" | "ok" | "error" | "frozen" | string
+
+export interface SiteOpsRiskControlEngineMeta {
+  engine: SiteOpsRiskControlEngine
+  model: string
+  rules_version: string
+  skipped_images: number
+}
+
+export interface SiteOpsRiskControlAPIKeyStatus {
+  index: number
+  key_hash: string
+  masked: string
+  status: SiteOpsRiskControlAPIKeyStatusValue
+  failure_count: number
+  success_count: number
+  last_error: string
+  last_checked_at?: string
+  frozen_until?: string
+  last_latency_ms: number
+  last_http_status: number
+  last_tested: boolean
+  configured: boolean
+}
+
+export interface SiteOpsRiskControlAPIKeyLoad {
+  index: number
+  key_hash: string
+  masked: string
+  status: SiteOpsRiskControlAPIKeyStatusValue
+  active: number
+  total: number
+  success: number
+  errors: number
+  avg_latency_ms: number
+  last_latency_ms: number
+  last_http_status: number
+}
+
+export interface SiteOpsRiskControlStatus {
+  engine?: SiteOpsRiskControlEngine
+  enabled: boolean
+  risk_control_enabled: boolean
+  mode: SiteOpsRiskControlMode
+  worker_count: number
+  max_workers: number
+  active_workers: number
+  idle_workers: number
+  queue_size: number
+  queue_length: number
+  queue_usage_percent: number
+  enqueued: number
+  dropped: number
+  processed: number
+  errors: number
+  pre_block_active: number
+  pre_block_checked: number
+  pre_block_allowed: number
+  pre_block_blocked: number
+  pre_block_errors: number
+  pre_block_avg_latency_ms: number
+  pre_block_api_key_active: number
+  pre_block_api_key_available_count: number
+  pre_block_api_key_total_calls: number
+  pre_block_api_key_loads: SiteOpsRiskControlAPIKeyLoad[]
+  api_key_statuses: SiteOpsRiskControlAPIKeyStatus[]
+  flagged_hash_count: number
+  last_cleanup_at?: string
+  last_cleanup_deleted_hit: number
+  last_cleanup_deleted_non_hit: number
+  observed_at?: string
+}
+
+export interface SiteOpsRiskControlModelFilter {
+  type: SiteOpsRiskControlModelFilterType
+  models: string[]
+}
+
+export interface SiteOpsRiskControlConfig {
+  engine?: SiteOpsRiskControlEngine
+  engine_configs?: Record<string, SiteOpsRiskControlConfig>
+  enabled: boolean
+  mode: SiteOpsRiskControlMode
+  base_url: string
+  model: string
+  proxy_id: number | null
+  api_key_configured: boolean
+  api_key_masked: string
+  api_key_count: number
+  api_key_masks: string[]
+  api_key_statuses: SiteOpsRiskControlAPIKeyStatus[]
+  timeout_ms: number
+  sample_rate: number
+  all_groups: boolean
+  group_ids: number[]
+  record_non_hits: boolean
+  thresholds: Record<string, number>
+  worker_count: number
+  queue_size: number
+  block_status: number
+  block_message: string
+  email_on_hit: boolean
+  auto_ban_enabled: boolean
+  ban_threshold: number
+  violation_window_hours: number
+  retry_count: number
+  hit_retention_days: number
+  non_hit_retention_days: number
+  pre_hash_check_enabled: boolean
+  blocked_keywords: string[]
+  keyword_blocking_mode: SiteOpsRiskControlKeywordMode
+  model_filter: SiteOpsRiskControlModelFilter
+  cyber_policy_exclude_from_ban_count: boolean
+}
+
+export interface SiteOpsRiskControlUpdateEngineConfigInput {
+  base_url?: string
+  model?: string
+  proxy_id?: number
+  api_keys?: string[]
+  api_keys_mode?: "append" | "replace"
+  delete_api_key_hashes?: string[]
+  clear_api_key?: boolean
+  timeout_ms?: number
+  retry_count?: number
+  thresholds?: Record<string, number>
+}
+
+export interface SiteOpsRiskControlUpdateConfigInput {
+  engine?: SiteOpsRiskControlEngine
+  engine_configs?: Record<string, SiteOpsRiskControlUpdateEngineConfigInput>
+  enabled?: boolean
+  mode?: SiteOpsRiskControlMode
+  base_url?: string
+  model?: string
+  proxy_id?: number
+  api_key?: string
+  api_keys?: string[]
+  api_keys_mode?: "append" | "replace"
+  delete_api_key_hashes?: string[]
+  clear_api_key?: boolean
+  timeout_ms?: number
+  sample_rate?: number
+  all_groups?: boolean
+  group_ids?: number[]
+  record_non_hits?: boolean
+  thresholds?: Record<string, number>
+  worker_count?: number
+  queue_size?: number
+  block_status?: number
+  block_message?: string
+  email_on_hit?: boolean
+  auto_ban_enabled?: boolean
+  ban_threshold?: number
+  violation_window_hours?: number
+  retry_count?: number
+  hit_retention_days?: number
+  non_hit_retention_days?: number
+  pre_hash_check_enabled?: boolean
+  blocked_keywords?: string[]
+  keyword_blocking_mode?: SiteOpsRiskControlKeywordMode
+  model_filter?: SiteOpsRiskControlModelFilter
+  cyber_policy_exclude_from_ban_count?: boolean
+}
+
+export interface SiteOpsRiskControlAPIKeyTestInput {
+  engine?: SiteOpsRiskControlEngine
+  thresholds?: Record<string, number>
+  api_keys?: string[]
+  base_url?: string
+  model?: string
+  timeout_ms?: number
+  proxy_id?: number
+  prompt?: string
+  images?: string[]
+}
+
+export interface SiteOpsRiskControlTestAuditResult {
+  engine_meta?: SiteOpsRiskControlEngineMeta
+  flagged: boolean
+  highest_category: string
+  highest_score: number
+  composite_score: number
+  category_scores: Record<string, number>
+  thresholds: Record<string, number>
+}
+
+export interface SiteOpsRiskControlAPIKeyTestResult {
+  items: SiteOpsRiskControlAPIKeyStatus[]
+  audit_result?: SiteOpsRiskControlTestAuditResult
+  image_count: number
+}
+
+export interface SiteOpsRiskControlLog {
+  engine_meta?: SiteOpsRiskControlEngineMeta | null
+  id: number
+  request_id: string
+  user_id: number | null
+  user_email: string
+  api_key_id: number | null
+  api_key_name: string
+  group_id: number | null
+  group_name: string
+  endpoint: string
+  provider: string
+  model: string
+  mode: string
+  action: string
+  flagged: boolean
+  highest_category: string
+  highest_score: number
+  matched_keyword: string
+  category_scores: Record<string, number>
+  threshold_snapshot: Record<string, number>
+  input_excerpt: string
+  input_hash?: string
+  upstream_latency_ms: number | null
+  error: string
+  violation_count: number
+  auto_banned: boolean
+  email_sent: boolean
+  user_status: string
+  queue_delay_ms: number | null
+  created_at: string
+}
+
+export interface SiteOpsRiskControlLogsParams {
+  page?: number
+  page_size?: number
+  result?: string
+  group_id?: number
+  endpoint?: string
+  search?: string
+  from?: string
+  to?: string
+}
+
+export interface SiteOpsRiskControlLogsResponse {
+  items: SiteOpsRiskControlLog[]
+  total: number
+  page: number
+  page_size: number
+  pages: number
+}
+
+export interface SiteOpsRiskControlUnbanResponse {
+  user_id: number
+  status: string
+}
+
+export interface SiteOpsRiskControlDeleteHashResponse {
+  input_hash: string
+  deleted: boolean
+}
+
+export interface SiteOpsRiskControlClearHashesResponse {
+  deleted: number
+}

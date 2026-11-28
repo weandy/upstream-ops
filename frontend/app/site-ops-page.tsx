@@ -18,6 +18,7 @@ import { mailRequestId, clearMailDraft, confirmMailDiscard, leaveMailDraft } fro
 import type { SiteOpsMailDraft } from "@/lib/site-ops-mail-types"
 import { OverviewPanel } from "@/components/site-ops/overview-panel"
 import { PoolForecastPanel } from "@/components/site-ops/pool-forecast-panel"
+import { RiskControlPanel } from "@/components/site-ops/risk-control-panel"
 import { TrendsPanel } from "@/components/site-ops/trends-panel"
 import { useRefreshTick } from "@/lib/refresh-context"
 import { countAbnormalAccounts } from "@/lib/site-ops-analytics"
@@ -90,7 +91,7 @@ interface EventsSectionState {
 }
 
 type Action = "refresh" | "probe"
-type DetailSection = "overview" | "forecast" | "accounts" | "events" | "analytics" | "mail"
+type DetailSection = "overview" | "forecast" | "accounts" | "events" | "risk-control" | "analytics" | "mail"
 
 function ReadState({ error, loading, empty }: { error?: string; loading: boolean; empty: string }) {
   return (
@@ -585,6 +586,7 @@ export default function SiteOpsPage() {
                         </Badge>
                       ) : null}
                     </TabsTrigger>
+                    <TabsTrigger value="risk-control">风控中心</TabsTrigger>
                     <TabsTrigger value="mail">营销邮件
                       {activeSection === "mail" && mailBadge?.scope === mailScopeKey && <Badge variant="secondary">活跃 #{mailBadge.id}</Badge>}
                     </TabsTrigger>
@@ -675,6 +677,16 @@ export default function SiteOpsPage() {
                             credGen: selected.cred_gen, userIds, sourceLabel })
                           setActiveSection("mail")
                         }}
+                        onOpenRiskControl={() => setActiveSection("risk-control")}
+                        onAuthRequired={requireAuth}
+                      />
+                    </TabsContent>
+                  )}
+                  {selected && activeSection === "risk-control" && !blocked && (
+                    <TabsContent value="risk-control">
+                      <RiskControlPanel
+                        key={`${selected.id}:${selected.generation}:${selected.cred_gen}`}
+                        instance={selected}
                         onAuthRequired={requireAuth}
                       />
                     </TabsContent>

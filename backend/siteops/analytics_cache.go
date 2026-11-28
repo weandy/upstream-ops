@@ -107,6 +107,23 @@ func (c *AnalyticsCache) invalidate(id uint, cause error) {
 	defer c.mu.Unlock()
 	c.invalidateLocked(id, cause)
 }
+
+func (c *AnalyticsCache) invalidateEndpoint(ctx context.Context, id uint, gen int64, binding, endpoint string) {
+	if c == nil || id == 0 || endpoint == "" {
+		return
+	}
+	c.mu.Lock()
+	for k, elem := range c.entries {
+		if k.id == id && k.endpoint == endpoint {
+			c.remove(elem)
+		}
+	}
+	store := c.store
+	c.mu.Unlock()
+	if store != nil {
+		_ = store.ClearAnalyticsSnapshots(ctx, id, gen, binding, endpoint)
+	}
+}
 func (c *AnalyticsCache) invalidateLocked(id uint, cause error) {
 	if id == 0 {
 		c.epoch++

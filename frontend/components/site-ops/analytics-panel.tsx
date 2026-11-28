@@ -204,6 +204,7 @@ type Props = {
   instance: SiteOpsInstanceView
   onAuthRequired: () => void
   onComposeMail?: (userIds: number[], sourceLabel: string) => void
+  onOpenRiskControl?: () => void
 }
 
 export function AnalyticsPanel(props: Props) {
@@ -225,6 +226,7 @@ function AnalyticsSession({
   instance,
   onAuthRequired,
   onComposeMail,
+  onOpenRiskControl,
   onScopeError,
 }: Props & { onScopeError: (message: string) => void }) {
   const { id, generation } = instance
@@ -561,6 +563,7 @@ function AnalyticsSession({
         busy={!!channel.entries.channel?.busy}
         disabled={backingOff}
         onCheck={checkChannel}
+        onOpenRiskControl={onOpenRiskControl}
       />
 
       <ReadState entry={lights.entries.lights} retry={readLights} disabled={backingOff} />

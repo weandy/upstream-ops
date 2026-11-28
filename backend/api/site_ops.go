@@ -267,6 +267,7 @@ func registerSiteOps(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": res})
 	})
 	registerSiteOpsAnalytics(sg, d)
+	registerSiteOpsRiskControl(sg, d)
 }
 
 func failSiteOps(c *gin.Context, err error) {

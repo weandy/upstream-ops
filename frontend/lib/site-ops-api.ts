@@ -30,6 +30,16 @@ import type {
   SiteOpsPoolForecastResponse,
   SiteOpsProbeReport,
   SiteOpsRefreshResult,
+  SiteOpsRiskControlAPIKeyTestInput,
+  SiteOpsRiskControlAPIKeyTestResult,
+  SiteOpsRiskControlClearHashesResponse,
+  SiteOpsRiskControlConfig,
+  SiteOpsRiskControlDeleteHashResponse,
+  SiteOpsRiskControlLogsParams,
+  SiteOpsRiskControlLogsResponse,
+  SiteOpsRiskControlStatus,
+  SiteOpsRiskControlUnbanResponse,
+  SiteOpsRiskControlUpdateConfigInput,
   SiteOpsSummaryResponse,
   SiteOpsTrendRange,
   SiteOpsTrendsResponse,
@@ -269,5 +279,94 @@ export function clearSiteOpsReferencePrice(
 ) {
   return apiFetch<{ deleted: boolean }>(analyticsPath(id, `reference-prices/${scope}/${scopeId}`, { generation }), {
     ...options, method: "DELETE",
+  })
+}
+
+export function fetchSiteOpsRiskControlStatus(
+  id: number,
+  options: AnalyticsOptions = {},
+): Promise<SiteOpsRiskControlStatus> {
+  return apiFetch<SiteOpsRiskControlStatus>(`/site-ops/instances/${id}/risk-control/status`, options)
+}
+
+export function fetchSiteOpsRiskControlConfig(
+  id: number,
+  options: AnalyticsOptions = {},
+): Promise<SiteOpsRiskControlConfig> {
+  return apiFetch<SiteOpsRiskControlConfig>(`/site-ops/instances/${id}/risk-control/config`, options)
+}
+
+export function updateSiteOpsRiskControlConfig(
+  id: number,
+  input: SiteOpsRiskControlUpdateConfigInput,
+  options: AnalyticsOptions = {},
+): Promise<SiteOpsRiskControlConfig> {
+  return apiFetch<SiteOpsRiskControlConfig>(`/site-ops/instances/${id}/risk-control/config`, {
+    ...options,
+    method: "PUT",
+    body: JSON.stringify(input),
+  })
+}
+
+export function testSiteOpsRiskControlAPIKeys(
+  id: number,
+  input: SiteOpsRiskControlAPIKeyTestInput = {},
+  options: AnalyticsOptions = {},
+): Promise<SiteOpsRiskControlAPIKeyTestResult> {
+  return apiFetch<SiteOpsRiskControlAPIKeyTestResult>(`/site-ops/instances/${id}/risk-control/api-keys/test`, {
+    ...options,
+    method: "POST",
+    body: JSON.stringify(input),
+  })
+}
+
+export function fetchSiteOpsRiskControlLogs(
+  id: number,
+  params: SiteOpsRiskControlLogsParams = {},
+  options: AnalyticsOptions = {},
+): Promise<SiteOpsRiskControlLogsResponse> {
+  const q = new URLSearchParams()
+  if (params.page && params.page > 0) q.set("page", String(params.page))
+  if (params.page_size && params.page_size > 0) q.set("page_size", String(params.page_size))
+  if (params.result) q.set("result", params.result)
+  if (params.group_id && params.group_id > 0) q.set("group_id", String(params.group_id))
+  if (params.endpoint) q.set("endpoint", params.endpoint)
+  if (params.search) q.set("search", params.search)
+  if (params.from) q.set("from", params.from)
+  if (params.to) q.set("to", params.to)
+  const suffix = q.toString() ? `?${q.toString()}` : ""
+  return apiFetch<SiteOpsRiskControlLogsResponse>(`/site-ops/instances/${id}/risk-control/logs${suffix}`, options)
+}
+
+export function unbanSiteOpsRiskControlUser(
+  id: number,
+  userId: number,
+  options: AnalyticsOptions = {},
+): Promise<SiteOpsRiskControlUnbanResponse> {
+  return apiFetch<SiteOpsRiskControlUnbanResponse>(`/site-ops/instances/${id}/risk-control/users/${userId}/unban`, {
+    ...options,
+    method: "POST",
+  })
+}
+
+export function deleteSiteOpsRiskControlHash(
+  id: number,
+  inputHash: string,
+  options: AnalyticsOptions = {},
+): Promise<SiteOpsRiskControlDeleteHashResponse> {
+  return apiFetch<SiteOpsRiskControlDeleteHashResponse>(`/site-ops/instances/${id}/risk-control/hashes`, {
+    ...options,
+    method: "DELETE",
+    body: JSON.stringify({ input_hash: inputHash }),
+  })
+}
+
+export function clearSiteOpsRiskControlHashes(
+  id: number,
+  options: AnalyticsOptions = {},
+): Promise<SiteOpsRiskControlClearHashesResponse> {
+  return apiFetch<SiteOpsRiskControlClearHashesResponse>(`/site-ops/instances/${id}/risk-control/hashes/all`, {
+    ...options,
+    method: "DELETE",
   })
 }

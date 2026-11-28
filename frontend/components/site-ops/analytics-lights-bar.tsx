@@ -53,12 +53,14 @@ function StatusPill({
   quality,
   detail,
   tooltip,
+  onClick,
 }: {
   title: string
   level: SiteOpsAnalyticsSafetyLightLevel
   quality?: SiteOpsFieldQualityState
   detail?: string
   tooltip: string
+  onClick?: () => void
 }) {
   const effective: SiteOpsAnalyticsSafetyLightLevel =
     quality === "trusted" ? level : "unknown"
@@ -72,14 +74,32 @@ function StatusPill({
           ? detail || stateLabel
           : "待确认"
 
+  const badge = (
+    <Badge
+      tabIndex={onClick ? undefined : 0}
+      variant="outline"
+      className={`gap-1.5 py-1 text-xs font-medium ${cls}${onClick ? " cursor-pointer transition-opacity hover:opacity-85" : ""}`}
+    >
+      <Icon className="size-3.5 shrink-0" />
+      <span>{title}</span>
+      <span className="opacity-85">· {suffix}</span>
+    </Badge>
+  )
+
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Badge tabIndex={0} variant="outline" className={`gap-1.5 py-1 text-xs font-medium ${cls}`}>
-          <Icon className="size-3.5 shrink-0" />
-          <span>{title}</span>
-          <span className="opacity-85">· {suffix}</span>
-        </Badge>
+        {onClick ? (
+          <button
+            type="button"
+            onClick={onClick}
+            className="inline-flex rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {badge}
+          </button>
+        ) : (
+          badge
+        )}
       </TooltipTrigger>
       <TooltipContent className="max-w-xs text-xs">{tooltip}</TooltipContent>
     </Tooltip>
@@ -93,6 +113,7 @@ export function AnalyticsLightsBar({
   busy,
   disabled,
   onCheck,
+  onOpenRiskControl,
 }: {
   data?: SiteOpsAnalyticsLightsResponse
   channel?: SiteOpsAnalyticsChannelResponse
@@ -100,6 +121,7 @@ export function AnalyticsLightsBar({
   busy: boolean
   disabled: boolean
   onCheck: () => void
+  onOpenRiskControl?: () => void
 }) {
   const risk = data?.risk_control
   const backup = data?.backup
@@ -109,9 +131,10 @@ export function AnalyticsLightsBar({
     risk?.quality === "trusted" && risk.queue_usage_percent != null
       ? `正常 · 队列 ${decimal(risk.queue_usage_percent, 0)}%`
       : undefined
-  const riskTooltip = risk?.reasons?.length
+  const riskBaseTooltip = risk?.reasons?.length
     ? risk.reasons.join(" · ")
     : `队列 ${decimal(risk?.queue_usage_percent)}% · 拦截均值 ${decimal(risk?.pre_block_avg_latency_ms)} ms · 观测于 ${analyticsTime(risk?.observed_at)}`
+  const riskTooltip = onOpenRiskControl ? `${riskBaseTooltip} · 点击进入风控中心` : riskBaseTooltip
 
   const backupAge =
     backup?.age_hours != null && Number.isFinite(backup.age_hours)
@@ -146,6 +169,7 @@ export function AnalyticsLightsBar({
           quality={risk?.quality}
           detail={riskDetail}
           tooltip={riskTooltip}
+          onClick={onOpenRiskControl}
         />
         <StatusPill
           title="备份"

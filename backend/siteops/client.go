@@ -499,7 +499,7 @@ func (c *Client) execute(ctx context.Context, runtime clientRuntime, key flightK
 	if key.endpoint == EndpointHealth {
 		req.URL.Path, req.URL.RawPath = healthPath, ""
 	}
-	if key.method == http.MethodPost {
+	if len(body) > 0 || key.method == http.MethodPost || key.method == http.MethodPut {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("User-Agent", runtime.userAgent)
@@ -696,6 +696,14 @@ func readAdminResponse(ctx context.Context, resp *http.Response, meta UpstreamFe
 		return failedFetch(meta, ErrRedirectBlocked)
 	}
 	if project == nil || (resp.StatusCode != http.StatusNotFound && (resp.StatusCode < 200 || resp.StatusCode >= 300)) {
+		if project != nil && resp.Body != nil {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if msg := extractUpstreamErrorSummary(snippet, key); msg != "" {
+				res := failedFetch(meta, errUpstreamStatus)
+				res.meta.SanitizedError = msg
+				return res
+			}
+		}
 		return failedFetch(meta, errUpstreamStatus)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
@@ -721,7 +729,11 @@ func readAdminResponse(ctx context.Context, resp *http.Response, meta UpstreamFe
 		if routeNotFound(body) {
 			return failedFetch(meta, ErrUnsupportedRoute)
 		}
-		return failedFetch(meta, errUpstreamStatus)
+		res := failedFetch(meta, errUpstreamStatus)
+		if msg := extractUpstreamErrorSummary(body, key); msg != "" {
+			res.meta.SanitizedError = msg
+		}
+		return res
 	}
 	projected, err := project(body)
 	if err != nil {
@@ -737,6 +749,31 @@ func readAdminResponse(ctx context.Context, resp *http.Response, meta UpstreamFe
 	meta.ObservedAt = time.Now().UTC()
 	meta.VerifiedAt = meta.ObservedAt
 	return fetchResult{projected: projected, meta: meta}
+}
+
+func extractUpstreamErrorSummary(body []byte, key string) string {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var data struct {
+		Message string `json:"message"`
+		Error   string `json:"error"`
+	}
+	if json.Unmarshal(trimmed, &data) != nil {
+		return ""
+	}
+	msg := strings.TrimSpace(data.Message)
+	if msg == "" {
+		msg = strings.TrimSpace(data.Error)
+	}
+	if msg == "" {
+		return ""
+	}
+	if key != "" {
+		msg = strings.ReplaceAll(msg, key, "[redacted]")
+	}
+	return SanitizeErrorText(msg, 200)
 }
 
 func routeNotFound(body []byte) bool {

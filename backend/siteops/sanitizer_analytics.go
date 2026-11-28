@@ -424,8 +424,8 @@ func ParseRiskControlStatus(raw []byte) (*SanitizedRiskControlStatus, error) {
 	if w.Enabled == nil && w.RiskControlEnabled == nil {
 		return nil, errInvalidPayload
 	}
-	w.Mode = enum(w.Mode, "monitor", "block", "audit", "pre_block", "observe")
-	w.Engine = enum(w.Engine, "openai", "local", "builtin", "moderation")
+	w.Mode = enum(w.Mode, "off", "monitor", "block", "audit", "pre_block", "observe")
+	w.Engine = enum(w.Engine, "openai", "typesafe", "local", "builtin", "moderation")
 	return &w, nil
 }
 func ParseBackupsList(raw []byte) (SanitizedBackupsResult, error) {
