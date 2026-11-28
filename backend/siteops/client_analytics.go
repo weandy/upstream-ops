@@ -33,29 +33,6 @@ type p2CapOverlay struct {
 	caps                CapabilitiesMap
 }
 
-func (c *Client) headroomLocked(id uint, limit int) (int, int, int) {
-	now := time.Now()
-	if limit <= 0 {
-		limit = c.runtime.site.DefaultAuditBudgetPerDay
-	}
-	ml := max(12, limit/240)
-	mr := min(max(5, ml/4), ml/2)
-	dr := min(max(500, limit/10), limit/2)
-	w := c.budgets[id]
-	if w == nil {
-		w = &auditWindow{}
-	}
-	w.advance(now)
-	g := &c.analyticsGlobalBudget
-	g.advance(now)
-	gl := c.runtime.site.DefaultAuditBudgetPerDay
-	return max(0, min(ml-mr-len(w.recent)-w.pending, limit-dr-w.used-w.pending, max(12, gl/240)-len(g.recent)-g.pending, gl-g.used-g.pending)), mr, dr
-}
-func (c *Client) BudgetHeadroomForAnalytics(id uint, limit int) (int, int, int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.headroomLocked(id, limit)
-}
 func (c *Client) AdminBackoff(id uint, cred int64) (time.Time, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -93,6 +70,10 @@ func (c *Client) invalidateP2Locked(id uint, cause error) {
 		delete(c.p2Caps, id)
 	}
 	c.analytics.invalidate(id, cause)
+	c.invalidateP2FlightsLocked(id)
+}
+
+func (c *Client) invalidateP2FlightsLocked(id uint) {
 	for k, f := range c.flights {
 		if (id == 0 || k.instanceID == id) && k.policy == cachePolicyAnalyticsLRU {
 			f.cancel()
@@ -167,13 +148,16 @@ func (c *Client) recordAdminLocked(inst TargetEndpoint, key flightKey, start tim
 	}
 	if errors.Is(r.err, ErrUnauthorized) || errors.Is(r.err, ErrForbidden) {
 		before := c.p2Caps[inst.InstanceID]
-		c.invalidateP2Locked(inst.InstanceID, r.err)
+		delete(c.p2Caps, inst.InstanceID)
+		c.analytics.mu.Lock()
+		scope := analyticsScope{id: inst.InstanceID, gen: inst.Generation, cred: inst.CredGen, binding: analyticsTargetBinding(key.baseURL)}
+		c.analytics.revokeLocked(newLeafKey(scope, key.endpoint, key.method, nil), r.err)
+		c.analytics.mu.Unlock()
+		c.invalidateP2FlightsLocked(inst.InstanceID)
 		if errors.Is(r.err, ErrForbidden) && before.generation == inst.Generation && before.credGen == inst.CredGen {
 			c.p2Caps[inst.InstanceID] = before
 		}
-		if errors.Is(r.err, ErrForbidden) {
-			c.analytics.dropEndpoint(inst.InstanceID, key.endpoint)
-		}
+
 		if errors.Is(r.err, ErrUnauthorized) {
 			return
 		}

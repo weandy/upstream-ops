@@ -125,9 +125,11 @@ export function AnalyticsLightsBar({
         ? `正常 · ${backupAge}`
         : "正常"
       : undefined
-  const backupTooltip = backup?.reasons?.length
+  const backupStatus = backup?.reasons?.length
     ? backup.reasons.join(" · ")
     : `最近完成 ${analyticsTime(backup?.last_completed_at)} · ${backup?.backup_type || "默认备份"} · ${decimal(backup?.size_bytes == null ? null : backup.size_bytes / 1048576)} MiB`
+
+  const backupTooltip = [backupStatus, backup?.file_name].filter(Boolean).join(" · ")
 
   const nearPct = config?.near_full_pct ?? 85
   const lowPct = config?.under_use_pct ?? 35

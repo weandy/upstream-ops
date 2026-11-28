@@ -25,17 +25,19 @@ const (
 )
 
 type AnalyticsConfig struct {
-	CNYPerUSD               float64 `json:"cny_per_usd"`                     // 默认 7.20，范围 (0, 100]
-	LeverageWarnThreshold   float64 `json:"leverage_warn_threshold"`         // 默认 3.0，范围 [0, 1000]；0 表示关闭警告上色
-	LeverageDangerThreshold float64 `json:"leverage_danger_threshold"`       // 默认 5.0，范围 [0, 1000]；0 表示关闭危险上色；两者均 >0 时须 danger >= warn
-	NearFullPct             float64 `json:"near_full_pct,omitempty"`         // 接近用满门槛 %，默认 85，范围 [50, 99]
-	UnderUsePct             float64 `json:"under_use_pct,omitempty"`         // 用量偏低门槛 %，默认 35，范围 [5, 70]
-	HighConcurrencyPct      float64 `json:"high_concurrency_pct,omitempty"`  // 并发高载门槛 %，默认 85，范围 [50, 100]
-	UnlimitedTargetUSD      float64 `json:"unlimited_target_usd,omitempty"`  // 不限额套餐单期期望上限 USD，默认 400，范围 [10, 100000]
+	SyncIntervalSeconds     int     `json:"sync_interval_seconds"`
+	CNYPerUSD               float64 `json:"cny_per_usd"`                    // 默认 7.20，范围 (0, 100]
+	LeverageWarnThreshold   float64 `json:"leverage_warn_threshold"`        // 默认 3.0，范围 [0, 1000]；0 表示关闭警告上色
+	LeverageDangerThreshold float64 `json:"leverage_danger_threshold"`      // 默认 5.0，范围 [0, 1000]；0 表示关闭危险上色；两者均 >0 时须 danger >= warn
+	NearFullPct             float64 `json:"near_full_pct,omitempty"`        // 接近用满门槛 %，默认 85，范围 [50, 99]
+	UnderUsePct             float64 `json:"under_use_pct,omitempty"`        // 用量偏低门槛 %，默认 35，范围 [5, 70]
+	HighConcurrencyPct      float64 `json:"high_concurrency_pct,omitempty"` // 并发高载门槛 %，默认 85，范围 [50, 100]
+	UnlimitedTargetUSD      float64 `json:"unlimited_target_usd,omitempty"` // 不限额套餐单期期望上限 USD，默认 400，范围 [10, 100000]
 }
 
 func DefaultAnalyticsConfig() AnalyticsConfig {
 	return AnalyticsConfig{
+		SyncIntervalSeconds:     300,
 		CNYPerUSD:               7.2,
 		LeverageWarnThreshold:   3.0,
 		LeverageDangerThreshold: 5.0,
@@ -77,6 +79,13 @@ type AnalyticsStore interface {
 	UpdateAnalyticsConfig(ctx context.Context, instanceID uint, configJSON string) error
 	ExtendAdminBackoff(ctx context.Context, instanceID uint, expectedGen int64, until time.Time) error
 }
+
+type AnalyticsSnapshotStore interface {
+	GetAnalyticsSnapshot(ctx context.Context, id uint, binding, endpoint, method, paramsHash string) (*storage.SiteOpsAnalyticsSnapshot, error)
+	UpsertAnalyticsSnapshot(ctx context.Context, generation int64, row storage.SiteOpsAnalyticsSnapshot) error
+	UpsertAnalyticsSnapshots(ctx context.Context, id uint, generation int64, rows []storage.SiteOpsAnalyticsSnapshot) error
+	ClearAnalyticsSnapshots(ctx context.Context, id uint, generation int64, binding, endpoint string) error
+}
 type AnalyticsDateRange struct {
 	StartDate string `json:"start_date"` // YYYY-MM-DD (Asia/Shanghai)
 	EndDate   string `json:"end_date"`   // YYYY-MM-DD (Asia/Shanghai)
@@ -116,11 +125,10 @@ type P2AnalyticsClient interface {
 	ProbeChannelMonitorV2(ctx context.Context, inst TargetEndpoint) (*SanitizedChannelAvailability, UpstreamFetchMeta, error)
 }
 
-// BackoffAwareClient 供 Service 与 Poller 协同共享实例级 429 退避、预算预留与 P2 内存能力叠加层。
+// BackoffAwareClient 供 Service 与 Poller 协同共享实例级 429 退避与 P2 内存能力叠加层。
 type BackoffAwareClient interface {
 	AdminBackoff(instanceID uint, credGen int64) (until time.Time, active bool)
 	SeedAdminBackoff(instanceID uint, credGen int64, until time.Time)
-	BudgetHeadroomForAnalytics(instanceID uint, dailyLimit int) (available int, minReserve int, dayReserve int)
 	ObservedP2Capabilities(instanceID uint, generation, credGen int64) CapabilitiesMap
 	InvalidateAnalyticsScope(instanceID uint, reason string)
 }
@@ -176,6 +184,7 @@ type RiskControlLampView struct {
 }
 
 type BackupLampView struct {
+	FileName        string            `json:"file_name,omitempty"`
 	Level           SafetyLightLevel  `json:"level"`
 	Quality         FieldQualityState `json:"quality"`
 	Reasons         []string          `json:"reasons"`
@@ -258,7 +267,7 @@ type AnalyticsUserRow struct {
 	NearestSubExpiresDays    *float64                   `json:"nearest_sub_expires_days"`
 	ActiveSubscriptions      []AnalyticsSubscriptionRow `json:"active_subscriptions,omitempty"`
 	ActivityState            string                     `json:"activity_state,omitempty"` // "active" | "drop" | "idle_balance" | "low"
-	EnrichmentState          string                     `json:"enrichment_state"`         // "loaded" | "not_loaded" | "deferred_budget" | "error"
+	EnrichmentState          string                     `json:"enrichment_state"`         // "loaded" | "not_loaded" | "error"
 	AllTime                  *UsageWindowView           `json:"all_time"`
 	Last7d                   *UsageWindowView           `json:"last_7d"`
 	Tags                     []OperationalTagView       `json:"tags"`
@@ -271,12 +280,10 @@ type AnalyticsUsersSummary struct {
 	ActiveTodayUsers     int            `json:"active_today_users"`
 	TodayActualUSD       *float64       `json:"today_actual_usd"`
 	EvaluatedUsers       int            `json:"evaluated_users"`
-	BudgetDeferredUsers  int            `json:"budget_deferred_users"`
 	ActiveSubsSeen       int            `json:"active_subs_seen"`
 	ExpiringSoonSubsSeen int            `json:"expiring_soon_subs_seen"`
 	QueueingUsersSeen    int            `json:"queueing_users_seen"`
 	TagCounts            map[string]int `json:"tag_counts"`
-	BudgetNote           string         `json:"budget_note,omitempty"`
 }
 
 type AnalyticsUsersResponse struct {
@@ -288,6 +295,7 @@ type AnalyticsUsersResponse struct {
 }
 
 type UserAPIKeyCostView struct {
+	Name                   string            `json:"name,omitempty"`
 	APIKeyID               int64             `json:"api_key_id"`
 	GroupID                *int64            `json:"group_id"`
 	GroupName              string            `json:"group_name,omitempty"`
@@ -553,8 +561,8 @@ type AnalyticsGroupOption struct {
 }
 type SanitizedAnalyticsUser struct {
 	ID               int64
-	Email            *string
-	EmailMasked      *string
+	Email            *string `json:"email,omitempty"`
+	EmailMasked      *string `json:"email_masked,omitempty"`
 	Role, Status     string
 	CreatedAt        *time.Time
 	BalanceUSD       *float64
@@ -567,8 +575,8 @@ type SanitizedUserQuickUsage struct {
 type SanitizedUserConcurrencyMap map[int64]UserConcurrencyView
 type SanitizedSubscription struct {
 	ID, UserID, GroupID            int64
-	Email                          *string
-	EmailMasked                    *string
+	Email                          *string `json:"user_email,omitempty"`
+	EmailMasked                    *string `json:"user_email_masked,omitempty"`
 	Status                         string
 	StartsAt, ExpiresAt, RevokedAt *time.Time
 	Group                          SanitizedGroupInfo
@@ -618,6 +626,7 @@ type SanitizedRiskControlStatus struct {
 	FlaggedHashCount         *int64   `json:"flagged_hash_count"`
 }
 type SanitizedBackup struct {
+	FileName   string     `json:"file_name,omitempty"`
 	Status     string     `json:"status"`
 	BackupType string     `json:"backup_type"`
 	SizeBytes  *int64     `json:"size_bytes"`

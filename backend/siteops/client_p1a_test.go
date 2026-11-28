@@ -65,11 +65,6 @@ func TestClientP1AEndpoints(t *testing.T) {
 	if err != nil || len(accounts) != 2 || meta.Endpoint != EndpointAccounts || meta.HTTPStatus != http.StatusOK {
 		t.Fatalf("FetchAccountsDirectory = (%d, %+v, %v)", len(accounts), meta, err)
 	}
-
-	// All 4 endpoints must be accounted in audit budget.
-	if usage := client.BudgetUsage(inst.InstanceID, 0); usage.UsedToday != 4 {
-		t.Fatalf("UsedToday = %d, want 4", usage.UsedToday)
-	}
 }
 
 func TestClientFetchAccountsDirectoryPaginationCapAndEarlyStop(t *testing.T) {
@@ -107,7 +102,7 @@ func TestClientFetchAccountsDirectoryPaginationCapAndEarlyStop(t *testing.T) {
 		}))
 		defer server.Close()
 
-		client, inst := testClient(server.URL, config.SiteOpsConfig{DefaultAuditBudgetPerDay: 5000})
+		client, inst := testClient(server.URL, config.SiteOpsConfig{})
 		items, meta, err := client.FetchAccountsDirectory(context.Background(), inst)
 		if err != nil {
 			t.Fatalf("FetchAccountsDirectory: %v", err)
@@ -117,9 +112,6 @@ func TestClientFetchAccountsDirectoryPaginationCapAndEarlyStop(t *testing.T) {
 		}
 		if len(items) != 1000 || meta.Endpoint != EndpointAccounts {
 			t.Fatalf("len(items)=%d meta=%+v", len(items), meta)
-		}
-		if usage := client.BudgetUsage(inst.InstanceID, 0); usage.UsedToday != 10 {
-			t.Fatalf("UsedToday = %d, want 10", usage.UsedToday)
 		}
 	})
 
@@ -143,25 +135,6 @@ func TestClientFetchAccountsDirectoryPaginationCapAndEarlyStop(t *testing.T) {
 		}
 		if pagesRequested.Load() != 2 || len(items) != 150 {
 			t.Fatalf("pages=%d items=%d, want 2 and 150", pagesRequested.Load(), len(items))
-		}
-	})
-
-	t.Run("returns_budget_error_on_non_first_page", func(t *testing.T) {
-		var pagesRequested atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-			pagesRequested.Add(1)
-			_, _ = w.Write(makePage(page, 100, 500))
-		}))
-		defer server.Close()
-
-		client, inst := testClient(server.URL, config.SiteOpsConfig{DefaultAuditBudgetPerDay: 2})
-		items, meta, err := client.FetchAccountsDirectory(context.Background(), inst)
-		if !errors.Is(err, ErrBudgetExceeded) {
-			t.Fatalf("err = %v, want ErrBudgetExceeded", err)
-		}
-		if items != nil || meta.ErrorCode != ErrCodeBudgetExceeded || pagesRequested.Load() != 2 {
-			t.Fatalf("unexpected non-first-page budget result: items=%v meta=%+v pages=%d", items, meta, pagesRequested.Load())
 		}
 	})
 }

@@ -72,6 +72,7 @@ func (s *Service) analyticsRequest(ctx context.Context, id uint, force, only boo
 		return nil, err
 	}
 	scope.gen, scope.cred = inst.Generation, inst.CredGen
+	scope.binding = analyticsTargetBinding(inst.BaseURL)
 	if e := s.analytics.scopeError(scope); e != nil {
 		return nil, e
 	}
@@ -127,12 +128,16 @@ func leaf[T any](r *analyticsRequest, domain, ep string, params any, o leafOptio
 		method = "POST"
 	}
 	o.only = o.only || r.only || r.c == nil
-	o.force = r.force && r.meta.BackoffUntil == nil
+	o.force, o.backoff = r.force, r.meta.BackoffUntil != nil
 	o.timeout = r.timeout
 	_, o.clientFences = r.s.deps.Client.(*Client)
 	v, m, hit, err := loadProjection(r.ctx, r.s.analytics, newLeafKey(r.scope, ep, method, params), o, fetch)
 	if err != nil {
-		m = DomainMeta{Quality: qualityFor(err), Reason: errorCode(err)}
+		if m.ObservedAt != nil {
+			r.success = true
+		} else {
+			m = DomainMeta{Quality: qualityFor(err), Reason: errorCode(err)}
+		}
 		switch {
 		case errors.Is(err, ErrUnauthorized), errors.Is(err, ErrGenerationMismatch), errors.Is(err, ErrOriginNotAllowed):
 			r.fatal = err
@@ -153,7 +158,7 @@ func leaf[T any](r *analyticsRequest, domain, ep string, params any, o leafOptio
 					}
 				}
 			}
-		case errors.Is(err, ErrBudgetExceeded), errors.Is(err, ErrQueueTimeout):
+		case errors.Is(err, ErrQueueTimeout):
 			r.upstreamErr = err
 		case errors.Is(err, errProjectionMiss):
 			m.Reason = "cache_miss"
@@ -178,6 +183,9 @@ func (r *analyticsRequest) noteDomain(domain string, m DomainMeta) {
 		if old.Reason == "cache_miss" && m.Reason != "cache_miss" {
 			exists = false
 		}
+	}
+	if exists && old.ObservedAt != nil && (m.ObservedAt == nil || old.ObservedAt.After(*m.ObservedAt)) {
+		m.ObservedAt, m.VerifiedAt = old.ObservedAt, old.VerifiedAt
 	}
 	if exists && old.ExpiresAt != nil && (m.ExpiresAt == nil || old.ExpiresAt.Before(*m.ExpiresAt)) {
 		m.ExpiresAt = old.ExpiresAt
@@ -244,14 +252,13 @@ func (r *analyticsRequest) subs(page int) AnalyticsPage[SanitizedSubscription] {
 	return v
 }
 func (r *analyticsRequest) groups() map[int64]SanitizedGroupInfo {
-	g, at, fresh := r.s.poller.LatestGroupMetadataFresh(r.inst.ID, r.meta.AsOf)
-	if fresh && r.inst.Enabled {
-		r.meta.Domains["groups"] = DomainMeta{Quality: QualityTrusted, ObservedAt: &at, VerifiedAt: &at, ExpiresAt: ptr(at.Add(metadataRefreshPeriod))}
-	} else {
-		g = leaf(r, "groups", EndpointAnalyticsGroups, nil, leafOptions{}, func(ctx context.Context) ([]SanitizedGroupInfo, UpstreamFetchMeta, error) {
-			return r.c.FetchAnalyticsGroups(ctx, r.target)
-		})
-	}
+	return r.groupsWithOptions(leafOptions{})
+}
+
+func (r *analyticsRequest) groupsWithOptions(options leafOptions) map[int64]SanitizedGroupInfo {
+	g := leaf(r, "groups", EndpointAnalyticsGroups, nil, options, func(ctx context.Context) ([]SanitizedGroupInfo, UpstreamFetchMeta, error) {
+		return r.c.FetchAnalyticsGroups(ctx, r.target)
+	})
 	m := map[int64]SanitizedGroupInfo{}
 	for _, v := range g {
 		m[v.ID] = v
@@ -390,27 +397,64 @@ func (r *analyticsRequest) stats(domain string, q AnalyticsStatsQuery) *UsageWin
 	if r.lastLeaf.ObservedAt != nil {
 		observed = *r.lastLeaf.ObservedAt
 	}
-	return &UsageWindowView{q.StartDate, q.EndDate, q.Timezone, &observed, QualityTrusted, v.Requests, v.Standard, v.Actual, v.Account, costSpread(v.Actual, v.Account), v.DurationMS, v.Tokens}
+	return &UsageWindowView{q.StartDate, q.EndDate, q.Timezone, &observed, r.lastLeaf.Quality, v.Requests, v.Standard, v.Actual, v.Account, costSpread(v.Actual, v.Account), v.DurationMS, v.Tokens}
 }
+
+type rollingUserStats struct {
+	Query        AnalyticsDateRange
+	Stats        *SanitizedUsageStats
+	Today, Total *float64
+}
+
 func (r *analyticsRequest) userWindow(u AnalyticsUserRow, days int) *UsageWindowView {
+	return r.rollingUserWindow(u, days, false)
+}
+
+func (r *analyticsRequest) rollingUserWindow(u AnalyticsUserRow, days int, incremental bool) *UsageWindowView {
 	today := daySH(r.meta.AsOf)
 	start := today.AddDate(0, 0, 1-days)
 	if u.CreatedAt != nil && !u.CreatedAt.IsZero() && !u.CreatedAt.After(r.meta.AsOf) {
 		first := daySH(*u.CreatedAt).AddDate(0, 0, -1)
-		floor := today.AddDate(-10, 0, 0)
-		if first.Before(floor) {
-			first = floor
-		}
 		if days == 0 || first.After(start) {
 			start = first
 		}
 	} else if days == 0 {
 		return &UsageWindowView{Quality: QualityUnavailable, Timezone: "Asia/Shanghai", Cache: cacheMetrics(nil, nil, nil, nil, nil)}
 	}
-	return r.stats("user_stats", AnalyticsStatsQuery{AnalyticsDateRange: dateRange(start, today), UserID: u.UserID})
+	dr := dateRange(start, today)
+	opts := leafOptions{today: true}
+	if incremental {
+		opts.reuse = func(entry leafEntry) bool {
+			var cached rollingUserStats
+			if json.Unmarshal(entry.data, &cached) != nil || cached.Stats == nil {
+				return false
+			}
+			return cached.Query.EndDate == dr.EndDate &&
+				r.meta.AsOf.Sub(*entry.meta.VerifiedAt) < analyticsStatsRefresh &&
+				equalAnalyticsCost(cached.Today, u.TodayActualUSD) &&
+				equalAnalyticsCost(cached.Total, u.RecentAggregateActualUSD)
+		}
+	}
+	v := leaf(r, "user_stats", EndpointUsageStats, [2]int64{u.UserID, int64(days)}, opts, func(ctx context.Context) (rollingUserStats, UpstreamFetchMeta, error) {
+		stats, meta, err := r.c.FetchUsageStats(ctx, r.target, AnalyticsStatsQuery{AnalyticsDateRange: dr, UserID: u.UserID})
+		return rollingUserStats{dr, stats, u.TodayActualUSD, u.RecentAggregateActualUSD}, meta, err
+	})
+	if v.Stats == nil {
+		return nil
+	}
+	x := v.Stats
+	return &UsageWindowView{v.Query.StartDate, v.Query.EndDate, v.Query.Timezone, r.lastLeaf.ObservedAt, r.lastLeaf.Quality, x.Requests, x.Standard, x.Actual, x.Account, costSpread(x.Actual, x.Account), x.DurationMS, x.Tokens}
+}
+
+func equalAnalyticsCost(a, b *float64) bool {
+	return a == nil && b == nil || a != nil && b != nil && *a == *b
 }
 func (s *Service) GetAnalyticsLights(ctx context.Context, id uint, force bool) (*AnalyticsLightsResponse, error) {
-	return runAnalysis(s, ctx, id, force, false, func(r *analyticsRequest) *AnalyticsLightsResponse {
+	return s.GetAnalyticsLightsCached(ctx, id, force, false)
+}
+
+func (s *Service) GetAnalyticsLightsCached(ctx context.Context, id uint, force, only bool) (*AnalyticsLightsResponse, error) {
+	return runAnalysis(s, ctx, id, force, only, func(r *analyticsRequest) *AnalyticsLightsResponse {
 		w := leaf(r, "risk_control", EndpointRiskControlStatus, nil, leafOptions{}, func(c context.Context) (*SanitizedRiskControlStatus, UpstreamFetchMeta, error) {
 			return r.c.FetchRiskControlStatus(c, r.target)
 		})
@@ -428,7 +472,7 @@ func (s *Service) GetAnalyticsLights(ctx context.Context, id uint, force bool) (
 }
 func (s *Service) GetAnalyticsChannelStatus(ctx context.Context, id uint, force bool) (*AnalyticsChannelResponse, error) {
 	return runAnalysis(s, ctx, id, force, false, func(r *analyticsRequest) *AnalyticsChannelResponse {
-		leaf(r, "channel_monitor", EndpointChannelMonitorV2, nil, leafOptions{}, func(c context.Context) (*SanitizedChannelAvailability, UpstreamFetchMeta, error) {
+		value := leaf(r, "channel_monitor", EndpointChannelMonitorV2, nil, leafOptions{}, func(c context.Context) (*SanitizedChannelAvailability, UpstreamFetchMeta, error) {
 			return r.c.ProbeChannelMonitorV2(c, r.target)
 		})
 		caps := CapabilitiesMap{}
@@ -440,38 +484,44 @@ func (s *Service) GetAnalyticsChannelStatus(ctx context.Context, id uint, force 
 		}
 		if cap.State == "" {
 			cap.State = CapabilityUnknown
+			if value != nil && value.Available {
+				cap.State = CapabilitySupported
+			}
 		}
 		return &AnalyticsChannelResponse{r.meta, cap, note}
 	})
 }
 func (s *Service) GetAnalyticsUsers(ctx context.Context, id uint, q AnalyticsUsersQuery) (*AnalyticsUsersResponse, error) {
+	return s.getAnalyticsUsers(ctx, id, q, false)
+}
+
+func (s *Service) getAnalyticsUsers(ctx context.Context, id uint, q AnalyticsUsersQuery, background bool) (*AnalyticsUsersResponse, error) {
 	if q.Page == 0 {
 		q.Page = 1
 	}
 	if q.TopN == 0 {
-		q.TopN = 5
+		q.TopN = analyticsDefaultTopN
 	}
 	if q.Page < 1 || q.Page > 10000 || q.TopN < 1 || q.TopN > 20 {
 		return nil, ErrInvalidInput
 	}
 	return runAnalysis(s, ctx, id, q.Force, q.CacheOnly, func(r *analyticsRequest) *AnalyticsUsersResponse {
-		groups := r.groups()
+		groups := r.groupsWithOptions(leafOptions{only: background})
 		p := r.users(q.Page)
 		ids := make([]int64, 0, len(p.Items))
 		for _, u := range p.Items {
 			ids = append(ids, u.ID)
 		}
 		quick := r.quick(ids)
+		previousOnly := r.only
+		r.only = r.only || background
 		con := r.concurrency()
+		r.only = previousOnly
 		subs := r.subs(1)
 		cfg := analyticsConfig(r.inst)
 		prices := r.prices()
 		var peaks map[int64]storage.SiteOpsUserConcurrencyPeak
 		if ps := s.peakStore(); ps != nil {
-			todayStr := r.meta.AsOf.In(locUTC8).Format(time.DateOnly)
-			if samples := buildUserConcurrencyPeakSamples(con, cfg.HighConcurrencyPct); len(samples) > 0 {
-				_ = ps.RecordUserConcurrencyPeaks(r.ctx, id, todayStr, r.meta.AsOf, samples)
-			}
 			sinceStr := r.meta.AsOf.In(locUTC8).AddDate(0, 0, -6).Format(time.DateOnly)
 			if queried, err := ps.QueryUserConcurrencyPeaks(r.ctx, id, sinceStr, ids); err == nil {
 				peaks = queried
@@ -519,11 +569,6 @@ func (s *Service) GetAnalyticsUsers(ctx context.Context, id uint, q AnalyticsUse
 			}
 			return a.UserID < b.UserID
 		})
-		budget := q.TopN
-		if c, ok := s.deps.Client.(BackoffAwareClient); ok && !q.CacheOnly {
-			n, _, _ := c.BudgetHeadroomForAnalytics(id, r.inst.AuditBudgetPerDay)
-			budget = min(budget, n/2)
-		}
 		selected := candidates[:min(len(candidates), q.TopN)]
 		batches := make([]analyticsRequest, len(selected))
 		var workers sync.WaitGroup
@@ -535,16 +580,14 @@ func (s *Service) GetAnalyticsUsers(ctx context.Context, id uint, q AnalyticsUse
 				for rank := worker; rank < len(selected); rank += 3 {
 					child := *r
 					child.upstreamErr = nil
-					child.only = r.only || rank >= budget
+					child.only = r.only || (background && r.meta.Domains["users_usage"].Quality != QualityTrusted)
 					child.meta.Domains = map[string]DomainMeta{}
 					v := &rows.Items[selected[rank]]
-					v.AllTime = child.userWindow(*v, 0)
-					v.Last7d = child.userWindow(*v, 7)
+					v.AllTime = child.rollingUserWindow(*v, 0, background)
+					v.Last7d = child.rollingUserWindow(*v, 7, background)
 					switch {
 					case v.Last7d != nil:
 						v.EnrichmentState = "loaded"
-					case !r.only && (rank >= budget || errors.Is(child.upstreamErr, ErrBudgetExceeded)):
-						v.EnrichmentState = "deferred_budget"
 					case child.only && child.meta.Domains["user_stats"].Reason == "cache_miss":
 						v.EnrichmentState = "not_loaded"
 					default:
@@ -570,11 +613,8 @@ func (s *Service) GetAnalyticsUsers(ctx context.Context, id uint, q AnalyticsUse
 			for domain, m := range child.meta.Domains {
 				r.noteDomain(domain, m)
 			}
-			switch rows.Items[selected[rank]].EnrichmentState {
-			case "loaded":
+			if rows.Items[selected[rank]].EnrichmentState == "loaded" {
 				summary.EvaluatedUsers++
-			case "deferred_budget":
-				summary.BudgetDeferredUsers++
 			}
 		}
 		for i := range rows.Items {
@@ -595,9 +635,6 @@ func (s *Service) GetAnalyticsUsers(ctx context.Context, id uint, q AnalyticsUse
 					summary.ExpiringSoonSubsSeen++
 				}
 			}
-		}
-		if summary.BudgetDeferredUsers > 0 {
-			summary.BudgetNote = "部分用户补查已延后"
 		}
 		return &AnalyticsUsersResponse{r.meta, cfg, q.TopN, summary, rows}
 	})
@@ -687,8 +724,12 @@ func (s *Service) binding(inst storage.SiteOpsInstance) (string, error) {
 	if err != nil {
 		return "", ErrOriginNotAllowed
 	}
+	return analyticsTargetBinding(base), nil
+}
+
+func analyticsTargetBinding(base string) string {
 	digest := sha256.Sum256([]byte(base))
-	return hex.EncodeToString(digest[:]), nil
+	return hex.EncodeToString(digest[:])
 }
 func analyticsConfig(inst storage.SiteOpsInstance) AnalyticsConfig {
 	v := DefaultAnalyticsConfig()
@@ -705,7 +746,8 @@ func analyticsConfig(inst storage.SiteOpsInstance) AnalyticsConfig {
 }
 func validConfig(v AnalyticsConfig) bool {
 	v = v.withForecastDefaults()
-	return v.CNYPerUSD > 0 && v.CNYPerUSD <= 100 &&
+	return (v.SyncIntervalSeconds == 0 || v.SyncIntervalSeconds >= 60 && v.SyncIntervalSeconds <= 86400) &&
+		v.CNYPerUSD > 0 && v.CNYPerUSD <= 100 &&
 		v.LeverageWarnThreshold >= 0 && v.LeverageWarnThreshold <= 1000 &&
 		v.LeverageDangerThreshold >= 0 && v.LeverageDangerThreshold <= 1000 &&
 		(v.LeverageDangerThreshold == 0 || v.LeverageDangerThreshold >= v.LeverageWarnThreshold) &&
@@ -859,8 +901,8 @@ func (s *Service) GetAnalyticsSubscriptionDetail(ctx context.Context, id uint, s
 			}
 			if row.CycleState == "active" && a.Equal(end) {
 				dr := dateRange(a, end)
-				usage = &UsageWindowView{StartDate: dr.StartDate, EndDate: dr.EndDate, Timezone: dr.Timezone, Cache: cacheMetrics(nil, nil, nil, nil, nil), ObservedAt: &end, Quality: QualityTrusted, ActualUSD: ptr(0.0), Requests: ptr(int64(0))}
-				r.noteDomain(domain, DomainMeta{Quality: QualityTrusted, ObservedAt: &end})
+				usage = &UsageWindowView{StartDate: dr.StartDate, EndDate: dr.EndDate, Timezone: dr.Timezone, Cache: cacheMetrics(nil, nil, nil, nil, nil), Quality: QualityTrusted, ActualUSD: ptr(0.0), Requests: ptr(int64(0))}
+				r.noteDomain(domain, DomainMeta{Quality: QualityTrusted})
 			} else if (row.CycleState == "active" || row.CycleState == "expired") && !a.After(end) {
 				usage = r.stats(domain, AnalyticsStatsQuery{dateRange(a, end), sub.UserID, &sub.GroupID, ptr(1)})
 			}
@@ -886,6 +928,19 @@ func (s *Service) GetAnalyticsSubscriptionDetail(ctx context.Context, id uint, s
 		return out
 	})
 }
+
+type marketSnapshot[T any] struct {
+	Range AnalyticsDateRange
+	Rows  T
+}
+
+func marketLeaf[T any](r *analyticsRequest, domain, endpoint, span string, dr AnalyticsDateRange, fetch func(context.Context) (T, UpstreamFetchMeta, error)) marketSnapshot[T] {
+	return leaf(r, domain, endpoint, span, leafOptions{today: true}, func(ctx context.Context) (marketSnapshot[T], UpstreamFetchMeta, error) {
+		data, meta, err := fetch(ctx)
+		return marketSnapshot[T]{dr, data}, meta, err
+	})
+}
+
 func (s *Service) GetAnalyticsMarket(ctx context.Context, id uint, span string, force, only bool) (*AnalyticsMarketResponse, error) {
 	if span != "7d" && span != "30d" {
 		return nil, ErrInvalidInput
@@ -896,16 +951,22 @@ func (s *Service) GetAnalyticsMarket(ctx context.Context, id uint, span string, 
 			days = 7
 		}
 		dr := dateRange(r.meta.AsOf.AddDate(0, 0, 1-days), r.meta.AsOf)
-		o := leafOptions{today: true}
-		models := leaf(r, "models", EndpointDashboardModels, dr, o, func(c context.Context) (SanitizedModelRows, UpstreamFetchMeta, error) {
+		modelSnapshot := marketLeaf(r, "models", EndpointDashboardModels, span, dr, func(c context.Context) (SanitizedModelRows, UpstreamFetchMeta, error) {
 			return r.c.FetchDashboardModels(c, r.target, dr, false)
 		})
-		mismatches := leaf(r, "model_mismatches", EndpointModelMismatch, dr, o, func(c context.Context) (SanitizedModelRows, UpstreamFetchMeta, error) {
+		mismatchSnapshot := marketLeaf(r, "model_mismatches", EndpointModelMismatch, span, dr, func(c context.Context) (SanitizedModelRows, UpstreamFetchMeta, error) {
 			return r.c.FetchDashboardModels(c, r.target, dr, true)
 		})
-		gs := leaf(r, "market_groups", EndpointDashboardGroups, dr, o, func(c context.Context) (SanitizedGroupMarketRows, UpstreamFetchMeta, error) {
+		groupsSnapshot := marketLeaf(r, "market_groups", EndpointDashboardGroups, span, dr, func(c context.Context) (SanitizedGroupMarketRows, UpstreamFetchMeta, error) {
 			return r.c.FetchDashboardGroups(c, r.target, dr)
 		})
+		models, mismatches, gs := modelSnapshot.Rows, mismatchSnapshot.Rows, groupsSnapshot.Rows
+		for _, sampled := range []AnalyticsDateRange{modelSnapshot.Range, groupsSnapshot.Range, mismatchSnapshot.Range} {
+			if sampled.EndDate != "" {
+				dr = sampled
+				break
+			}
+		}
 		r.only = true
 		meta := r.groups()
 		subs := r.subs(1)
@@ -914,7 +975,7 @@ func (s *Service) GetAnalyticsMarket(ctx context.Context, id uint, span string, 
 		out := &AnalyticsMarketResponse{AnalyticsMeta: r.meta, Range: span, DateRange: dr, AnalyticsConfig: cfg, Models: []AnalyticsModelRowView{}, Groups: gs.Rows, Mismatches: ModelMismatchSummaryView{Quality: r.meta.Domains["model_mismatches"].Quality, ModelRows: len(mismatches.Rows), Rows: []ModelMismatchRowView{}}}
 		counts := map[string]int64{}
 		unknown := map[string]bool{}
-		if out.Mismatches.Quality == QualityTrusted && !mismatches.Truncated {
+		if r.meta.Domains["model_mismatches"].ObservedAt != nil && !mismatches.Truncated {
 			out.Mismatches.TotalRequests = ptr(int64(0))
 		}
 		for _, m := range mismatches.Rows {
@@ -927,7 +988,7 @@ func (s *Service) GetAnalyticsMarket(ctx context.Context, id uint, span string, 
 			}
 			out.Mismatches.TotalRequests = sumCount(out.Mismatches.TotalRequests, n)
 		}
-		if r.meta.Domains["models"].Quality == QualityTrusted && !models.Truncated {
+		if r.meta.Domains["models"].ObservedAt != nil && !models.Truncated {
 			out.TotalRequests = ptr(int64(0))
 			out.TotalActualUSD = ptr(0.0)
 			out.TotalAccountUSD = ptr(0.0)
@@ -936,9 +997,11 @@ func (s *Service) GetAnalyticsMarket(ctx context.Context, id uint, span string, 
 			x := m.Stats
 			v := AnalyticsModelRowView{Model: m.Model, Requests: x.Requests, StandardUSD: x.Standard, ActualUSD: x.Actual, AccountUSD: x.Account, HasCostSpread: costSpread(x.Actual, x.Account), Cache: x.Tokens, Quality: QualityTrusted}
 			n, ok := counts[m.Model]
-			v.HasMismatch = ok || unknown[m.Model]
-			if !unknown[m.Model] && out.Mismatches.Quality == QualityTrusted && !mismatches.Truncated {
-				v.MismatchRequests = &n
+			if modelSnapshot.Range == mismatchSnapshot.Range && r.meta.Domains["model_mismatches"].ObservedAt != nil {
+				v.HasMismatch = ok || unknown[m.Model]
+				if !unknown[m.Model] && !mismatches.Truncated {
+					v.MismatchRequests = &n
+				}
 			}
 			out.Models = append(out.Models, v)
 			out.TotalRequests = sumCount(out.TotalRequests, x.Requests)
@@ -1016,8 +1079,21 @@ func (s *Service) UpdateAnalyticsConfig(ctx context.Context, id uint, in Analyti
 	if err != nil {
 		return nil, ErrInvalidInput
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var inst *storage.SiteOpsInstance
+	if s.active {
+		inst, err = s.deps.Store.GetInstance(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err := s.deps.AnalyticsStore.UpdateAnalyticsConfig(ctx, id, string(data)); err != nil {
 		return nil, err
+	}
+	if inst != nil {
+		inst.AnalyticsConfigJSON = string(data)
+		s.reconcileAnalyticsSync(*inst)
 	}
 	return &in, nil
 }

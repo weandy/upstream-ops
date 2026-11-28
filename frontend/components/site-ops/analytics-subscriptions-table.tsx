@@ -246,6 +246,7 @@ export function AnalyticsSubscriptionsTable({
   onStatus,
   onGroup,
   onPage,
+  onDetail,
 }: {
   data: SiteOpsAnalyticsSubscriptionsResponse
   status: SiteOpsAnalyticsSubscriptionStatus
@@ -254,6 +255,7 @@ export function AnalyticsSubscriptionsTable({
   onStatus: (v: SiteOpsAnalyticsSubscriptionStatus) => void
   onGroup: (id?: number) => void
   onPage: (page: number) => void
+  onDetail: (subscriptionId: number) => void
 }) {
   const [verdictFilter, setVerdictFilter] = useState("all")
   const [sortKey, setSortKey] = useState<SubSortKey>("proj_pct")
@@ -473,9 +475,10 @@ export function AnalyticsSubscriptionsTable({
                   >
                     <TableCell>
                       <div className="flex flex-col gap-0.5">
-                        <span className="font-mono text-xs font-medium">
+                        <button type="button" onClick={() => onDetail(row.subscription_id)}
+                          className="text-left font-mono text-xs font-medium hover:underline">
                           {subDisplayEmail(row)}
-                        </span>
+                        </button>
                         <span className="text-[11px] text-muted-foreground">
                           {row.group_name || `分组 #${row.group_id}`}
                           {row.total_cycles > 0 ? ` · 第 ${row.cycle_index}/${row.total_cycles} 期` : ""}

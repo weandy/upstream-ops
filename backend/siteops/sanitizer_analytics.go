@@ -12,7 +12,7 @@ import (
 	"unicode"
 )
 
-// SanitizeEmailDisplay 校验并返回仅用于内存与前端展示的完整邮箱，严禁落库、写日志或外发通知。
+// SanitizeEmailDisplay validates the email field without masking the address.
 func SanitizeEmailDisplay(raw string) *string {
 	raw = strings.TrimSpace(raw)
 	if strings.IndexFunc(raw, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) || r == '<' || r == '>' }) >= 0 || strings.Count(raw, "@") != 1 {
@@ -273,6 +273,7 @@ type subWire struct {
 	ExpiresAt    *time.Time         `json:"expires_at"`
 	RevokedAt    *time.Time         `json:"revoked_at"`
 	Group        SanitizedGroupInfo `json:"group"`
+	UserEmail    string             `json:"user_email"`
 	User         userWire           `json:"user"`
 	Daily        *float64           `json:"daily_usage_usd"`
 	Weekly       *float64           `json:"weekly_usage_usd"`
@@ -296,7 +297,11 @@ func parseSubscriptionsPage(raw []byte, page int) (AnalyticsPage[SanitizedSubscr
 	return projectDirectoryPage(raw, page, 100, []string{"items", "subscriptions", "rows", "list"}, func(w subWire) (SanitizedSubscription, bool) {
 		w.Group.ID = w.GroupID
 		g := cleanGroup(w.Group)
-		return SanitizedSubscription{w.ID, w.UserID, w.GroupID, SanitizeEmailDisplay(w.User.Email), MaskEmailStrict(w.User.Email), enum(w.Status, "active", "expired", "revoked", "cancelled", "inactive"), w.StartsAt, w.ExpiresAt, w.RevokedAt, g, listWindow(g.DailyLimitUSD, w.Daily, w.DailyStart), listWindow(g.WeeklyLimitUSD, w.Weekly, w.WeeklyStart), listWindow(g.MonthlyLimitUSD, w.Monthly, w.MonthlyStart)}, w.ID > 0 && w.UserID > 0 && w.GroupID > 0
+		email := w.User.Email
+		if email == "" {
+			email = w.UserEmail
+		}
+		return SanitizedSubscription{w.ID, w.UserID, w.GroupID, SanitizeEmailDisplay(email), MaskEmailStrict(email), enum(w.Status, "active", "expired", "revoked", "cancelled", "inactive"), w.StartsAt, w.ExpiresAt, w.RevokedAt, g, listWindow(g.DailyLimitUSD, w.Daily, w.DailyStart), listWindow(g.WeeklyLimitUSD, w.Weekly, w.WeeklyStart), listWindow(g.MonthlyLimitUSD, w.Monthly, w.MonthlyStart)}, w.ID > 0 && w.UserID > 0 && w.GroupID > 0
 	})
 }
 
@@ -356,6 +361,7 @@ func ParseUsageStats(raw []byte) (*SanitizedUsageStats, error) {
 }
 
 type keyWire struct {
+	Name       string             `json:"name"`
 	ID         int64              `json:"id"`
 	GroupID    *int64             `json:"group_id"`
 	Group      SanitizedGroupInfo `json:"group"`
@@ -369,7 +375,7 @@ func ParseUserAPIKeysPage(raw []byte) (AnalyticsPage[SanitizedUserAPIKey], error
 }
 func parseUserAPIKeysPage(raw []byte, page int) (AnalyticsPage[SanitizedUserAPIKey], error) {
 	return projectDirectoryPage(raw, page, 20, []string{"items", "api_keys", "keys", "rows", "list"}, func(w keyWire) (SanitizedUserAPIKey, bool) {
-		v := SanitizedUserAPIKey{APIKeyID: w.ID, GroupID: w.GroupID, Status: enum(w.Status, "active", "disabled", "inactive", "expired", "quota_exhausted"), CreatedAt: w.CreatedAt, LastUsedAt: w.LastUsedAt}
+		v := SanitizedUserAPIKey{APIKeyID: w.ID, Name: SanitizeSafeLabel(w.Name, 128, ""), GroupID: w.GroupID, Status: enum(w.Status, "active", "disabled", "inactive", "expired", "quota_exhausted"), CreatedAt: w.CreatedAt, LastUsedAt: w.LastUsedAt}
 		if w.GroupID != nil {
 			w.Group.ID = *w.GroupID
 			v.GroupName = cleanGroup(w.Group).Name
@@ -425,6 +431,7 @@ func ParseRiskControlStatus(raw []byte) (*SanitizedRiskControlStatus, error) {
 func ParseBackupsList(raw []byte) (SanitizedBackupsResult, error) {
 	p, err := projectPage(raw, 500, []string{"items", "backups", "records", "rows", "list"}, func(w SanitizedBackup) (SanitizedBackup, bool) {
 		w.Status = enum(w.Status, "completed", "failed", "running", "in_progress", "pending", "cancelled")
+		w.FileName = SanitizeSafeLabel(w.FileName, 256, "")
 		w.BackupType = enum(w.BackupType, "postgres", "postgresql", "full", "incremental", "manual", "scheduled")
 		return w, true
 	})

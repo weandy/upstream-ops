@@ -81,7 +81,7 @@ func TestSiteOpsAnalyticsHTTPRoutes(t *testing.T) {
 		if w.Code != want || w.Header().Get("Cache-Control") != "no-store" || !json.Valid(w.Body.Bytes()) {
 			t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body.String())
 		}
-		for _, secret := range []string{"AliceRealName", "sk-canary-secret-9999", "ProdBillingKey", "deadbeef1234", "target_binding"} {
+		for _, secret := range []string{"AliceRealName", "sk-canary-secret-9999", "deadbeef1234", "target_binding"} {
 			if strings.Contains(w.Body.String(), secret) {
 				t.Fatal("HTTP 泄漏")
 			}
@@ -130,6 +130,21 @@ func TestSiteOpsAnalyticsHTTPRoutes(t *testing.T) {
 	do("GET", "/subscriptions/9", "", 404)
 	before = outbound.Load()
 	do("PUT", "/pricing/config", `{"cny_per_usd":7.2,"leverage_warn_threshold":3,"leverage_danger_threshold":5}`, 200)
+	for _, tc := range []struct {
+		body   string
+		status int
+	}{
+		{`{"sync_interval_seconds":0}`, 200},
+		{`{"sync_interval_seconds":59}`, 400},
+		{`{"sync_interval_seconds":86401}`, 400},
+		{`{"sync_interval_seconds":180}`, 200},
+	} {
+		do("PUT", "/pricing/config", tc.body, tc.status)
+		if tc.status == 200 && !strings.Contains(do("GET", "/pricing", "", 200), strings.Trim(tc.body, "{}")) {
+			t.Fatal("sync interval not persisted", tc.body)
+		}
+	}
+	do("GET", "/lights?cache_only=1", "", 200)
 	do("PUT", "/reference-prices/group/2", `{"generation":1,"currency":"CNY","monthly_minor":0}`, 200)
 	do("DELETE", "/reference-prices/group/2?generation=2", "", 409)
 	do("DELETE", "/reference-prices/group/2?generation=1", "", 200)
@@ -138,8 +153,8 @@ func TestSiteOpsAnalyticsHTTPRoutes(t *testing.T) {
 		t.Fatal("local edits made network call")
 	}
 	deny.Store(true)
-	name := "Portal 2"
-	if _, err := svc.UpdateInstance(context.Background(), inst.ID, siteops.UpdateInstanceInput{Name: &name}); err != nil {
+	replacement := "replacement-fixture"
+	if _, err := svc.UpdateInstance(context.Background(), inst.ID, siteops.UpdateInstanceInput{APIKey: &replacement}); err != nil {
 		t.Fatal(err)
 	}
 	if b := do("GET", "/lights", "", 502); !strings.Contains(b, "SITE_OPS_UNAUTHORIZED") {

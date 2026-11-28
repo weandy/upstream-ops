@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-func TestAnalyticsAdmissionBudgetAndBackoff(t *testing.T) {
+func TestAnalyticsAdmissionAndBackoff(t *testing.T) {
 	ctx := context.Background()
 	var calls atomic.Int32
 	release := make(chan struct{})
@@ -92,47 +92,21 @@ func TestAnalyticsAdmissionBudgetAndBackoff(t *testing.T) {
 	if _, e := c.ProbeHealth(ctx, inst); e != nil {
 		t.Fatal(e)
 	}
-	if n, m, d := c.BudgetHeadroomForAnalytics(2, 8000); m != 8 || d != 800 || n != 25 {
-		t.Fatalf("headroom %d %d %d", n, m, d)
-	}
-	budget, _ := testClient(srv.URL, config.SiteOpsConfig{})
-	for i := 0; i < 33; i++ {
-		inst.InstanceID = uint(1 + i/25)
-		charge, release, e := budget.reserveAudit(inst, ctx, true)
-		if e != nil {
-			t.Fatal(i, e)
-		}
-		charge()
-		release()
-	}
-	inst.InstanceID = 3
-	if _, _, e := budget.reserveAudit(inst, ctx, true); !errors.Is(e, ErrBudgetExceeded) {
-		t.Fatal("global budget")
-	}
-	budget.ResetInstanceState(1)
-	if budget.BudgetUsage(1, 8000).UsedToday != 25 {
-		t.Fatal("reset budget")
-	}
-	charge, releaseBudget, e := budget.reserveAudit(inst, ctx)
-	if e != nil {
-		t.Fatal("L1 reserved budget", e)
-	}
-	charge()
-	releaseBudget()
+	slots, _ := testClient(srv.URL, config.SiteOpsConfig{})
 	for i := 0; i < 3; i++ {
-		if e := budget.acquire(ctx, 1, time.Second, true); e != nil {
+		if e := slots.acquire(ctx, 1, time.Second, true); e != nil {
 			t.Fatal(e)
 		}
 	}
-	if e := budget.acquire(ctx, 1, time.Millisecond, true); !errors.Is(e, ErrQueueTimeout) {
+	if e := slots.acquire(ctx, 1, time.Millisecond, true); !errors.Is(e, ErrQueueTimeout) {
 		t.Fatal("P2 slot")
 	}
-	if e := budget.acquire(ctx, 1, time.Second); e != nil {
+	if e := slots.acquire(ctx, 1, time.Second); e != nil {
 		t.Fatal("L1 slot")
 	}
-	budget.release(1)
+	slots.release(1)
 	for i := 0; i < 3; i++ {
-		budget.release(1, true)
+		slots.release(1, true)
 	}
 	for _, x := range []struct {
 		header string

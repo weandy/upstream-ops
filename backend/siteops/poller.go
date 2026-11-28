@@ -29,6 +29,7 @@ const (
 )
 
 type PollerDeps struct {
+	Analytics     *AnalyticsCache
 	Store         Store
 	EventStore    EventStore
 	P1BStore      P1BStore
@@ -563,7 +564,7 @@ func (p *Poller) now() time.Time { return p.deps.Now().UTC() }
 func (w *instanceWorker) target() (TargetEndpoint, error) {
 	inst, deps := w.instance, w.poller.deps
 	target := TargetEndpoint{InstanceID: inst.ID, BaseURL: inst.BaseURL, KeyKind: inst.KeyKind,
-		CredGen: inst.CredGen, Generation: inst.Generation, ProxyEnabled: inst.ProxyEnabled, AuditBudgetPerDay: inst.AuditBudgetPerDay}
+		CredGen: inst.CredGen, Generation: inst.Generation, ProxyEnabled: inst.ProxyEnabled}
 	if deps.Validator == nil {
 		return target, ErrOriginNotAllowed
 	}
@@ -652,7 +653,7 @@ func (r *collectionRound) noteAdmin(meta UpstreamFetchMeta, err error) {
 			}
 		}
 		r.adminErr, r.haltAdmin = err, true
-	case errors.Is(err, ErrBudgetExceeded), errors.Is(err, ErrQueueTimeout), errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, ErrQueueTimeout), errors.Is(err, context.DeadlineExceeded):
 		r.haltAdmin = true
 	}
 }
@@ -880,6 +881,7 @@ func (r *collectionRound) collectAdmin(ctx context.Context, target TargetEndpoin
 	}
 	in.FallbackUsed = approvedFallback(meta.FallbackUsed)
 	if notModified(meta) && w.last != nil {
+		w.collectAnalyticsConcurrency(ctx, r, target)
 		return meta
 	}
 	var concurrencyMeta, availabilityMeta UpstreamFetchMeta
@@ -909,12 +911,22 @@ func (r *collectionRound) collectAdmin(ctx context.Context, target TargetEndpoin
 	}
 	if (len(w.groupMetadata) == 0 || r.now.Sub(r.caps[EndpointGroupsAll].CheckedAt) >= metadataRefreshPeriod) &&
 		(in.Concurrency != nil || in.Availability != nil) {
-		groups, _ := roundFetch(r, ctx, EndpointGroupsAll, "", make(FieldQualityMap), func() ([]SanitizedGroupInfo, UpstreamFetchMeta, error) {
-			return client.FetchGroupsAll(ctx, target)
+		groups, groupMeta := roundFetch(r, ctx, EndpointGroupsAll, "", make(FieldQualityMap), func() ([]SanitizedGroupInfo, UpstreamFetchMeta, error) {
+			return pollerAnalyticsProjection(ctx, w.poller.deps.Analytics, target, EndpointAnalyticsGroups, leafOptions{
+				force: true,
+				reuse: func(entry leafEntry) bool {
+					return r.now.Sub(*entry.meta.VerifiedAt) < metadataRefreshPeriod
+				},
+			}, func(ctx context.Context) ([]SanitizedGroupInfo, UpstreamFetchMeta, error) {
+				return client.FetchGroupsAll(ctx, target)
+			})
 		})
 		if groups != nil {
 			w.groupMetadata = groups
-			w.groupVerifiedAt = r.now
+			w.groupVerifiedAt = groupMeta.VerifiedAt
+			if w.groupVerifiedAt.IsZero() {
+				w.groupVerifiedAt = r.now
+			}
 		}
 	}
 	in.Groups = w.groupMetadata
@@ -970,24 +982,54 @@ func (r *collectionRound) collectAdmin(ctx context.Context, target TargetEndpoin
 		}
 		w.collectPassivePoolForecast(ctx, r, p1b, target, in, quality)
 	}
-	if p2, ok := client.(P2AnalyticsClient); ok && r.authenticated && !r.haltAdmin && ctx.Err() == nil && !r.skip(EndpointUserConcurrency) {
-		if ps, ok := w.poller.deps.Store.(UserConcurrencyPeakStore); ok {
-			con, cmeta, cerr := p2.FetchUserConcurrency(ctx, target)
-			if cerr != nil {
-				if errors.Is(cerr, ErrForbidden) || errors.Is(cerr, ErrOpsDisabled) || errors.Is(cerr, ErrUnsupportedRoute) {
-					r.capability(EndpointUserConcurrency, cmeta, cerr)
-				}
-			} else {
-				r.capability(EndpointUserConcurrency, cmeta, nil)
-				cfg := analyticsConfig(w.instance)
-				if samples := buildUserConcurrencyPeakSamples(con, cfg.HighConcurrencyPct); len(samples) > 0 {
-					todayStr := r.now.In(locUTC8).Format(time.DateOnly)
-					_ = ps.RecordUserConcurrencyPeaks(ctx, w.instance.ID, todayStr, r.now, samples)
-				}
-			}
-		}
-	}
+	w.collectAnalyticsConcurrency(ctx, r, target)
 	return meta
+}
+
+func pollerAnalyticsProjection[T any](ctx context.Context, cache *AnalyticsCache, target TargetEndpoint, endpoint string, options leafOptions, fetch func(context.Context) (T, UpstreamFetchMeta, error)) (T, UpstreamFetchMeta, error) {
+	if cache == nil {
+		return fetch(ctx)
+	}
+	scope := cache.scope(target.InstanceID, target.Generation, target.CredGen)
+	scope.binding = analyticsTargetBinding(target.BaseURL)
+	value, meta, _, err := loadProjection(ctx, cache, newLeafKey(scope, endpoint, "GET", nil), options, fetch)
+	upstream := UpstreamFetchMeta{Endpoint: endpoint}
+	if err == nil {
+		upstream.HTTPStatus = 200
+		upstream.ObservedAt, upstream.VerifiedAt = *meta.ObservedAt, *meta.VerifiedAt
+	}
+	return value, upstream, err
+}
+
+func (w *instanceWorker) collectAnalyticsConcurrency(ctx context.Context, r *collectionRound, target TargetEndpoint) {
+	p2, supported := w.poller.deps.Client.(P2AnalyticsClient)
+	peaks, canSample := w.poller.deps.Store.(UserConcurrencyPeakStore)
+	if !supported || !canSample || !r.authenticated || r.haltAdmin || ctx.Err() != nil || r.skip(EndpointUserConcurrency) {
+		return
+	}
+	_, clientFences := p2.(*Client)
+	con, meta, err := pollerAnalyticsProjection(ctx, w.poller.deps.Analytics, target, EndpointUserConcurrency, leafOptions{
+		force: true, clientFences: clientFences,
+	}, func(ctx context.Context) (SanitizedUserConcurrencyMap, UpstreamFetchMeta, error) {
+		return p2.FetchUserConcurrency(ctx, target)
+	})
+	if err != nil {
+		if errors.Is(err, ErrRateLimited) {
+			r.noteAdmin(meta, err)
+		} else if errors.Is(err, ErrForbidden) || errors.Is(err, ErrOpsDisabled) || errors.Is(err, ErrUnsupportedRoute) {
+			r.capability(EndpointUserConcurrency, meta, err)
+		}
+		return
+	}
+	r.capability(EndpointUserConcurrency, meta, nil)
+	cfg := analyticsConfig(w.instance)
+	if latest, err := w.poller.deps.Store.GetInstance(ctx, w.instance.ID); err == nil && latest.Generation == w.instance.Generation {
+		cfg = analyticsConfig(*latest)
+	}
+	if samples := buildUserConcurrencyPeakSamples(con, cfg.HighConcurrencyPct); len(samples) > 0 {
+		today := r.now.In(locUTC8).Format(time.DateOnly)
+		_ = peaks.RecordUserConcurrencyPeaks(ctx, w.instance.ID, today, r.now, samples)
+	}
 }
 
 func notModified(meta UpstreamFetchMeta) bool { return meta.NotModified || meta.HTTPStatus == 304 }
@@ -1189,7 +1231,7 @@ func (w *instanceWorker) probe(commitCtx, batch context.Context) (*ProbeReport, 
 
 func safeProbeError(err error) error {
 	for _, known := range []error{context.Canceled, context.DeadlineExceeded, ErrUnauthorized, ErrForbidden, ErrRateLimited,
-		ErrBudgetExceeded, ErrQueueTimeout, ErrOriginNotAllowed, ErrRedirectBlocked, ErrOpsDisabled, ErrUnsupportedRoute} {
+		ErrQueueTimeout, ErrOriginNotAllowed, ErrRedirectBlocked, ErrOpsDisabled, ErrUnsupportedRoute} {
 		if errors.Is(err, known) {
 			return known
 		}
@@ -1214,8 +1256,6 @@ func siteOpsErrorCode(err error) string {
 		return ErrCodeOriginNotAllowed
 	case errors.Is(err, ErrRedirectBlocked):
 		return ErrCodeRedirectBlocked
-	case errors.Is(err, ErrBudgetExceeded):
-		return ErrCodeBudgetExceeded
 	case errors.Is(err, ErrQueueTimeout):
 		return ErrCodeQueueTimeout
 	case errors.Is(err, ErrRateLimited):
@@ -1235,7 +1275,7 @@ func siteOpsErrorCode(err error) string {
 
 func approvedErrorCode(code string) string {
 	switch code {
-	case ErrCodeAuthRequired, ErrCodeOriginNotAllowed, ErrCodeRedirectBlocked, ErrCodeBudgetExceeded, ErrCodeQueueTimeout,
+	case ErrCodeAuthRequired, ErrCodeOriginNotAllowed, ErrCodeRedirectBlocked, ErrCodeQueueTimeout,
 		ErrCodeRateLimited, ErrCodeUnauthorized, ErrCodeForbidden, ErrCodeOpsDisabled, ErrCodeUnsupportedRoute, ErrCodeUpstreamError:
 		return code
 	default:

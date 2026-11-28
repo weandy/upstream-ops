@@ -29,11 +29,11 @@ func noAnalyticsCanaries(t *testing.T, b []byte) {
 		}
 	}
 }
-func noNonEmailCanaries(t *testing.T, b []byte) {
+func noSecretCanaries(t *testing.T, b []byte) {
 	t.Helper()
-	for _, secret := range []string{"AliceRealName", "sk-canary-secret-9999", "ProdBillingKey", "canaryhint", "deadbeef1234", "/var/lib/sub2api/backups/prod.sql.gz"} {
+	for _, secret := range []string{"AliceRealName", "sk-canary-secret-9999", "canaryhint", "deadbeef1234"} {
 		if strings.Contains(string(b), secret) {
-			t.Fatal("非邮箱隐私投影泄漏")
+			t.Fatal("unexpected unprojected field")
 		}
 	}
 }
@@ -69,9 +69,10 @@ func TestAnalyticsProjectionAndPrivacyCanaries(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				allowDisplayEmail := tc.name == "ParseUsersPage" || tc.name == "ParseSubscriptionsPage"
-				if allowDisplayEmail {
-					noNonEmailCanaries(t, b)
+				allowBusinessFields := tc.name == "ParseUsersPage" || tc.name == "ParseSubscriptionsPage" ||
+					tc.name == "ParseUserAPIKeysPage" || tc.name == "ParseBackupsList"
+				if allowBusinessFields {
+					noSecretCanaries(t, b)
 				} else {
 					noAnalyticsCanaries(t, b)
 				}
@@ -83,8 +84,8 @@ func TestAnalyticsProjectionAndPrivacyCanaries(t *testing.T) {
 				c.mu.Lock()
 				entry := c.entries[key].Value.(leafEntry)
 				c.mu.Unlock()
-				if allowDisplayEmail {
-					noNonEmailCanaries(t, entry.data)
+				if allowBusinessFields {
+					noSecretCanaries(t, entry.data)
 				} else {
 					noAnalyticsCanaries(t, entry.data)
 				}
@@ -120,8 +121,7 @@ func TestAnalyticsProjectionAndPrivacyCanaries(t *testing.T) {
 	}
 }
 
-func TestAnalyticsPrivacyAcrossServiceOutputs(t *testing.T) {
-	// 使用独立临时库，将相同哨兵同时送入真实 HTTP、白名单投影与序列化链路。
+func TestAnalyticsPersistedBusinessFieldsAndSecretProjection(t *testing.T) {
 	ctx := context.Background()
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -185,47 +185,49 @@ func TestAnalyticsPrivacyAcrossServiceOutputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 用户接口仅在内存与 HTTP 响应直出完整邮箱，严禁泄漏其他敏感字段；风控灯与日报严格零邮箱。
-	if b, err := json.Marshal(result); err != nil {
-		t.Fatal(err)
-	} else {
-		noNonEmailCanaries(t, b)
+	if len(result.APIKeys.Items) != 1 || result.APIKeys.Items[0].Name != "ProdBillingKey" ||
+		lights.Backup.FileName != "/var/lib/sub2api/backups/prod.sql.gz" {
+		t.Fatal("missing business names")
 	}
-	for _, out := range []any{lights, report} {
+	for _, out := range []any{result, lights, report} {
 		b, err := json.Marshal(out)
 		if err != nil {
 			t.Fatal(err)
 		}
-		noAnalyticsCanaries(t, b)
+		noSecretCanaries(t, b)
 	}
 	if log.Len() == 0 {
-		t.Fatal("未捕获请求日志")
+		t.Fatal("expected request logging")
 	}
 	noAnalyticsCanaries(t, log.Bytes())
-	svc.analytics.mu.Lock()
-	for _, e := range svc.analytics.entries {
-		noNonEmailCanaries(t, e.Value.(leafEntry).data)
-	}
-	svc.analytics.mu.Unlock()
-	var tables []string
-	if err = db.Raw("SELECT name FROM sqlite_master WHERE type='table'").Scan(&tables).Error; err != nil {
+	var rows []storage.SiteOpsAnalyticsSnapshot
+	if err := db.Find(&rows).Error; err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range tables {
-		var rows []map[string]any
-		if err := db.Table(name).Find(&rows).Error; err != nil {
-			t.Fatal(err)
+	payloads := make(map[string]string, len(rows))
+	for _, row := range rows {
+		noSecretCanaries(t, []byte(row.PayloadJSON))
+		payloads[row.Endpoint] = row.PayloadJSON
+	}
+	for ep, want := range map[string]string{
+		EndpointUsersPage:   "alice.chen@portal.example.com",
+		EndpointUserAPIKeys: "ProdBillingKey",
+		EndpointBackups:     "/var/lib/sub2api/backups/prod.sql.gz",
+	} {
+		if !strings.Contains(payloads[ep], want) {
+			t.Fatalf("missing projected data in %s snapshot", ep)
 		}
-		for _, row := range rows {
-			for _, v := range row {
-				switch x := v.(type) {
-				case string:
-					noAnalyticsCanaries(t, []byte(x))
-				case []byte:
-					noAnalyticsCanaries(t, x)
-				}
-			}
-		}
+	}
+	svc.Stop()
+	restarted, _ := NewDefaultService(db, cipher, config.SiteOpsConfig{AllowLoopback: true}, config.ProxyConfig{}, config.UpstreamConfig{}, true, nil)
+	defer restarted.Stop()
+	up.Close()
+	cached, err := restarted.GetAnalyticsUsers(ctx, inst.ID, AnalyticsUsersQuery{Page: 1, CacheOnly: true})
+	if err != nil || !cached.FromCache || len(cached.Users.Items) != 1 || (cached.Users.Items[0].Email == nil || *cached.Users.Items[0].Email != "alice.chen@portal.example.com") {
+		t.Fatalf("restart did not restore the user snapshot: %v", err)
+	}
+	if observed := cached.Domains["users"].ObservedAt; observed == nil || !observed.Equal(*result.Domains["users"].ObservedAt) {
+		t.Fatal("restart altered the upstream observation time")
 	}
 }
 

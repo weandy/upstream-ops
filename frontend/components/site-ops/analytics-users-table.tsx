@@ -151,12 +151,14 @@ export function AnalyticsUsersTable({
   data,
   onTop,
   onPage,
+  onDetail,
   onComposeMail,
   disabled,
 }: {
   data: SiteOpsAnalyticsUsersResponse
   onTop: (n: number) => void
   onPage: (page: number) => void
+  onDetail: (userId: number) => void
   onComposeMail?: (userIds: number[], sourceLabel: string) => void
   disabled: boolean
 }) {
@@ -837,7 +839,10 @@ export function AnalyticsUsersTable({
                     <TableCell>
                       <div className="flex flex-col gap-0.5">
                         <div className="inline-flex items-center gap-1.5">
-                          <span className="font-mono text-xs font-medium">{item.email}</span>
+                          <button type="button" onClick={() => onDetail(u.user_id)}
+                            className="text-left font-mono text-xs font-medium hover:underline">
+                            {item.email}
+                          </button>
                           <button
                             type="button"
                             aria-label={`复制 ${item.email}`}

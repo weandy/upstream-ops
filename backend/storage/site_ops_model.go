@@ -19,7 +19,6 @@ type SiteOpsInstance struct {
 	Enabled             bool       `gorm:"not null;default:true;index" json:"enabled"`
 	SortOrder           int        `gorm:"not null;default:0" json:"sort_order"`
 	PollIntervalSeconds int        `gorm:"not null;default:60" json:"poll_interval_seconds"`
-	AuditBudgetPerDay   int        `gorm:"not null;default:8000" json:"audit_budget_per_day"`
 	CapabilitiesJSON    string     `gorm:"type:text" json:"capabilities_json,omitempty"`
 	LastReachability    string     `gorm:"size:24;not null;default:'unknown'" json:"last_reachability"`
 	LastStatus          string     `gorm:"size:24;not null;default:'pending'" json:"last_status"`
@@ -228,6 +227,22 @@ type SiteOpsReferencePrice struct {
 }
 
 func (SiteOpsReferencePrice) TableName() string { return "site_ops_reference_prices" }
+
+type SiteOpsAnalyticsSnapshot struct {
+	ID            uint      `gorm:"primaryKey"`
+	InstanceID    uint      `gorm:"not null;uniqueIndex:uniq_so_analytics,priority:1"`
+	TargetBinding string    `gorm:"size:64;not null;uniqueIndex:uniq_so_analytics,priority:2"`
+	Endpoint      string    `gorm:"size:64;not null;uniqueIndex:uniq_so_analytics,priority:3"`
+	Method        string    `gorm:"size:8;not null;uniqueIndex:uniq_so_analytics,priority:4"`
+	ParamsHash    string    `gorm:"size:64;not null;uniqueIndex:uniq_so_analytics,priority:5"`
+	PayloadJSON   string    `gorm:"type:text;not null"`
+	ObservedAt    time.Time `gorm:"not null"`
+	VerifiedAt    time.Time `gorm:"not null"`
+	ExpiresAt     *time.Time
+	UpdatedAt     time.Time `gorm:"not null"`
+}
+
+func (SiteOpsAnalyticsSnapshot) TableName() string { return "site_ops_analytics_snapshots" }
 
 // SiteOpsUserConcurrencyPeak 每分钟采样记录的单用户并发峰值表（按 UTC+8 日期滚动保留 7 天，严格零用户 PII）。
 // 仅记录纯数字 user_id 与并发水位高点，不落库邮箱、用户名或 API Key。

@@ -231,6 +231,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&SiteOpsAccountWindowSample{},
 		&SiteOpsAccountCost{},
 		&SiteOpsReferencePrice{},
+		&SiteOpsAnalyticsSnapshot{},
 		&SiteOpsUserConcurrencyPeak{},
 	); err != nil {
 		return err

@@ -58,9 +58,6 @@ func TestHealthAndRedirectPolicy(t *testing.T) {
 	if err != nil || !health.Reachable || health.HTTPStatus != 200 || health.CheckedAt.IsZero() {
 		t.Fatalf("health = %+v, %v", health, err)
 	}
-	if usage := client.BudgetUsage(inst.InstanceID, 0); usage.UsedToday != 0 {
-		t.Fatalf("health was charged: %+v", usage)
-	}
 	inst.BaseURL = destination.URL
 	if _, _, err := client.FetchSystemVersion(ctx, inst); !errors.Is(err, ErrOriginNotAllowed) {
 		t.Fatalf("unapproved origin = %v", err)
@@ -74,7 +71,7 @@ func TestHealthAndRedirectPolicy(t *testing.T) {
 	}
 }
 
-func TestConditionalObservationAndAuditBudget(t *testing.T) {
+func TestConditionalObservationAndETagIsolation(t *testing.T) {
 	var hits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch hits.Add(1) {
@@ -93,11 +90,11 @@ func TestConditionalObservationAndAuditBudget(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 			io.WriteString(w, "raw upstream detail")
 		default:
-			t.Error("budget allowed an unexpected call")
+			t.Error("unexpected extra call")
 		}
 	}))
 	defer server.Close()
-	client, inst := testClient(server.URL, config.SiteOpsConfig{DefaultAuditBudgetPerDay: 3})
+	client, inst := testClient(server.URL, config.SiteOpsConfig{})
 	ctx := context.Background()
 	first, baseline, err := client.FetchSystemVersion(ctx, inst)
 	if err != nil || first.Version != "v0.2.24" || baseline.ObservedAt.IsZero() {
@@ -114,47 +111,9 @@ func TestConditionalObservationAndAuditBudget(t *testing.T) {
 		denied.ErrorCode != ErrCodeForbidden || strings.Contains(denied.SanitizedError, "raw upstream detail") {
 		t.Fatalf("403 response = %+v, %v", denied, err)
 	}
-	if _, _, err := client.FetchSystemVersion(ctx, inst); !errors.Is(err, ErrBudgetExceeded) || hits.Load() != 3 {
-		t.Fatalf("budget exceeded = %v; hits = %d", err, hits.Load())
-	}
-	usage := client.BudgetUsage(inst.InstanceID, 0)
-	if usage.UsedToday != 3 || usage.UsedLastMin != 3 || usage.DailyLimit != 3 || usage.PerMinLimit != 12 ||
-		usage.ResetAt == nil || usage.ResetAt.Hour() != 0 || usage.ResetAt.Location() != time.UTC {
-		t.Fatalf("usage = %+v", usage)
-	}
 	client.ResetInstanceState(inst.InstanceID)
-	// ResetInstanceState must clear ETag cache while preserving daily audit budget accounting.
-	if _, _, err := client.FetchSystemVersion(ctx, inst); !errors.Is(err, ErrBudgetExceeded) || hits.Load() != 3 {
-		t.Fatalf("reset should preserve daily budget: err = %v; hits = %d", err, hits.Load())
-	}
-	inst.AuditBudgetPerDay = 4
 	if _, _, err := client.FetchSystemVersion(ctx, inst); err != nil || hits.Load() != 4 {
-		t.Fatalf("fetch after reset with raised budget = %v; hits = %d", err, hits.Load())
-	}
-}
-
-func TestAuditMinuteLimitAndUTCDateRollover(t *testing.T) {
-	client, inst := testClient("http://portal.example.com", config.SiteOpsConfig{})
-	inst.AuditBudgetPerDay = 2400
-	for i := 0; i < 12; i++ {
-		charge, release, err := client.reserveAudit(inst, context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		charge()
-		release()
-	}
-	if _, _, err := client.reserveAudit(inst, context.Background()); !errors.Is(err, ErrBudgetExceeded) {
-		t.Fatalf("minute limit = %v", err)
-	}
-	now := time.Date(2026, 11, 24, 0, 0, 30, 0, time.UTC)
-	window := auditWindow{
-		date: "2026-11-23", used: 10,
-		recent: []time.Time{now.Add(-time.Minute), now.Add(-45 * time.Second)},
-	}
-	window.advance(now)
-	if window.date != "2026-11-24" || window.used != 0 || len(window.recent) != 1 {
-		t.Fatalf("rolled window = %+v", window)
+		t.Fatalf("fetch after reset = %v; hits = %d", err, hits.Load())
 	}
 }
 
@@ -348,8 +307,8 @@ func TestSharedFlightCancellation(t *testing.T) {
 					t.Fatalf("second caller = %v", err)
 				}
 			}
-			if requests.Load() != 1 || client.BudgetUsage(inst.InstanceID, 0).UsedToday != 1 {
-				t.Fatalf("shared request = %d HTTP calls, %+v", requests.Load(), client.BudgetUsage(inst.InstanceID, 0))
+			if requests.Load() != 1 {
+				t.Fatalf("shared request = %d HTTP calls", requests.Load())
 			}
 		})
 	}

@@ -114,6 +114,11 @@ func (s *SiteOpsStore) UpdateInstance(ctx context.Context, inst *SiteOpsInstance
 				return mailError(err)
 			}
 		}
+		if inst.BaseURL != current.BaseURL || inst.CredGen != current.CredGen || inst.APIKeyCipher != current.APIKeyCipher || inst.KeyKind != current.KeyKind {
+			if err := clearAnalyticsSnapshots(tx, inst.ID, "", ""); err != nil {
+				return err
+			}
+		}
 		batch, err := activeMailBatch(tx, inst.ID)
 		if err != nil {
 			return mailError(err)
@@ -123,7 +128,7 @@ func (s *SiteOpsStore) UpdateInstance(ctx context.Context, inst *SiteOpsInstance
 				return mailError(err)
 			}
 		}
-		fields := []string{"name", "slug", "base_url", "api_key_cipher", "api_key_hint", "key_kind", "cred_gen", "generation", "proxy_enabled", "enabled", "sort_order", "poll_interval_seconds", "audit_budget_per_day"}
+		fields := []string{"name", "slug", "base_url", "api_key_cipher", "api_key_hint", "key_kind", "cred_gen", "generation", "proxy_enabled", "enabled", "sort_order", "poll_interval_seconds"}
 		if inst.BaseURL != current.BaseURL || inst.CredGen != current.CredGen || inst.KeyKind != current.KeyKind || inst.ProxyEnabled != current.ProxyEnabled {
 			fields = append(fields, "capabilities_json", "last_reachability", "last_status", "last_health_score", "last_version", "last_observed_at", "last_verified_at", "backoff_until", "last_error_code", "last_error_summary")
 		}
@@ -158,6 +163,9 @@ func (s *SiteOpsStore) DeleteInstance(ctx context.Context, id uint) error {
 			return err
 		}
 		if err := tx.Where("instance_id = ?", id).Delete(&SiteOpsReferencePrice{}).Error; err != nil {
+			return err
+		}
+		if err := clearAnalyticsSnapshots(tx, id, "", ""); err != nil {
 			return err
 		}
 		if err := tx.Where("instance_id = ?", id).Delete(&SiteOpsUserConcurrencyPeak{}).Error; err != nil {
@@ -733,6 +741,103 @@ func (s *SiteOpsStore) UpdateAnalyticsConfig(ctx context.Context, id uint, confi
 		return err
 	}
 	return res.Error
+}
+
+func (s *SiteOpsStore) GetAnalyticsSnapshot(ctx context.Context, id uint, binding, endpoint, method, paramsHash string) (*SiteOpsAnalyticsSnapshot, error) {
+	var row SiteOpsAnalyticsSnapshot
+	err := s.db.WithContext(ctx).Where("instance_id = ? AND target_binding = ? AND endpoint = ? AND method = ? AND params_hash = ?", id, binding, endpoint, method, paramsHash).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	return &row, err
+}
+
+func (s *SiteOpsStore) UpsertAnalyticsSnapshot(ctx context.Context, generation int64, row SiteOpsAnalyticsSnapshot) error {
+	return s.UpsertAnalyticsSnapshots(ctx, row.InstanceID, generation, []SiteOpsAnalyticsSnapshot{row})
+}
+
+type analyticsSnapshotKey struct {
+	binding, endpoint, method, paramsHash string
+}
+
+func snapshotNewerOrEqual(a, b SiteOpsAnalyticsSnapshot) bool {
+	if a.ObservedAt.After(b.ObservedAt) {
+		return true
+	}
+	return a.ObservedAt.Equal(b.ObservedAt) && !a.VerifiedAt.Before(b.VerifiedAt)
+}
+
+func (s *SiteOpsStore) UpsertAnalyticsSnapshots(ctx context.Context, id uint, generation int64, snapshots []SiteOpsAnalyticsSnapshot) error {
+	if len(snapshots) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	dedup := make(map[analyticsSnapshotKey]int, len(snapshots))
+	rows := make([]SiteOpsAnalyticsSnapshot, 0, len(snapshots))
+	for _, item := range snapshots {
+		item.ID, item.InstanceID, item.UpdatedAt = 0, id, now
+		item.ObservedAt, item.VerifiedAt = item.ObservedAt.UTC(), item.VerifiedAt.UTC()
+		if item.ExpiresAt != nil {
+			exp := item.ExpiresAt.UTC()
+			item.ExpiresAt = &exp
+		}
+		k := analyticsSnapshotKey{item.TargetBinding, item.Endpoint, item.Method, item.ParamsHash}
+		if idx, exists := dedup[k]; exists {
+			if snapshotNewerOrEqual(item, rows[idx]) {
+				rows[idx] = item
+			}
+			continue
+		}
+		dedup[k] = len(rows)
+		rows = append(rows, item)
+	}
+	return s.withAnalyticsGeneration(ctx, id, generation, func(tx *gorm.DB, _ *SiteOpsInstance) error {
+		for _, row := range rows {
+			var existing SiteOpsAnalyticsSnapshot
+			err := tx.Where(
+				"instance_id = ? AND target_binding = ? AND endpoint = ? AND method = ? AND params_hash = ?",
+				id, row.TargetBinding, row.Endpoint, row.Method, row.ParamsHash,
+			).Take(&existing).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				if err := tx.Create(&row).Error; err != nil {
+					return err
+				}
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if snapshotNewerOrEqual(row, existing) {
+				if err := tx.Model(&SiteOpsAnalyticsSnapshot{}).Where("id = ?", existing.ID).Updates(map[string]any{
+					"payload_json": row.PayloadJSON,
+					"observed_at":  row.ObservedAt,
+					"verified_at":  row.VerifiedAt,
+					"expires_at":   row.ExpiresAt,
+					"updated_at":   row.UpdatedAt,
+				}).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func clearAnalyticsSnapshots(tx *gorm.DB, id uint, binding, endpoint string) error {
+	tx = tx.Where("instance_id = ?", id)
+	if binding != "" {
+		tx = tx.Where("target_binding = ?", binding)
+	}
+	if endpoint != "" {
+		tx = tx.Where("endpoint = ?", endpoint)
+	}
+	return tx.Delete(&SiteOpsAnalyticsSnapshot{}).Error
+}
+
+func (s *SiteOpsStore) ClearAnalyticsSnapshots(ctx context.Context, id uint, generation int64, binding, endpoint string) error {
+	return s.withAnalyticsGeneration(ctx, id, generation, func(tx *gorm.DB, _ *SiteOpsInstance) error {
+		return clearAnalyticsSnapshots(tx, id, binding, endpoint)
+	})
 }
 
 // RecordUserConcurrencyPeaks 按 UTC+8 自然日更新单用户并发峰值高水位（仅存数字 user_id，零 PII）。

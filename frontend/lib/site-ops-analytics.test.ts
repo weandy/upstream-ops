@@ -8,33 +8,48 @@ import type {
 } from "./site-ops-types"
 
 const {
-  analyticsDeadline,
+  analyticsElapsed,
+  analyticsObservedAt,
+  analyticsSyncIntervalLabel,
+  defaultAnalyticsSyncSeconds,
+  parseAnalyticsSyncInterval,
   countAbnormalAccounts,
   isAbnormalAccountStatus,
   subscriptionCacheOnly,
 }: typeof import("./site-ops-analytics") =
   await import(new URL("./site-ops-analytics.ts", import.meta.url).href)
 
-test("浏览器时钟偏移时按业务域剩余 TTL 清屏", () => {
+test("snapshot timestamps use the actual upstream observation", () => {
   const server = Date.UTC(2025, 0, 1)
-  const domain = (ms: number) => ({
-    quality: "trusted" as const, expires_at: new Date(server + ms).toISOString(),
-    observed_at: null, verified_at: null, reason: "",
+  const meta = (at: number | null) => ({
+    quality: "stale" as const, expires_at: new Date(server - 10_000).toISOString(),
+    observed_at: at === null ? null : new Date(at).toISOString(), verified_at: new Date(server).toISOString(),
   })
   const base: SiteOpsAnalyticsMeta = {
     generation: 1, instance_id: 1, as_of: new Date(server).toISOString(),
-    from_cache: true, backoff_until: null, domains: {},
+    from_cache: true, backoff_until: null,
+    domains: { users: meta(server - 32_000), backups: meta(server - 5_000), subscriptions: meta(null) },
   }
-  for (const local of [server + 600_000, server - 600_000]) {
-    for (const key of ["users", "subscriptions", "user_keys", "subscription_progress"]) {
-      assert.equal(analyticsDeadline({ ...base, domains: { [key]: domain(120_000), groups: domain(1) } }, local), local + 120_000)
-    }
-    assert.equal(analyticsDeadline({ ...base, domains: { users: domain(120_000), user_stats: domain(30_000) } }, local), local + 30_000)
-    assert.equal(analyticsDeadline({ ...base, domains: { models: domain(120_000), market_groups: domain(45_000), subscriptions: domain(1) } }, local), local + 45_000)
-    assert.equal(analyticsDeadline({ ...base, domains: { risk_control: domain(120_000), backups: domain(20_000) } }, local), local + 20_000)
-    assert.equal(analyticsDeadline({ ...base, domains: { users: domain(-1) } }, local), local)
-    assert.equal(analyticsDeadline({ ...base, as_of: "", domains: { users: domain(10_000) } }, local), server + 10_000)
-  }
+  assert.equal(analyticsObservedAt(base, ["users", "subscriptions"]), server - 32_000)
+  assert.equal(analyticsObservedAt(base, ["users", "backups"]), server - 5_000)
+  assert.equal(analyticsObservedAt(base, ["subscriptions"]), undefined)
+  assert.equal(analyticsElapsed(server - 32_000, server), "32 秒前")
+  assert.equal(analyticsElapsed(server - 120_000, server), "2 分钟前")
+  assert.equal(analyticsElapsed(server + 1000, server), "0 秒前")
+})
+
+test("automatic sync interval preserves zero and validates custom units", () => {
+  assert.equal(parseAnalyticsSyncInterval("0", "seconds"), 0)
+  assert.equal(parseAnalyticsSyncInterval("1.5", "minutes"), 90)
+  assert.equal(parseAnalyticsSyncInterval("1440", "minutes"), 86400)
+  assert.equal(parseAnalyticsSyncInterval("60.3", "seconds"), undefined)
+  assert.equal(parseAnalyticsSyncInterval("59", "seconds"), undefined)
+  assert.equal(parseAnalyticsSyncInterval("1441", "minutes"), undefined)
+  assert.equal(parseAnalyticsSyncInterval("", "seconds"), undefined)
+  assert.equal(defaultAnalyticsSyncSeconds, 300)
+  assert.equal(analyticsSyncIntervalLabel(0), "已关闭")
+  assert.equal(analyticsSyncIntervalLabel(60), "每 1 分钟")
+  assert.equal(analyticsSyncIntervalLabel(300), "每 5 分钟")
 })
 
 test("进入订阅首面可在 LRU 未命中时读取上游", () => {
@@ -43,6 +58,7 @@ test("进入订阅首面可在 LRU 未命中时读取上游", () => {
   assert.equal(subscriptionCacheOnly("refresh", false), false)
   assert.equal(subscriptionCacheOnly("refresh", true), false)
   assert.equal(subscriptionCacheOnly("reprice", false), true)
+  assert.equal(subscriptionCacheOnly("snapshot", false), true)
 })
 
 function makeAccount(partial: Partial<SiteOpsAccountStatusItem> = {}): SiteOpsAccountStatusItem {

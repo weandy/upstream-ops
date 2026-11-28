@@ -49,9 +49,8 @@ func (s *Service) targetForInstance(inst storage.SiteOpsInstance) (TargetEndpoin
 		BaseURL:           inst.BaseURL,
 		KeyKind:           inst.KeyKind,
 		CredGen:           inst.CredGen,
-		Generation:        inst.Generation,
-		ProxyEnabled:      inst.ProxyEnabled,
-		AuditBudgetPerDay: inst.AuditBudgetPerDay,
+		Generation:   inst.Generation,
+		ProxyEnabled: inst.ProxyEnabled,
 	}
 	if s.deps.Validator == nil {
 		return target, ErrOriginNotAllowed
@@ -281,7 +280,7 @@ func (s *Service) fetchAccountStatsBounded(
 				if errors.Is(fetchErr, ErrUnauthorized) {
 					halted = true
 				}
-			case errors.Is(fetchErr, ErrRateLimited), errors.Is(fetchErr, ErrBudgetExceeded):
+			case errors.Is(fetchErr, ErrRateLimited):
 				halted = true
 			}
 		}(accID)

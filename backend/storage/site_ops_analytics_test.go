@@ -97,3 +97,53 @@ func TestSiteOpsAnalyticsStorage(t *testing.T) {
 		t.Fatal("orphan price")
 	}
 }
+
+func TestSiteOpsAnalyticsSnapshotOrderingAndScope(t *testing.T) {
+	ctx := context.Background()
+	store := newTestSiteOpsStore(t)
+	inst := createTestSiteOpsInstance(t, store, "portal", true, 0)
+	at := time.Now().UTC().Truncate(time.Second)
+	row := SiteOpsAnalyticsSnapshot{
+		InstanceID: inst.ID, TargetBinding: "origin", Endpoint: "users", Method: "GET",
+		ParamsHash: "params", PayloadJSON: "[]", ObservedAt: at, VerifiedAt: at,
+	}
+	other := row
+	other.Endpoint = "subs"
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(key SiteOpsAnalyticsSnapshot) *SiteOpsAnalyticsSnapshot {
+		t.Helper()
+		got, err := store.GetAnalyticsSnapshot(ctx, inst.ID, key.TargetBinding, key.Endpoint, key.Method, key.ParamsHash)
+		must(err)
+		return got
+	}
+	must(store.UpsertAnalyticsSnapshots(ctx, inst.ID, inst.Generation, []SiteOpsAnalyticsSnapshot{row, other}))
+	older := row
+	older.ObservedAt = at.Add(-time.Minute)
+	must(store.UpsertAnalyticsSnapshot(ctx, inst.Generation, older))
+	if got := read(row); got == nil || !got.ObservedAt.Equal(at) {
+		t.Fatal("older observation replaced latest snapshot")
+	}
+	must(store.ClearAnalyticsSnapshots(ctx, inst.ID, inst.Generation, row.TargetBinding, row.Endpoint))
+	if read(row) != nil || read(other) == nil {
+		t.Fatal("endpoint cleanup did not preserve unrelated snapshots")
+	}
+	inst.Generation++
+	inst.CredGen++
+	must(store.UpdateInstance(ctx, &inst))
+	if read(other) != nil {
+		t.Fatal("rotation left old snapshots behind")
+	}
+	if err := store.UpsertAnalyticsSnapshot(ctx, inst.Generation-1, row); !errors.Is(err, ErrSiteOpsGenerationMismatch) {
+		t.Fatal("stale writer was not rejected", err)
+	}
+	must(store.UpsertAnalyticsSnapshot(ctx, inst.Generation, row))
+	must(store.DeleteInstance(ctx, inst.ID))
+	if read(row) != nil {
+		t.Fatal("orphan snapshot")
+	}
+}

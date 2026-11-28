@@ -37,8 +37,8 @@ func TestAnalyticsCacheAndSingleflightAndTokens(t *testing.T) {
 		t.Fatal(m, err)
 	}
 	clock.add(time.Second)
-	if _, _, _, err := loadProjection(ctx, c, k, leafOptions{only: true}, fetch); !errors.Is(err, errProjectionMiss) {
-		t.Fatal("returned expired projection")
+	if v, meta, cached, err := loadProjection(ctx, c, k, leafOptions{only: true}, fetch); err != nil || !cached || v != "masked" || meta.Quality != QualityStale || !meta.ObservedAt.Equal(*m.ObservedAt) {
+		t.Fatal("expected stale projection after midnight", v, meta, err)
 	}
 	for _, tc := range []struct {
 		ep  string
@@ -49,7 +49,7 @@ func TestAnalyticsCacheAndSingleflightAndTokens(t *testing.T) {
 		if err != nil || m.ExpiresAt.Sub(clock.now()) != tc.ttl {
 			t.Fatal("TTL")
 		}
-		clock.add(29 * time.Second)
+		clock.add(4 * time.Second)
 		_, m2, hit, _ := loadProjection(ctx, c, key, leafOptions{force: true}, fetch)
 		if !hit || !m2.ExpiresAt.Equal(*m.ExpiresAt) {
 			t.Fatal("force extended TTL")
@@ -57,7 +57,7 @@ func TestAnalyticsCacheAndSingleflightAndTokens(t *testing.T) {
 		clock.add(time.Second)
 		_, _, hit, _ = loadProjection(ctx, c, key, leafOptions{force: true}, fetch)
 		if hit {
-			t.Fatal("force throttled after 30s")
+			t.Fatal("force throttled after 5s")
 		}
 	}
 	reset := clock.now().Add(time.Minute)
@@ -183,14 +183,44 @@ func TestAnalyticsCacheAndSingleflightAndTokens(t *testing.T) {
 	_, m, _, err = loadProjection(ctx, c, huge, leafOptions{}, func(context.Context) (string, UpstreamFetchMeta, error) {
 		return strings.Repeat("a", 128<<10), UpstreamFetchMeta{}, nil
 	})
-	if err != nil || m.Reason != "truncated" {
+	if err != nil || m.Quality != QualityTrusted {
 		t.Fatal("oversize projection")
 	}
 	if _, _, _, e := loadProjection(ctx, c, huge, leafOptions{only: true}, fetch); !errors.Is(e, errProjectionMiss) {
 		t.Fatal(e)
 	}
 	c.stop()
-	if c.timer != nil || len(c.entries) != 0 {
+	if len(c.entries) != 0 {
 		t.Fatal("stop cleanup")
+	}
+}
+
+func TestAnalyticsCacheStaleFallback(t *testing.T) {
+	clock := &siteOpsTestClock{}
+	clock.nanos.Store(time.Now().UnixNano())
+	c := newAnalyticsCache(clock.now)
+	defer c.stop()
+	ctx := context.Background()
+	key := newLeafKey(c.scope(1, 1, 1), EndpointRiskControlStatus, "GET", nil)
+	_, first, _, err := loadProjection(ctx, c, key, leafOptions{}, func(context.Context) (string, UpstreamFetchMeta, error) {
+		return "last success", UpstreamFetchMeta{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.add(6 * time.Second)
+	fail := func(context.Context) (string, UpstreamFetchMeta, error) {
+		return "", UpstreamFetchMeta{}, ErrRateLimited
+	}
+	value, fallback, hit, err := loadProjection(ctx, c, key, leafOptions{force: true}, fail)
+	if value != "last success" || !hit || !errors.Is(err, ErrRateLimited) || fallback.Quality != QualityStale ||
+		fallback.Reason != "backoff" || !fallback.ObservedAt.Equal(*first.ObservedAt) {
+		t.Fatal("incorrect stale fallback", fallback, err)
+	}
+	_, _, _, err = loadProjection(ctx, c, key, leafOptions{force: true}, func(context.Context) (string, UpstreamFetchMeta, error) {
+		return "", UpstreamFetchMeta{}, ErrUnauthorized
+	})
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatal("authorization failures must be reported", err)
 	}
 }

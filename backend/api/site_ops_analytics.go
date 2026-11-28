@@ -42,7 +42,7 @@ type analyticsParams struct {
 }
 
 func parseAnalytics(c *gin.Context, allowed []string) (analyticsParams, bool) {
-	p := analyticsParams{page: 1, keyPage: 1, top: 5, status: "active", span: "30d"}
+	p := analyticsParams{page: 1, keyPage: 1, top: 10, status: "active", span: "30d"}
 	id, ok := analyticsNumber(c.Param("id"), maxAnalyticsID)
 	if !ok || int64(uint(id)) != id {
 		return p, false
@@ -136,8 +136,8 @@ func registerSiteOpsAnalytics(sg *gin.RouterGroup, d *Deps) {
 			c.JSON(http.StatusOK, gin.H{"data": v})
 		})
 	}
-	register("GET", "/lights", "force", func(c *gin.Context, p analyticsParams) (any, error) {
-		return svc.GetAnalyticsLights(c.Request.Context(), p.id, p.force)
+	register("GET", "/lights", "force cache_only", func(c *gin.Context, p analyticsParams) (any, error) {
+		return svc.GetAnalyticsLightsCached(c.Request.Context(), p.id, p.force, p.only)
 	})
 	register("GET", "/channel-status", "force", func(c *gin.Context, p analyticsParams) (any, error) {
 		return svc.GetAnalyticsChannelStatus(c.Request.Context(), p.id, p.force)
@@ -162,20 +162,21 @@ func registerSiteOpsAnalytics(sg *gin.RouterGroup, d *Deps) {
 	})
 	register("PUT", "/pricing/config", "", func(c *gin.Context, p analyticsParams) (any, error) {
 		var b struct {
-			FX                 *float64 `json:"cny_per_usd"`
-			Warn               *float64 `json:"leverage_warn_threshold"`
-			Danger             *float64 `json:"leverage_danger_threshold"`
-			NearFullPct        *float64 `json:"near_full_pct"`
-			UnderUsePct        *float64 `json:"under_use_pct"`
-			HighConcurrencyPct *float64 `json:"high_concurrency_pct"`
-			UnlimitedTargetUSD *float64 `json:"unlimited_target_usd"`
+			SyncIntervalSeconds *int     `json:"sync_interval_seconds"`
+			FX                  *float64 `json:"cny_per_usd"`
+			Warn                *float64 `json:"leverage_warn_threshold"`
+			Danger              *float64 `json:"leverage_danger_threshold"`
+			NearFullPct         *float64 `json:"near_full_pct"`
+			UnderUsePct         *float64 `json:"under_use_pct"`
+			HighConcurrencyPct  *float64 `json:"high_concurrency_pct"`
+			UnlimitedTargetUSD  *float64 `json:"unlimited_target_usd"`
 		}
 		if !analyticsBody(c, 2048, &b) {
 			return nil, siteops.ErrInvalidInput
 		}
 		hasLegacy := b.FX != nil || b.Warn != nil || b.Danger != nil
 		hasForecast := b.NearFullPct != nil || b.UnderUsePct != nil || b.HighConcurrencyPct != nil || b.UnlimitedTargetUSD != nil
-		if !hasLegacy && !hasForecast {
+		if !hasLegacy && !hasForecast && b.SyncIntervalSeconds == nil {
 			return nil, siteops.ErrInvalidInput
 		}
 		if hasLegacy && (b.FX == nil || b.Warn == nil || b.Danger == nil) {
@@ -205,6 +206,9 @@ func registerSiteOpsAnalytics(sg *gin.RouterGroup, d *Deps) {
 		}
 		if b.UnlimitedTargetUSD != nil {
 			cfg.UnlimitedTargetUSD = *b.UnlimitedTargetUSD
+		}
+		if b.SyncIntervalSeconds != nil {
+			cfg.SyncIntervalSeconds = *b.SyncIntervalSeconds
 		}
 		return svc.UpdateAnalyticsConfig(c.Request.Context(), p.id, cfg)
 	})

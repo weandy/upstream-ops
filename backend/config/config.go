@@ -557,7 +557,6 @@ func (c EmbedConfig) WithDefaults() EmbedConfig {
 const (
 	DefaultSiteOpsPollIntervalSeconds        = 60
 	MinSiteOpsPollIntervalSeconds            = 30
-	DefaultSiteOpsAuditBudgetPerDay          = 8000
 	DefaultSiteOpsGlobalMaxConcurrency       = 12
 	DefaultSiteOpsPerInstanceMaxConcurrency  = 4
 	DefaultSiteOpsPerInstanceQueueLimit      = 32
@@ -568,7 +567,7 @@ const (
 	DefaultSiteOpsGroupArchiveIntervalSecond = 300
 )
 
-// SiteOpsConfig 配置自有 Sub2API 站点运维模块（backend/siteops）的出站安全、并发与预算策略。
+// SiteOpsConfig 配置自有 Sub2API 站点运维模块（backend/siteops）的出站安全与并发策略。
 // P0–P2 鉴权跟随全局 AuthMiddleware；出站默认放行公网地址并拦截内网/回环/保留与云元数据地址。
 // 同机或内网直连可通过 allowLoopback、allowedOrigins、allowedCIDRs 显式配置例外（云元数据/链路本地/未指定地址永久硬拦截）。
 type SiteOpsConfig struct {
@@ -577,7 +576,6 @@ type SiteOpsConfig struct {
 	AllowedOrigins                []string `mapstructure:"allowedOrigins" yaml:"allowedOrigins" json:"allowedOrigins"`
 	AllowedCIDRs                  []string `mapstructure:"allowedCIDRs" yaml:"allowedCIDRs" json:"allowedCIDRs"`
 	DefaultPollIntervalSeconds    int      `mapstructure:"defaultPollIntervalSeconds" yaml:"defaultPollIntervalSeconds" json:"defaultPollIntervalSeconds"`
-	DefaultAuditBudgetPerDay      int      `mapstructure:"defaultAuditBudgetPerDay" yaml:"defaultAuditBudgetPerDay" json:"defaultAuditBudgetPerDay"`
 	GlobalMaxConcurrency          int      `mapstructure:"globalMaxConcurrency" yaml:"globalMaxConcurrency" json:"globalMaxConcurrency"`
 	PerInstanceMaxConcurrency     int      `mapstructure:"perInstanceMaxConcurrency" yaml:"perInstanceMaxConcurrency" json:"perInstanceMaxConcurrency"`
 	PerInstanceQueueLimit         int      `mapstructure:"perInstanceQueueLimit" yaml:"perInstanceQueueLimit" json:"perInstanceQueueLimit"`
@@ -594,9 +592,6 @@ func (c SiteOpsConfig) WithDefaults() SiteOpsConfig {
 	}
 	if c.DefaultPollIntervalSeconds < MinSiteOpsPollIntervalSeconds {
 		c.DefaultPollIntervalSeconds = MinSiteOpsPollIntervalSeconds
-	}
-	if c.DefaultAuditBudgetPerDay <= 0 {
-		c.DefaultAuditBudgetPerDay = DefaultSiteOpsAuditBudgetPerDay
 	}
 	if c.GlobalMaxConcurrency <= 0 {
 		c.GlobalMaxConcurrency = DefaultSiteOpsGlobalMaxConcurrency
@@ -936,7 +931,6 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("siteOps.allowUnauthenticatedLocalOnly", false)
 	v.SetDefault("siteOps.allowLoopback", false)
 	v.SetDefault("siteOps.defaultPollIntervalSeconds", DefaultSiteOpsPollIntervalSeconds)
-	v.SetDefault("siteOps.defaultAuditBudgetPerDay", DefaultSiteOpsAuditBudgetPerDay)
 	v.SetDefault("siteOps.globalMaxConcurrency", DefaultSiteOpsGlobalMaxConcurrency)
 	v.SetDefault("siteOps.perInstanceMaxConcurrency", DefaultSiteOpsPerInstanceMaxConcurrency)
 	v.SetDefault("siteOps.perInstanceQueueLimit", DefaultSiteOpsPerInstanceQueueLimit)

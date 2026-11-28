@@ -14,7 +14,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -128,31 +127,22 @@ type requestSlots struct {
 	queued    int
 }
 
-type auditWindow struct {
-	date    string
-	used    int
-	recent  []time.Time
-	pending int
-}
-
 type Client struct {
-	analyticsGlobalBudget auditWindow
-	backoffs              map[uint]adminBackoffState
-	p2Caps                map[uint]p2CapOverlay
-	policyEpoch           uint64
-	analytics             *AnalyticsCache
-	mu                    sync.Mutex
-	runtime               clientRuntime
-	guard                 OutboundValidator
-	log                   *slog.Logger
-	flights               map[flightKey]*requestFlight
-	privateRequests       map[*privateRequest]struct{}
-	cache                 map[endpointKey]observation
-	budgets               map[uint]*auditWindow
-	slots                 map[uint]*requestSlots
-	active                int
-	changed               chan struct{}
-	batchMinGap           time.Duration
+	backoffs        map[uint]adminBackoffState
+	p2Caps          map[uint]p2CapOverlay
+	policyEpoch     uint64
+	analytics       *AnalyticsCache
+	mu              sync.Mutex
+	runtime         clientRuntime
+	guard           OutboundValidator
+	log             *slog.Logger
+	flights         map[flightKey]*requestFlight
+	privateRequests map[*privateRequest]struct{}
+	cache           map[endpointKey]observation
+	slots           map[uint]*requestSlots
+	active          int
+	changed         chan struct{}
+	batchMinGap     time.Duration
 }
 
 var (
@@ -168,7 +158,7 @@ func NewClient(siteCfg config.SiteOpsConfig, proxyCfg config.ProxyConfig, upstre
 	return &Client{
 		runtime: clientRuntime{siteCfg.WithDefaults(), proxyCfg, upstreamCfg.WithDefaults().UserAgent},
 		guard:   guard, log: log, flights: make(map[flightKey]*requestFlight), cache: make(map[endpointKey]observation),
-		budgets: make(map[uint]*auditWindow), slots: make(map[uint]*requestSlots), changed: make(chan struct{}),
+		slots: make(map[uint]*requestSlots), changed: make(chan struct{}),
 		backoffs: make(map[uint]adminBackoffState), p2Caps: make(map[uint]p2CapOverlay), analytics: newAnalyticsCache(time.Now), batchMinGap: PassiveUsageBatchMinGap,
 	}
 }
@@ -217,98 +207,6 @@ func (c *Client) cancelPrivateLocked(id uint) {
 	}
 }
 
-func (w *auditWindow) advance(now time.Time) {
-	if date := now.UTC().Format(time.DateOnly); date != w.date {
-		w.date = date
-		w.used = 0
-	}
-	cutoff := now.Add(-time.Minute)
-	first := 0
-	for first < len(w.recent) && !w.recent[first].After(cutoff) {
-		first++
-	}
-	w.recent = w.recent[first:]
-}
-
-func (c *Client) BudgetUsage(instanceID uint, dailyLimit int) AuditBudgetUsage {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if dailyLimit <= 0 {
-		dailyLimit = c.runtime.site.DefaultAuditBudgetPerDay
-	}
-	now := time.Now().UTC()
-	reset := now.Truncate(24 * time.Hour).Add(24 * time.Hour)
-	usage := AuditBudgetUsage{
-		DailyLimit: dailyLimit, PerMinLimit: max(12, dailyLimit/240),
-		WindowDateUTC: now.Format(time.DateOnly), ResetAt: &reset,
-	}
-	if window := c.budgets[instanceID]; window != nil {
-		window.advance(now)
-		usage.UsedToday = window.used
-		usage.UsedLastMin = len(window.recent)
-	}
-	return usage
-}
-
-// reserveAudit reserves room before dialing and charges the budget when the Admin request is sent.
-func (c *Client) reserveAudit(inst TargetEndpoint, ctx context.Context, analytics ...bool) (charge func(), release func(), err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	limit := inst.AuditBudgetPerDay
-	if limit <= 0 {
-		limit = c.runtime.site.DefaultAuditBudgetPerDay
-	}
-	w := c.budgets[inst.InstanceID]
-	if w == nil {
-		w = &auditWindow{}
-		c.budgets[inst.InstanceID] = w
-	}
-	w.advance(time.Now())
-	if w.used+w.pending >= limit || len(w.recent)+w.pending >= max(12, limit/240) {
-		return nil, nil, ErrBudgetExceeded
-	}
-	p2 := len(analytics) > 0 && analytics[0]
-	if until, ok := c.backoffLocked(inst); ok {
-		return nil, nil, &backoffError{until}
-	}
-	if p2 {
-		available, _, _ := c.headroomLocked(inst.InstanceID, limit)
-		if available <= 0 {
-			return nil, nil, ErrBudgetExceeded
-		}
-		c.analyticsGlobalBudget.pending++
-	}
-	w.pending++
-	var once sync.Once
-	finish := func(sent bool) {
-		once.Do(func() {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if p2 {
-				c.analyticsGlobalBudget.pending--
-				if sent {
-					now := time.Now()
-					g := &c.analyticsGlobalBudget
-					g.advance(now)
-					g.used++
-					g.recent = append(g.recent, now)
-				}
-			}
-			w.pending--
-			if sent {
-				now := time.Now()
-				w.advance(now)
-				w.used++
-				w.recent = append(w.recent, now)
-			}
-		})
-	}
-	return func() { finish(true) }, func() { finish(false) }, nil
-}
-
 func (c *Client) signalSlots() {
 	close(c.changed)
 	c.changed = make(chan struct{})
@@ -337,7 +235,7 @@ func (c *Client) acquire(ctx context.Context, instanceID uint, wait time.Duratio
 		return err
 	}
 	if p2 && c.runtime.site.PerInstanceMaxConcurrency == 1 {
-		return ErrBudgetExceeded
+		return ErrQueueTimeout
 	}
 	slots := c.slots[instanceID]
 	if slots == nil {
@@ -563,8 +461,6 @@ func errorCode(err error) string {
 		return ErrCodeOriginNotAllowed
 	case errors.Is(err, ErrRedirectBlocked):
 		return ErrCodeRedirectBlocked
-	case errors.Is(err, ErrBudgetExceeded):
-		return ErrCodeBudgetExceeded
 	case errors.Is(err, ErrQueueTimeout):
 		return ErrCodeQueueTimeout
 	case errors.Is(err, ErrRateLimited):
@@ -622,24 +518,14 @@ func (c *Client) execute(ctx context.Context, runtime clientRuntime, key flightK
 		return failedFetch(meta, safeRequestError(ctx, err))
 	}
 	defer transport.CloseIdleConnections()
-	var charge func()
 	if project != nil {
-		markSent, release, err := c.reserveAudit(inst, ctx, key.lowPriority)
-		if err != nil {
-			var bo *backoffError
-			if errors.As(err, &bo) {
-				meta.RetryAfter = ptr(time.Until(bo.until))
-				err = ErrRateLimited
-			}
-			return failedFetch(meta, err)
+		c.mu.Lock()
+		until, backedOff := c.backoffLocked(inst)
+		c.mu.Unlock()
+		if backedOff {
+			meta.RetryAfter = ptr(time.Until(until))
+			return failedFetch(meta, ErrRateLimited)
 		}
-		defer release()
-		charge = markSent
-		req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err == nil {
-				markSent()
-			}
-		}}))
 	}
 	client := http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return ErrRedirectBlocked
@@ -648,9 +534,6 @@ func (c *Client) execute(ctx context.Context, runtime clientRuntime, key flightK
 	meta.LatencyMS = time.Since(start).Milliseconds()
 	if resp != nil {
 		meta.HTTPStatus = resp.StatusCode
-		if charge != nil {
-			charge()
-		}
 	}
 	if err != nil {
 		return failedFetch(meta, safeRequestError(ctx, err))

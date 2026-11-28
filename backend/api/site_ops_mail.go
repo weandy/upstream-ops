@@ -66,7 +66,7 @@ func mailFail(c *gin.Context, e error) {
 		status = 404
 	case siteops.ErrCodeMailGenerationMismatch, siteops.ErrCodeMailRevisionMismatch, siteops.ErrCodeMailIdempotencyConflict, siteops.ErrCodeMailActiveBatchExists, siteops.ErrCodeMailRetryAlreadyExists, siteops.ErrCodeMailNoRetryableItems, siteops.ErrCodeMailTemplateLimitReached, siteops.ErrCodeMailInstanceDisabled, siteops.ErrCodeMailBatchNotCancellable, siteops.ErrCodeMailSMTPNotReady:
 		status = 409
-	case siteops.ErrCodeMailBudgetExceeded, siteops.ErrCodeMailRateLimited, siteops.ErrCodeMailTestRateLimited:
+	case siteops.ErrCodeMailRateLimited, siteops.ErrCodeMailTestRateLimited:
 		status = 429
 	case siteops.ErrCodeMailSMTPConfigBlocked, siteops.ErrCodeMailPrepLimitExceeded, siteops.ErrCodeMailPrepCoverageIncomplete, siteops.ErrCodeMailPrepPageDrift, siteops.ErrCodeMailPrepDeadlineExceeded:
 		status = 422

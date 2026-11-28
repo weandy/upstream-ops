@@ -57,10 +57,6 @@ func (*siteOpsTestClient) FetchSystemVersion(context.Context, TargetEndpoint) (*
 	return &SanitizedVersionInfo{Version: "v0.2.24"}, UpstreamFetchMeta{HTTPStatus: 200}, nil
 }
 
-func (*siteOpsTestClient) BudgetUsage(_ uint, limit int) AuditBudgetUsage {
-	return AuditBudgetUsage{DailyLimit: limit}
-}
-
 func (c *siteOpsTestClient) ResetInstanceState(uint) { c.resets.Add(1) }
 
 func (*siteOpsTestClient) UpdateRuntimeConfig(config.SiteOpsConfig, config.ProxyConfig, config.UpstreamConfig) {

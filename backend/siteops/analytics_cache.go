@@ -4,11 +4,14 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/bejix/upstream-ops/backend/storage"
 )
 
 var errProjectionMiss = errors.New("analytics projection unavailable")
@@ -27,6 +30,7 @@ type analyticsScope struct {
 	id           uint
 	gen, cred    int64
 	epoch, token uint64
+	binding      string
 }
 type leafKey struct {
 	analyticsScope
@@ -54,7 +58,7 @@ type AnalyticsCache struct {
 	entries    map[leafKey]*list.Element
 	lru        list.List
 	flights    map[leafKey]*leafFlight
-	timer      *time.Timer
+	store      AnalyticsSnapshotStore
 	stopped    bool
 }
 
@@ -67,7 +71,7 @@ func newAnalyticsCache(now func() time.Time) *AnalyticsCache {
 func (c *AnalyticsCache) scope(id uint, gen, cred int64) analyticsScope {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return analyticsScope{id, gen, cred, c.epoch, c.tokens[id]}
+	return analyticsScope{id: id, gen: gen, cred: cred, epoch: c.epoch, token: c.tokens[id]}
 }
 func (c *AnalyticsCache) validLocked(k analyticsScope) bool {
 	return !c.stopped && c.epoch == k.epoch && c.tokens[k.id] == k.token
@@ -139,32 +143,12 @@ func (c *AnalyticsCache) invalidateLocked(id uint, cause error) {
 			delete(c.flights, k)
 		}
 	}
-	c.scheduleLocked()
 }
 func (c *AnalyticsCache) stop() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.stopped = true
 	c.invalidateLocked(0, ErrGenerationMismatch)
-}
-func (c *AnalyticsCache) scheduleLocked() {
-	if c.timer != nil {
-		c.timer.Stop()
-		c.timer = nil
-	}
-	now := c.now()
-	var first time.Time
-	for _, e := range c.entries {
-		end := *e.Value.(leafEntry).meta.ExpiresAt
-		if !end.After(now) {
-			c.remove(e)
-		} else if first.IsZero() || end.Before(first) {
-			first = end
-		}
-	}
-	if !first.IsZero() && !c.stopped {
-		c.timer = time.AfterFunc(first.Sub(now), func() { c.mu.Lock(); defer c.mu.Unlock(); c.scheduleLocked() })
-	}
 }
 func (c *AnalyticsCache) insertLocked(entry leafEntry) {
 	if old := c.entries[entry.key]; old != nil {
@@ -197,7 +181,6 @@ func (c *AnalyticsCache) insertLocked(entry leafEntry) {
 		}
 		elem = next
 	}
-	c.scheduleLocked()
 }
 func ttlFor(endpoint string) time.Duration {
 	switch endpoint {
@@ -210,10 +193,11 @@ func ttlFor(endpoint string) time.Duration {
 }
 
 type leafOptions struct {
-	force, only, today bool
-	deadline           time.Time
-	timeout            time.Duration
-	clientFences       bool
+	force, only, today, backoff bool
+	deadline                    time.Time
+	timeout                     time.Duration
+	clientFences                bool
+	reuse                       func(leafEntry) bool
 }
 
 func nextMidnight(t time.Time) time.Time {
@@ -228,21 +212,20 @@ func loadProjection[T any](ctx context.Context, c *AnalyticsCache, k leafKey, o 
 		c.mu.Unlock()
 		return zero, DomainMeta{}, false, err
 	}
-	now := c.now()
-	if elem := c.entries[k]; elem != nil {
-		v := elem.Value.(leafEntry)
-		if !v.meta.ExpiresAt.After(now) {
-			c.remove(elem)
-		} else if o.only || !o.force || now.Sub(*v.meta.ObservedAt) < 30*time.Second {
-			c.lru.MoveToFront(elem)
-			c.mu.Unlock()
-			var dst T
-			err := json.Unmarshal(v.data, &dst)
-			return dst, cloneDomainMeta(v.meta), true, err
-		}
-	}
-	if o.only {
+	cached, err := c.snapshotLocked(ctx, k)
+	if err != nil {
 		c.mu.Unlock()
+		return zero, DomainMeta{}, false, err
+	}
+	if cached.data != nil && (o.only || !o.force || o.backoff || o.reuse != nil && o.reuse(cached) || c.now().Sub(*cached.meta.VerifiedAt) < 5*time.Second) {
+		c.mu.Unlock()
+		return decodeLeaf[T](cached, c.now(), o.backoff, true)
+	}
+	if o.only || o.backoff {
+		c.mu.Unlock()
+		if o.backoff && !o.only {
+			return zero, DomainMeta{}, false, ErrRateLimited
+		}
 		return zero, DomainMeta{}, false, errProjectionMiss
 	}
 	f := c.flights[k]
@@ -294,7 +277,7 @@ func loadProjection[T any](ctx context.Context, c *AnalyticsCache, k leafKey, o 
 				delete(c.flights, k)
 			}
 			if (errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrForbidden)) && !o.clientFences && c.validLocked(k.analyticsScope) {
-				c.invalidateLocked(k.id, err)
+				c.revokeLocked(k, err)
 			}
 			if err == nil {
 				at := meta.ObservedAt
@@ -329,15 +312,8 @@ func loadProjection[T any](ctx context.Context, c *AnalyticsCache, k leafKey, o 
 					}
 				}
 				dm := DomainMeta{Quality: QualityTrusted, ObservedAt: &at, VerifiedAt: &ver, ExpiresAt: &end}
-				if len(data) > 128<<10 {
-					dm.Reason = "truncated"
-				}
 				f.result = leafEntry{k, data, dm}
-				if end.After(c.now()) {
-					c.insertLocked(f.result)
-				} else {
-					err = errProjectionMiss
-				}
+				err = c.saveLocked(work, f.result)
 			}
 			f.err = err
 			close(f.done)
@@ -356,12 +332,22 @@ func loadProjection[T any](ctx context.Context, c *AnalyticsCache, k leafKey, o 
 		c.mu.Unlock()
 		return zero, DomainMeta{}, false, ctx.Err()
 	case <-f.done:
-		if f.err != nil {
-			return zero, DomainMeta{}, false, f.err
+		if f.err == nil {
+			return decodeLeaf[T](f.result, c.now(), false, false)
 		}
-		var dst T
-		err := json.Unmarshal(f.result.data, &dst)
-		return dst, cloneDomainMeta(f.result.meta), false, err
+		if cached.data != nil && staleAllowed(f.err) && c.valid(k.analyticsScope) {
+			cached.meta.Quality, cached.meta.Reason = QualityStale, errorCode(f.err)
+			c.mu.Lock()
+			if elem := c.entries[k]; elem != nil && elem.Value.(leafEntry).meta.ObservedAt.Equal(*cached.meta.ObservedAt) {
+				elem.Value = cached
+			}
+			c.mu.Unlock()
+			value, meta, _, err := decodeLeaf[T](cached, c.now(), errors.Is(f.err, ErrRateLimited), true)
+			if err == nil {
+				return value, meta, true, f.err
+			}
+		}
+		return zero, DomainMeta{}, false, f.err
 	}
 }
 func newLeafKey(s analyticsScope, ep, method string, params any) leafKey {
@@ -376,13 +362,106 @@ func cloneDomainMeta(v DomainMeta) DomainMeta {
 	return v
 }
 
-func (c *AnalyticsCache) dropEndpoint(id uint, endpoint string) {
+func decodeLeaf[T any](entry leafEntry, now time.Time, backoff, hit bool) (T, DomainMeta, bool, error) {
+	var dst T
+	meta := cloneDomainMeta(entry.meta)
+	if backoff {
+		meta.Quality, meta.Reason = QualityStale, "backoff"
+	} else if meta.Reason == "" && meta.ExpiresAt != nil && !meta.ExpiresAt.After(now) {
+		meta.Quality, meta.Reason = QualityStale, "stale"
+	}
+	err := json.Unmarshal(entry.data, &dst)
+	return dst, meta, hit, err
+}
+
+func staleAllowed(err error) bool {
+	return !errors.Is(err, ErrUnauthorized) && !errors.Is(err, ErrForbidden) &&
+		!errors.Is(err, ErrGenerationMismatch) && !errors.Is(err, ErrOriginNotAllowed) &&
+		!errors.Is(err, ErrRedirectBlocked) && !errors.Is(err, context.Canceled)
+}
+
+func (c *AnalyticsCache) snapshotLocked(ctx context.Context, k leafKey) (leafEntry, error) {
+	if elem := c.entries[k]; elem != nil {
+		c.lru.MoveToFront(elem)
+		return elem.Value.(leafEntry), nil
+	}
+	if c.store == nil {
+		return leafEntry{}, nil
+	}
+	c.mu.Unlock()
+	row, err := c.store.GetAnalyticsSnapshot(ctx, k.id, k.binding, k.endpoint, k.method, hex.EncodeToString(k.params[:]))
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k, e := range c.entries {
-		if k.id == id && k.endpoint == endpoint {
-			c.remove(e)
+	if !c.validLocked(k.analyticsScope) {
+		return leafEntry{}, c.failureLocked(k.analyticsScope)
+	}
+	if elem := c.entries[k]; elem != nil {
+		return elem.Value.(leafEntry), nil
+	}
+	if err != nil || row == nil {
+		return leafEntry{}, err
+	}
+	entry := leafEntry{k, []byte(row.PayloadJSON), DomainMeta{
+		Quality: QualityTrusted, ObservedAt: &row.ObservedAt, VerifiedAt: &row.VerifiedAt, ExpiresAt: row.ExpiresAt,
+	}}
+	c.insertLocked(entry)
+	return entry, nil
+}
+
+func (c *AnalyticsCache) persistSnapshotUnlocked(ctx context.Context, entry leafEntry) error {
+	store := c.store
+	if store == nil {
+		return nil
+	}
+	c.mu.Unlock()
+	defer c.mu.Lock()
+	k, m := entry.key, entry.meta
+	return store.UpsertAnalyticsSnapshot(ctx, k.gen, storage.SiteOpsAnalyticsSnapshot{
+		InstanceID: k.id, TargetBinding: k.binding, Endpoint: k.endpoint, Method: k.method,
+		ParamsHash: hex.EncodeToString(k.params[:]), PayloadJSON: string(entry.data),
+		ObservedAt: *m.ObservedAt, VerifiedAt: *m.VerifiedAt, ExpiresAt: m.ExpiresAt,
+	})
+}
+
+func (c *AnalyticsCache) saveLocked(ctx context.Context, entry leafEntry) error {
+	k, m := entry.key, entry.meta
+	if elem := c.entries[k]; elem != nil {
+		old := elem.Value.(leafEntry).meta
+		if old.ObservedAt.After(*m.ObservedAt) || old.ObservedAt.Equal(*m.ObservedAt) && old.VerifiedAt.After(*m.VerifiedAt) {
+			return nil
 		}
 	}
-	c.scheduleLocked()
+	if err := c.persistSnapshotUnlocked(ctx, entry); err != nil {
+		return err
+	}
+	if !c.validLocked(k.analyticsScope) {
+		return c.failureLocked(k.analyticsScope)
+	}
+	if elem := c.entries[k]; elem != nil {
+		old := elem.Value.(leafEntry).meta
+		if old.ObservedAt.After(*m.ObservedAt) || old.ObservedAt.Equal(*m.ObservedAt) && old.VerifiedAt.After(*m.VerifiedAt) {
+			return nil
+		}
+	}
+	c.insertLocked(entry)
+	return nil
+}
+
+func (c *AnalyticsCache) revokeLocked(k leafKey, cause error) {
+	if c.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		endpoint := ""
+		if errors.Is(cause, ErrForbidden) {
+			endpoint = k.endpoint
+		}
+		_ = c.store.ClearAnalyticsSnapshots(ctx, k.id, k.gen, k.binding, endpoint)
+	}
+	c.invalidateLocked(k.id, cause)
+	if errors.Is(cause, ErrForbidden) {
+		for key, elem := range c.entries {
+			if key.id == k.id && key.endpoint == k.endpoint {
+				c.remove(elem)
+			}
+		}
+	}
 }

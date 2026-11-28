@@ -2,32 +2,44 @@ import type {
   SiteOpsAccountStatusItem,
   SiteOpsAccountsStatusResponse,
   SiteOpsAnalyticsMeta,
-  SiteOpsAnalyticsPricingResponse,
   SiteOpsOverviewResponse,
 } from "./site-ops-types"
 
-const personalDomains = [
-  "users", "users_usage", "user_concurrency", "user_stats", "user_keys", "user_keys_usage",
-  "subscriptions", "subscription_progress", "subscription_cycle", "subscription_term",
-]
+export type AnalyticsReadMode = "select" | "refresh" | "reprice" | "snapshot"
 
-export function analyticsDeadline(data: SiteOpsAnalyticsMeta | SiteOpsAnalyticsPricingResponse, now = Date.now()) {
-  if (!("domains" in data)) return undefined
-  const keys = "models" in data.domains ? ["models", "model_mismatches", "market_groups"]
-    : "risk_control" in data.domains || "backups" in data.domains ? ["risk_control", "backups"]
-    : "channel_monitor" in data.domains ? ["channel_monitor"]
-    : personalDomains
-  const times = keys.map(key => Date.parse(data.domains[key]?.expires_at ?? "")).filter(Number.isFinite)
-  if (!times.length) return undefined
-  const minExpires = Math.min(...times)
-  const asOf = Date.parse(data.as_of)
-  return Number.isFinite(asOf) ? now + Math.max(0, minExpires - asOf) : minExpires
+export const defaultAnalyticsSyncSeconds = 300
+
+export function analyticsObservedAt(data: SiteOpsAnalyticsMeta | undefined, domains: string[]) {
+  const times = domains
+    .map((domain) => Date.parse(data?.domains[domain]?.observed_at ?? ""))
+    .filter(Number.isFinite)
+  return times.length ? Math.max(...times) : undefined
 }
 
-export type AnalyticsReadMode = "select" | "refresh" | "reprice"
+export function analyticsElapsed(observedAt: number, now: number) {
+  const seconds = Math.max(0, Math.floor((now - observedAt) / 1000))
+  if (seconds < 60) return seconds + " 秒前"
+  if (seconds < 3600) return Math.floor(seconds / 60) + " 分钟前"
+  if (seconds < 86400) return Math.floor(seconds / 3600) + " 小时前"
+  return Math.floor(seconds / 86400) + " 天前"
+}
+
+export function analyticsSyncIntervalLabel(seconds: number) {
+  if (seconds === 0) return "已关闭"
+  if (seconds % 3600 === 0) return "每 " + seconds / 3600 + " 小时"
+  if (seconds % 60 === 0) return "每 " + seconds / 60 + " 分钟"
+  return "每 " + seconds + " 秒"
+}
+
+export function parseAnalyticsSyncInterval(text: string, unit: "seconds" | "minutes") {
+  const seconds = text.trim() ? Number(text) * (unit === "minutes" ? 60 : 1) : NaN
+  return Number.isInteger(seconds) && (seconds === 0 || (seconds >= 60 && seconds <= 86400))
+    ? seconds
+    : undefined
+}
 
 export function subscriptionCacheOnly(mode: AnalyticsReadMode, backingOff: boolean) {
-  return mode === "reprice" || (mode === "select" && backingOff)
+  return mode === "snapshot" || mode === "reprice" || (mode === "select" && backingOff)
 }
 
 export function isAbnormalAccountStatus(

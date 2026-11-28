@@ -26,7 +26,6 @@ type audienceFixture struct {
 	calls int
 }
 
-func (f *audienceFixture) BudgetHeadroomForAnalytics(uint, int) (int, int, int) { return 100, 0, 0 }
 func (f *audienceFixture) FetchMailUsersPage(ctx context.Context, inst TargetEndpoint, n int, project MailProjectAddress) (MailDirectoryPage[MailDirectoryUser], UpstreamFetchMeta, error) {
 	f.calls++
 	if n > len(f.pages) {
@@ -200,7 +199,7 @@ func TestMailPrivateClientIsolation(t *testing.T) {
 		t.Fatal("backoff not shared", e)
 	}
 	other, endpoint := testClient(server.URL, config.SiteOpsConfig{PerInstanceMaxConcurrency: 1})
-	if _, _, e := other.FetchMailUsersPage(context.Background(), endpoint, 1, nil); !errors.Is(e, ErrBudgetExceeded) {
+	if _, _, e := other.FetchMailUsersPage(context.Background(), endpoint, 1, nil); !errors.Is(e, ErrQueueTimeout) {
 		t.Fatal("missing L1 slot reserve", e)
 	}
 }

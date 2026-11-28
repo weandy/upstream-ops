@@ -42,15 +42,6 @@ export interface SiteOpsEndpointCapability {
 export type SiteOpsCapabilitiesMap = Record<string, SiteOpsEndpointCapability>
 export type SiteOpsFieldQualityMap = Record<string, SiteOpsFieldQualityState>
 
-export interface SiteOpsAuditBudgetUsage {
-  used_today: number
-  daily_limit: number
-  used_last_min: number
-  per_min_limit: number
-  window_date_utc: string
-  reset_at?: string | null
-}
-
 export interface SiteOpsJobHeartbeat {
   job_name: string
   status: string
@@ -87,8 +78,6 @@ export interface SiteOpsInstanceView {
   enabled: boolean
   sort_order: number
   poll_interval_seconds: number
-  audit_budget_per_day: number
-  audit_budget: SiteOpsAuditBudgetUsage
   capabilities: SiteOpsCapabilitiesMap
   last_reachability: SiteOpsReachabilityState
   last_status: SiteOpsInstanceStatus
@@ -113,7 +102,6 @@ export interface SiteOpsCreateInstanceInput {
   enabled?: boolean
   sort_order?: number
   poll_interval_seconds?: number
-  audit_budget_per_day?: number
 }
 
 export interface SiteOpsUpdateInstanceInput {
@@ -126,7 +114,6 @@ export interface SiteOpsUpdateInstanceInput {
   enabled?: boolean
   sort_order?: number
   poll_interval_seconds?: number
-  audit_budget_per_day?: number
 }
 
 export interface SiteOpsHealthProbeResult {
@@ -166,7 +153,6 @@ export interface SiteOpsInstanceSummaryItem {
   last_version: string
   last_observed_at?: string | null
   last_verified_at?: string | null
-  audit_budget: SiteOpsAuditBudgetUsage
   last_error_code?: string
   last_error_summary?: string
 }
@@ -591,6 +577,7 @@ export type SiteOpsAnalyticsRange = "30d" | "7d"
 export type SiteOpsAnalyticsSubscriptionStatus = "active" | "expired" | "all"
 
 export interface SiteOpsAnalyticsConfig {
+  sync_interval_seconds?: number
   cny_per_usd: number
   leverage_warn_threshold: number
   leverage_danger_threshold: number
@@ -658,6 +645,7 @@ export interface SiteOpsAnalyticsRiskControlLampView {
 }
 
 export interface SiteOpsAnalyticsBackupLampView {
+  file_name?: string
   level: SiteOpsAnalyticsSafetyLightLevel
   quality: SiteOpsFieldQualityState
   reasons: string[] | null
@@ -753,12 +741,10 @@ export interface SiteOpsAnalyticsUsersSummary {
   active_today_users: number
   today_actual_usd: number | null
   evaluated_users: number
-  budget_deferred_users: number
   active_subs_seen: number
   expiring_soon_subs_seen: number
   queueing_users_seen: number
   tag_counts: Record<string, number>
-  budget_note?: string
 }
 
 export interface SiteOpsAnalyticsUsersResponse extends SiteOpsAnalyticsMeta {
@@ -769,6 +755,7 @@ export interface SiteOpsAnalyticsUsersResponse extends SiteOpsAnalyticsMeta {
 }
 
 export interface SiteOpsAnalyticsUserAPIKeyCostView {
+  name?: string
   api_key_id: number
   group_id: number | null
   group_name?: string

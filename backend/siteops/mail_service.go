@@ -827,5 +827,5 @@ var mailErrorCodes = []struct {
 	{ErrMailLeaseLost, ErrCodeMailLeaseLost},
 	{ErrMailGenerationMismatch, ErrCodeMailGenerationMismatch},
 	{ErrMailAuthRequired, ErrCodeMailAuthRequired},
-	{ErrBudgetExceeded, ErrCodeMailBudgetExceeded}, {ErrRateLimited, ErrCodeMailRateLimited}, {ErrInstanceNotFound, ErrCodeMailResourceNotFound},
+	{ErrRateLimited, ErrCodeMailRateLimited}, {ErrInstanceNotFound, ErrCodeMailResourceNotFound},
 }

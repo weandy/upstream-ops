@@ -16,7 +16,6 @@ const (
 	ErrCodeAuthRequired     = "SITE_OPS_AUTH_REQUIRED"
 	ErrCodeOriginNotAllowed = "SITE_OPS_ORIGIN_NOT_ALLOWED"
 	ErrCodeRedirectBlocked  = "SITE_OPS_REDIRECT_BLOCKED"
-	ErrCodeBudgetExceeded   = "SITE_OPS_BUDGET_EXCEEDED"
 	ErrCodeQueueTimeout     = "SITE_OPS_QUEUE_TIMEOUT"
 	ErrCodeRateLimited      = "SITE_OPS_RATE_LIMITED"
 	ErrCodeUnauthorized     = "SITE_OPS_UNAUTHORIZED"
@@ -30,7 +29,6 @@ var (
 	ErrAuthRequired       = errors.New("site-ops requires auth.enabled=true")
 	ErrOriginNotAllowed   = errors.New("target host or resolved IP is blocked by site-ops internal address policy")
 	ErrRedirectBlocked    = errors.New("HTTP redirects are blocked for site-ops outbound requests")
-	ErrBudgetExceeded     = errors.New("site-ops audit request budget exceeded")
 	ErrQueueTimeout       = errors.New("site-ops outbound queue wait timeout")
 	ErrInstanceNotFound   = errors.New("site-ops instance not found")
 	ErrGenerationMismatch = errors.New("site-ops instance generation mismatch (stale worker write rejected)")
@@ -134,26 +132,15 @@ type CapabilitiesMap map[string]EndpointCapability
 // FieldQualityMap 按数据域记录本次快照可信度。
 type FieldQualityMap map[string]FieldQualityState
 
-// AuditBudgetUsage 实例级当日审计调用预算统计。
-type AuditBudgetUsage struct {
-	UsedToday     int        `json:"used_today"`
-	DailyLimit    int        `json:"daily_limit"`
-	UsedLastMin   int        `json:"used_last_min"`
-	PerMinLimit   int        `json:"per_min_limit"`
-	WindowDateUTC string     `json:"window_date_utc"`
-	ResetAt       *time.Time `json:"reset_at,omitempty"`
-}
-
 // TargetEndpoint 出站请求所需的实例目标描述（明文 APIKey 仅存在于内存瞬态，绝不落日志/响应）。
 type TargetEndpoint struct {
-	InstanceID        uint
-	BaseURL           string
-	APIKey            string
-	KeyKind           string
-	CredGen           int64
-	Generation        int64
-	ProxyEnabled      bool
-	AuditBudgetPerDay int
+	InstanceID   uint
+	BaseURL      string
+	APIKey       string
+	KeyKind      string
+	CredGen      int64
+	Generation   int64
+	ProxyEnabled bool
 }
 
 // HealthProbeResult L0 /health 探测结果（严禁携带 x-api-key）。
@@ -349,7 +336,6 @@ type CreateInstanceInput struct {
 	Enabled             *bool  `json:"enabled,omitempty"`
 	SortOrder           int    `json:"sort_order"`
 	PollIntervalSeconds int    `json:"poll_interval_seconds,omitempty"`
-	AuditBudgetPerDay   int    `json:"audit_budget_per_day,omitempty"`
 }
 
 // UpdateInstanceInput PUT /api/site-ops/instances/:id 请求体（APIKey 留空保留旧密文）。
@@ -363,7 +349,6 @@ type UpdateInstanceInput struct {
 	Enabled             *bool   `json:"enabled,omitempty"`
 	SortOrder           *int    `json:"sort_order,omitempty"`
 	PollIntervalSeconds *int    `json:"poll_interval_seconds,omitempty"`
-	AuditBudgetPerDay   *int    `json:"audit_budget_per_day,omitempty"`
 }
 
 // InstanceView 返回给前端的脱敏实例视图（永不含密文或明文 APIKey）。
@@ -381,8 +366,6 @@ type InstanceView struct {
 	Enabled             bool              `json:"enabled"`
 	SortOrder           int               `json:"sort_order"`
 	PollIntervalSeconds int               `json:"poll_interval_seconds"`
-	AuditBudgetPerDay   int               `json:"audit_budget_per_day"`
-	AuditBudget         AuditBudgetUsage  `json:"audit_budget"`
 	Capabilities        CapabilitiesMap   `json:"capabilities"`
 	LastReachability    ReachabilityState `json:"last_reachability"`
 	LastStatus          InstanceStatus    `json:"last_status"`
@@ -427,7 +410,6 @@ type InstanceSummaryItem struct {
 	LastVersion          string            `json:"last_version"`
 	LastObservedAt       *time.Time        `json:"last_observed_at,omitempty"`
 	LastVerifiedAt       *time.Time        `json:"last_verified_at,omitempty"`
-	AuditBudget          AuditBudgetUsage  `json:"audit_budget"`
 	LastErrorCode        string            `json:"last_error_code,omitempty"`
 	LastErrorSummary     string            `json:"last_error_summary,omitempty"`
 }
@@ -603,7 +585,6 @@ type UpstreamClient interface {
 	FetchAccountAvailability(ctx context.Context, inst TargetEndpoint) (*SanitizedAvailabilityPayload, UpstreamFetchMeta, error)
 	FetchGroupsAll(ctx context.Context, inst TargetEndpoint) ([]SanitizedGroupInfo, UpstreamFetchMeta, error)
 	FetchSystemVersion(ctx context.Context, inst TargetEndpoint) (*SanitizedVersionInfo, UpstreamFetchMeta, error)
-	BudgetUsage(instanceID uint, dailyLimit int) AuditBudgetUsage
 	ResetInstanceState(instanceID uint)
 	UpdateRuntimeConfig(siteCfg config.SiteOpsConfig, proxyCfg config.ProxyConfig, upstreamCfg config.UpstreamConfig)
 }

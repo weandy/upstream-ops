@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
-import { RefreshCw, SlidersHorizontal } from "lucide-react"
+import { Clock3, RefreshCw, SlidersHorizontal } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
-  analyticsDeadline,
+  analyticsElapsed,
+  analyticsObservedAt,
+  analyticsSyncIntervalLabel,
+  defaultAnalyticsSyncSeconds,
   subscriptionCacheOnly,
   type AnalyticsReadMode as ReadMode,
 } from "@/lib/site-ops-analytics"
@@ -14,7 +18,9 @@ import {
   fetchSiteOpsAnalyticsLights,
   fetchSiteOpsAnalyticsMarket,
   fetchSiteOpsAnalyticsPricing,
+  fetchSiteOpsAnalyticsSubscriptionDetail,
   fetchSiteOpsAnalyticsSubscriptions,
+  fetchSiteOpsAnalyticsUserDetail,
   fetchSiteOpsAnalyticsUsers,
   isSiteOpsAuthRequiredError,
   putSiteOpsReferencePrice,
@@ -22,16 +28,20 @@ import {
 } from "@/lib/site-ops-api"
 import type {
   SiteOpsAnalyticsChannelResponse,
+  SiteOpsAnalyticsConfig,
   SiteOpsAnalyticsLightsResponse,
   SiteOpsAnalyticsMarketResponse,
   SiteOpsAnalyticsMeta,
   SiteOpsAnalyticsPricingResponse,
   SiteOpsAnalyticsRange,
+  SiteOpsAnalyticsSubscriptionDetailResponse,
   SiteOpsAnalyticsSubscriptionsResponse,
   SiteOpsAnalyticsSubscriptionStatus,
   SiteOpsAnalyticsUsersResponse,
+  SiteOpsAnalyticsUserDetailResponse,
   SiteOpsInstanceView,
 } from "@/lib/site-ops-types"
+import { AnalyticsDetailSheet } from "./analytics-detail-sheet"
 import { AnalyticsLightsBar, analyticsTime } from "./analytics-lights-bar"
 import { AnalyticsMarketPanel } from "./analytics-market-panel"
 import {
@@ -44,9 +54,9 @@ import { AnalyticsUsersTable } from "./analytics-users-table"
 import { FieldQualityBadge } from "./quality-badge"
 
 type View = "users" | "subscriptions" | "market"
+type DetailTarget = { kind: "user" | "subscription"; id: number; page: number }
 type Result = SiteOpsAnalyticsMeta | SiteOpsAnalyticsPricingResponse
-type Entry<T> = { data?: T; busy?: boolean; error?: string; expires?: number; expired?: boolean }
-const expiredText = "数据缓存已过期，点击重新读取"
+type Entry<T> = { data?: T; busy?: boolean; error?: string }
 const conflictText = "站点配置已变更，请重新打开"
 
 function errorMessage(err: unknown) {
@@ -54,10 +64,7 @@ function errorMessage(err: unknown) {
   const code = (body as { code?: string } | undefined)?.code
   if (status === 409) return conflictText
   if (status === 502 && code === "SITE_OPS_UNAUTHORIZED") return "上游凭据已失效，请检查该站点授权。"
-  if (status === 429)
-    return code === "SITE_OPS_BUDGET_EXCEEDED"
-      ? "审计预算不足，请稍后重试。"
-      : "上游正在限流，请稍后重试。"
+  if (status === 429) return "上游正在限流，请稍后重试。"
   if (status === 404) return "当前目录页找不到该记录，请重新读取。"
   if (status === 400) return "参数无效，请检查输入后重试。"
   return "读取或保存失败，请稍后重试。"
@@ -94,7 +101,7 @@ function useAnalyticsChannel<T extends Result>(
       abort()
       const next = clear ? {} : { ...cache.current }
       for (const [key, entry] of Object.entries(next)) {
-        if (entry.busy) delete next[key]
+        if (entry.busy) next[key] = { data: entry.data }
       }
       publish(next)
     },
@@ -108,65 +115,37 @@ function useAnalyticsChannel<T extends Result>(
       mode: ReadMode | "write" = "select",
     ) => {
       const old = cache.current[key]
-      if (mode === "select" && old?.busy && controller.current) return
-      if (mode === "select" && (old?.data || old?.expired)) {
-        if (controller.current) stop()
-        if (old.expires !== undefined && old.expires <= Date.now()) {
-          publish({ ...cache.current, [key]: { expired: true } })
-        }
-        return
-      }
+      if (controller.current && (mode === "snapshot" || mode === "select" && old?.busy)) return
       abort()
       const seq = sequence.current
       const active = new AbortController()
       controller.current = active
       const next = keepWindows ? { ...cache.current } : {}
       for (const [other, entry] of Object.entries(next)) {
-        if (entry.busy) delete next[other]
+        if (entry.busy) next[other] = { data: entry.data }
       }
-      const previous = mode === "write" ? old?.data : undefined
-      publish({ ...next, [key]: { busy: true, data: previous } })
+      const previous = old?.data
+      const quietly = mode === "snapshot" && !!previous
+      if (!quietly) publish({ ...next, [key]: { busy: true, data: previous } })
       try {
         const data = await request(active.signal)
         if (seq !== sequence.current) return
         onResult(data)
-        const expires = analyticsDeadline(data)
-        const expired = expires !== undefined && expires <= Date.now()
-        publish({ ...cache.current, [key]: expired ? { expired: true } : { data, expires } })
-        return !expired
+        publish({ ...cache.current, [key]: { data } })
+        return true
       } catch (err) {
         if (seq !== sequence.current || (err as Error)?.name === "AbortError") return
         onError(err)
-        publish({ ...cache.current, [key]: { data: previous, error: errorMessage(err) } })
+        if (!quietly) {
+          publish({ ...cache.current, [key]: { data: previous, error: errorMessage(err) } })
+        }
       } finally {
         if (seq === sequence.current) controller.current = null
       }
     },
-    [abort, keepWindows, onError, onResult, publish, stop],
+    [abort, keepWindows, onError, onResult, publish],
   )
 
-  const nextExpiry = Math.min(...Object.values(entries).map((e) => e.expires ?? Infinity))
-  useLayoutEffect(() => {
-    if (!Number.isFinite(nextExpiry)) return
-    function expire() {
-      const next = { ...cache.current }
-      let changed = false
-      for (const [key, entry] of Object.entries(next)) {
-        if (entry.expires !== undefined && entry.expires <= Date.now()) {
-          next[key] = { expired: true }
-          changed = true
-        }
-      }
-      if (changed) publish(next)
-    }
-    const timer = window.setTimeout(expire, Math.max(0, nextExpiry - Date.now()))
-    document.addEventListener("visibilitychange", expire)
-    expire()
-    return () => {
-      window.clearTimeout(timer)
-      document.removeEventListener("visibilitychange", expire)
-    }
-  }, [nextExpiry, publish])
   return { entries, run, stop }
 }
 
@@ -195,11 +174,11 @@ function ReadState({
   retry: () => void
   disabled: boolean
 }) {
-  if (entry?.busy) return <p role="status" className="text-xs text-muted-foreground">正在读取…</p>
-  if (entry?.expired || entry?.error) {
+  if (entry?.busy && !entry.data) return <p role="status" className="text-xs text-muted-foreground">正在读取…</p>
+  if (entry?.error) {
     return (
       <p role="status" className="flex items-center gap-2 text-xs text-destructive">
-        {entry.error || expiredText}
+        {entry.error}
         <Button size="sm" variant="outline" className="h-7 text-xs" disabled={disabled} onClick={retry}>
           重新读取
         </Button>
@@ -258,21 +237,26 @@ function AnalyticsSession({
   }>({ page: 1, status: "active" })
   const [range, setRange] = useState<SiteOpsAnalyticsRange>("30d")
   const [dialog, setDialog] = useState<{ target?: PriceTarget }>()
+  const [detailTarget, setDetailTarget] = useState<DetailTarget>()
+  const [latestConfig, setLatestConfig] = useState<SiteOpsAnalyticsConfig>()
   const [observedBackoff, setObservedBackoff] = useState(0)
   const [now, setNow] = useState(Date.now)
   const backoff = Math.max(observedBackoff, Date.parse(instance.backoff_until ?? "") || 0)
   const backingOff = backoff > now
 
   useEffect(() => {
-    if (!backingOff) return
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [backingOff])
+  }, [])
 
   const received = useCallback(
     (data: Result) => {
       if (data.generation !== generation || data.instance_id !== id) {
         throw Object.assign(new Error(conflictText), { status: 409 })
+      }
+      if ("config" in data) setLatestConfig(data.config)
+      if ("analytics_config" in data && data.analytics_config) {
+        setLatestConfig(data.analytics_config as SiteOpsAnalyticsConfig)
       }
       if ("backoff_until" in data && data.backoff_until) {
         const until = Date.parse(data.backoff_until)
@@ -313,22 +297,7 @@ function AnalyticsSession({
   )
   const market = useAnalyticsChannel<SiteOpsAnalyticsMarketResponse>(received, readFailed, true)
   const pricing = useAnalyticsChannel<SiteOpsAnalyticsPricingResponse>(received, failed)
-
-  const runLights = lights.run
-  const runUsers = users.run
-  useEffect(() => {
-    let mounted = true
-    queueMicrotask(() => {
-      if (!mounted) return
-      void runLights("lights", (signal) => fetchSiteOpsAnalyticsLights(id, {}, { signal }))
-      void runUsers("1:10", (signal) =>
-        fetchSiteOpsAnalyticsUsers(id, { page: 1, top_n: 10 }, { signal }),
-      )
-    })
-    return () => {
-      mounted = false
-    }
-  }, [id, runLights, runUsers])
+  const details = useAnalyticsChannel<SiteOpsAnalyticsUserDetailResponse | SiteOpsAnalyticsSubscriptionDetailResponse>(received, readFailed)
 
   const userKey = (q: typeof userQuery) => `${q.page}:${q.top_n}`
   const subKey = (q: typeof subQuery) => `${q.page}:${q.status}:${q.group_id ?? ""}`
@@ -336,12 +305,13 @@ function AnalyticsSession({
   const s = subscriptions.entries[subKey(subQuery)]
   const m = market.entries[range]
   const price = pricing.entries.pricing
+  const detail = detailTarget && details.entries[`${detailTarget.kind}:${detailTarget.id}`]
   const repricing = useRef(new Set<string>())
 
   function readUsers(q = userQuery, mode: ReadMode = "select") {
-    setUserQuery(q)
+    if (mode !== "snapshot") setUserQuery(q)
     const key = userKey(q)
-    if (repricing.current.delete("usr:" + key) && mode === "select" && !users.entries[key]?.expired) {
+    if (repricing.current.delete("usr:" + key) && mode === "select") {
       mode = "reprice"
     }
     void users.run(
@@ -349,7 +319,7 @@ function AnalyticsSession({
       (signal) =>
         fetchSiteOpsAnalyticsUsers(
           id,
-          { ...q, force: mode === "refresh", cache_only: mode === "reprice" || backingOff },
+          { ...q, force: mode === "refresh", cache_only: subscriptionCacheOnly(mode, backingOff) },
           { signal },
         ),
       mode,
@@ -357,12 +327,11 @@ function AnalyticsSession({
   }
 
   function readSubscriptions(q = subQuery, mode: ReadMode = "select") {
-    setSubQuery(q)
+    if (mode !== "snapshot") setSubQuery(q)
     const key = subKey(q)
     if (
       repricing.current.delete("sub:" + key) &&
-      mode === "select" &&
-      !subscriptions.entries[key]?.expired
+      mode === "select"
     ) {
       mode = "reprice"
     }
@@ -380,8 +349,8 @@ function AnalyticsSession({
   }
 
   function readMarket(r = range, mode: ReadMode = "select") {
-    setRange(r)
-    if (repricing.current.delete(r) && mode === "select" && !market.entries[r]?.expired) {
+    if (mode !== "snapshot") setRange(r)
+    if (repricing.current.delete(r) && mode === "select") {
       mode = "reprice"
     }
     void market.run(
@@ -389,7 +358,7 @@ function AnalyticsSession({
       (signal) =>
         fetchSiteOpsAnalyticsMarket(
           id,
-          { range: r, force: mode === "refresh", cache_only: mode === "reprice" || backingOff },
+          { range: r, force: mode === "refresh", cache_only: subscriptionCacheOnly(mode, backingOff) },
           { signal },
         ),
       mode,
@@ -401,6 +370,17 @@ function AnalyticsSession({
       "lights",
       (signal) => fetchSiteOpsAnalyticsLights(id, { force: true }, { signal }),
       "refresh",
+    )
+  }
+
+  function readDetail(target: DetailTarget, keyPage = 1, force = false) {
+    setDetailTarget(target)
+    void details.run(
+      `${target.kind}:${target.id}`,
+      (signal) => target.kind === "user"
+        ? fetchSiteOpsAnalyticsUserDetail(id, target.id, { user_page: target.page, key_page: keyPage, force }, { signal })
+        : fetchSiteOpsAnalyticsSubscriptionDetail(id, target.id, { subscription_page: target.page, force }, { signal }),
+      force ? "refresh" : "select",
     )
   }
 
@@ -418,9 +398,9 @@ function AnalyticsSession({
     if (view === "subscriptions") subscriptions.stop()
     if (view === "market") market.stop()
     setView(next)
-    if (next === "users") readUsers()
-    if (next === "subscriptions") readSubscriptions()
-    if (next === "market") readMarket()
+    if (next === "users") readUsers(userQuery, "select")
+    if (next === "subscriptions") readSubscriptions(subQuery, "select")
+    if (next === "market") readMarket(range, "select")
   }
 
   function refreshView() {
@@ -442,8 +422,10 @@ function AnalyticsSession({
       "pricing",
       async (signal) => {
         if (change.kind === "config") {
-          await updateSiteOpsAnalyticsConfig(id, change.input, { signal })
-        } else if (change.kind === "price") {
+          const config = await updateSiteOpsAnalyticsConfig(id, change.input, { signal })
+          return { ...original, config }
+        }
+        if (change.kind === "price") {
           await putSiteOpsReferencePrice(id, change.target.scope, change.target.id, change.input, {
             signal,
           })
@@ -474,10 +456,97 @@ function AnalyticsSession({
   }
 
   const visible = view === "users" ? u : view === "subscriptions" ? s : m
-  const activeConfig = u?.data?.analytics_config ?? s?.data?.analytics_config ?? m?.data?.analytics_config
+  const activeConfig = latestConfig ?? visible?.data?.analytics_config ??
+    u?.data?.analytics_config ?? s?.data?.analytics_config ?? m?.data?.analytics_config
+  const syncSeconds = activeConfig?.sync_interval_seconds ?? defaultAnalyticsSyncSeconds
+  const runLights = lights.run
+  const runUsers = users.run
+  const runSubscriptions = subscriptions.run
+  const runMarket = market.run
+  const { page: userPage, top_n: userTop } = userQuery
+  const { page: subPage, status: subStatus, group_id: subGroup } = subQuery
+
+  const backingOffRef = useRef(backingOff)
+  useLayoutEffect(() => {
+    backingOffRef.current = backingOff
+  }, [backingOff])
+
+  useEffect(() => {
+    let mounted = true
+    queueMicrotask(() => {
+      if (!mounted) return
+      const cache_only = backingOffRef.current
+      void runLights(
+        "lights",
+        (signal) => fetchSiteOpsAnalyticsLights(id, { cache_only }, { signal }),
+        "select",
+      )
+      void runUsers(
+        "1:10",
+        (signal) =>
+          fetchSiteOpsAnalyticsUsers(id, { page: 1, top_n: 10, cache_only }, { signal }),
+        "select",
+      )
+    })
+    return () => {
+      mounted = false
+    }
+  }, [id, runLights, runUsers])
+
+  useEffect(() => {
+    const poll = () => {
+      if (document.visibilityState !== "visible") return
+      const cache_only = true
+      void runLights("lights", (signal) => fetchSiteOpsAnalyticsLights(id, { cache_only }, { signal }), "snapshot")
+      if (userPage === 1) {
+        void runUsers("1:" + userTop, (signal) =>
+          fetchSiteOpsAnalyticsUsers(id, { page: 1, top_n: userTop, cache_only }, { signal }), "snapshot")
+      }
+      if (view === "subscriptions" && subPage === 1) {
+        void runSubscriptions("1:" + subStatus + ":" + (subGroup ?? ""), (signal) =>
+          fetchSiteOpsAnalyticsSubscriptions(id, { page: 1, status: subStatus, group_id: subGroup, cache_only }, { signal }), "snapshot")
+      }
+      void runMarket(range, (signal) => fetchSiteOpsAnalyticsMarket(id, { range, cache_only }, { signal }), "snapshot")
+    }
+    const timer = window.setInterval(poll, 10_000)
+    document.addEventListener("visibilitychange", poll)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener("visibilitychange", poll)
+    }
+  }, [id, range, runLights, runMarket, runSubscriptions, runUsers, subGroup, subPage, subStatus, userPage, userTop, view])
+
+  const lightData = lights.entries.lights?.data
+  const riskAt = analyticsObservedAt(lightData, ["risk_control"])
+  const backupAt = analyticsObservedAt(lightData, ["backups"])
+  const usersAt = analyticsObservedAt(u?.data, ["users", "users_usage"])
+  const subsAt = analyticsObservedAt(s?.data ?? u?.data ?? m?.data, ["subscriptions"])
+  const marketAt = analyticsObservedAt(m?.data, ["models", "model_mismatches", "market_groups"])
+  const latest = Math.max(riskAt ?? -Infinity, backupAt ?? -Infinity,
+    (view === "users" ? usersAt : view === "subscriptions" ? subsAt : marketAt) ?? -Infinity)
+  const latestTime = Number.isFinite(latest) ? new Date(latest).toISOString() : undefined
 
   return (
     <div className="min-w-0 space-y-3">
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <div tabIndex={0} className="flex w-fit flex-wrap items-center gap-x-2 gap-y-1 rounded-md border bg-muted/40 px-3 py-2 text-sm">
+            <Clock3 className="size-4 text-muted-foreground" aria-hidden />
+            <span>上次同步：{latestTime
+              ? <time dateTime={latestTime}>{analyticsTime(latestTime)}（{analyticsElapsed(latest, now)}）</time>
+              : "暂无快照"}</span>
+            <span className="text-muted-foreground">· 自动同步：{analyticsSyncIntervalLabel(syncSeconds)}</span>
+          </div>
+        </TooltipTrigger>
+        <TooltipContent>
+          <ul className="space-y-1">
+            {([["风控", riskAt], ["备份", backupAt], ["客户", usersAt],
+              ["订阅", subsAt], ["大盘", marketAt]] as const).map(([label, at]) => (
+              <li key={label}>{label}：{analyticsTime(at === undefined ? undefined : new Date(at).toISOString())}</li>
+            ))}
+          </ul>
+        </TooltipContent>
+      </Tooltip>
       {backingOff && (
         <p role="status" className="rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs">
           上游触发限流退避至 {analyticsTime(new Date(backoff).toISOString())} · 剩余{" "}
@@ -512,7 +581,7 @@ function AnalyticsSession({
               onClick={() => openPricing()}
             >
               <SlidersHorizontal className="size-3.5" />
-              预测规则设置
+              同步与预测设置
             </Button>
             <Button
               size="sm"
@@ -545,6 +614,7 @@ function AnalyticsSession({
               disabled={backingOff}
               onPage={(page) => readUsers({ ...userQuery, page })}
               onTop={(top_n) => readUsers({ ...userQuery, top_n })}
+              onDetail={(id) => readDetail({ kind: "user", id, page: userQuery.page })}
             />
           )}
         </TabsContent>
@@ -559,6 +629,7 @@ function AnalyticsSession({
               onPage={(page) => readSubscriptions({ ...subQuery, page })}
               onStatus={(status) => readSubscriptions({ ...subQuery, status, page: 1 })}
               onGroup={(group_id) => readSubscriptions({ ...subQuery, group_id, page: 1 })}
+              onDetail={(id) => readDetail({ kind: "subscription", id, page: subQuery.page })}
             />
           )}
         </TabsContent>
@@ -573,6 +644,25 @@ function AnalyticsSession({
           />
         </TabsContent>
       </Tabs>
+
+      {detailTarget && (
+        <AnalyticsDetailSheet
+          id={detailTarget.id}
+          kind={detailTarget.kind}
+          data={detail?.data}
+          busy={!!detail?.busy}
+          error={detail?.error}
+          onKeyPage={(page) => readDetail(detailTarget, page)}
+          onRefresh={backingOff ? undefined : () => {
+            const data = detail?.data
+            readDetail(detailTarget, data && "api_keys" in data ? data.api_keys.page : 1, true)
+          }}
+          onClose={() => {
+            details.stop(true)
+            setDetailTarget(undefined)
+          }}
+        />
+      )}
 
       {dialog && (
         <AnalyticsPricingDialog

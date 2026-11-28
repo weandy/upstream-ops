@@ -89,10 +89,6 @@ func TestClientP1BEndpointsAndParams(t *testing.T) {
 	if _, _, err := client.FetchAccountStats(ctx, inst, -5, 30); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("FetchAccountStats(-5) err = %v, want ErrInvalidInput", err)
 	}
-
-	if usage := client.BudgetUsage(inst.InstanceID, 0); usage.UsedToday != 4 {
-		t.Fatalf("UsedToday = %d, want 4", usage.UsedToday)
-	}
 }
 
 func TestClientFetchAccountsUsageBatchChunkingRateAndForceFalse(t *testing.T) {
@@ -163,13 +159,13 @@ func TestClientFetchAccountsUsageBatchChunkingRateAndForceFalse(t *testing.T) {
 	client.batchMinGap = testGap
 	ctx := context.Background()
 
-	// Empty / invalid IDs produce zero HTTP calls and zero budget spend.
+	// Empty / invalid IDs produce zero HTTP calls.
 	emptyRes, emptyMeta, err := client.FetchAccountsUsageBatch(ctx, inst, []int64{0, -1})
 	if err != nil || emptyRes == nil || len(emptyRes.Usage) != 0 || emptyMeta.Endpoint != EndpointAccountsUsageBatch {
 		t.Fatalf("empty batch = (%+v, %+v, %v)", emptyRes, emptyMeta, err)
 	}
-	if usage := client.BudgetUsage(inst.InstanceID, 0); usage.UsedToday != 0 {
-		t.Fatalf("empty batch spent budget: %+v", usage)
+	if len(callTimes) != 0 {
+		t.Fatalf("empty batch made HTTP calls: %d", len(callTimes))
 	}
 
 	// Build 170 unique positive IDs plus duplicates and non-positive values -> must split into 80 + 80 + 10.
@@ -209,12 +205,9 @@ func TestClientFetchAccountsUsageBatchChunkingRateAndForceFalse(t *testing.T) {
 	if !hasErr || !strings.Contains(errMsg, "[redacted]") || strings.Contains(errMsg, "sk-batch-leak-170") {
 		t.Fatalf("expected sanitized error for account 170, got %q (exists=%v)", errMsg, hasErr)
 	}
-	if usage := client.BudgetUsage(inst.InstanceID, 0); usage.UsedToday != 3 {
-		t.Fatalf("UsedToday = %d, want 3", usage.UsedToday)
-	}
 }
 
-func TestClientP1BErrorHandling401_403_429AndBudget(t *testing.T) {
+func TestClientP1BErrorHandling401_403_429(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/admin/groups/capacity-summary":
@@ -245,17 +238,5 @@ func TestClientP1BErrorHandling401_403_429AndBudget(t *testing.T) {
 	if _, meta, err := client.FetchAccountStats(ctx, inst, 101, 30); !errors.Is(err, ErrRateLimited) ||
 		meta.ErrorCode != ErrCodeRateLimited || meta.RetryAfter == nil || *meta.RetryAfter != 30*time.Second {
 		t.Fatalf("account stats 429 = (%+v, %v)", meta, err)
-	}
-
-	// Budget exceeded stops multi-batch POST cleanly on the second batch.
-	tightClient, tightInst := testClient(server.URL, config.SiteOpsConfig{DefaultAuditBudgetPerDay: 1})
-	tightClient.batchMinGap = 5 * time.Millisecond
-	ids := make([]int64, 90)
-	for i := range ids {
-		ids[i] = int64(i + 1)
-	}
-	res, meta, err := tightClient.FetchAccountsUsageBatch(ctx, tightInst, ids)
-	if !errors.Is(err, ErrBudgetExceeded) || res != nil || meta.ErrorCode != ErrCodeBudgetExceeded {
-		t.Fatalf("batch budget exceeded = (%+v, %+v, %v)", res, meta, err)
 	}
 }

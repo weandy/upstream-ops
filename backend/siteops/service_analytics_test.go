@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/storage"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,7 +16,6 @@ type countedAnalytics struct {
 	P2AnalyticsClient
 	calls         atomic.Int32
 	userConcCalls atomic.Int32
-	available     int
 	now           func() time.Time
 }
 
@@ -68,16 +68,13 @@ func (c *countedAnalytics) FetchAnalyticsGroups(context.Context, TargetEndpoint)
 }
 func (c *countedAnalytics) AdminBackoff(uint, int64) (time.Time, bool) { return time.Time{}, false }
 func (c *countedAnalytics) SeedAdminBackoff(uint, int64, time.Time)    {}
-func (c *countedAnalytics) BudgetHeadroomForAnalytics(uint, int) (int, int, int) {
-	return c.available, 8, 800
-}
 func (c *countedAnalytics) ObservedP2Capabilities(uint, int64, int64) CapabilitiesMap {
 	return CapabilitiesMap{EndpointUsersPage: {State: CapabilitySupported}}
 }
 func (c *countedAnalytics) InvalidateAnalyticsScope(uint, string) {}
-func TestAnalyticsBudgetLedgerAndOrchestration(t *testing.T) {
+func TestAnalyticsLedgerAndOrchestration(t *testing.T) {
 	ctx := context.Background()
-	c := &countedAnalytics{available: 25}
+	c := &countedAnalytics{}
 	svc, _, clock := newTestSiteOpsService(t, c, siteOpsTestProber(func(context.Context, TargetEndpoint, CapabilitiesMap) (*ProbeReport, error) {
 		return &ProbeReport{Capabilities: CapabilitiesMap{}}, nil
 	}))
@@ -109,11 +106,11 @@ func TestAnalyticsBudgetLedgerAndOrchestration(t *testing.T) {
 	}
 	lights := func() error { _, err := svc.GetAnalyticsLights(ctx, id, false); return err }
 	check(2, lights)
-	check(14, users)
+	check(13, users)
 	check(0, lights)
 	check(0, users)
 	clock.add(3 * time.Minute)
-	check(2, lights)
+	check(0, lights)
 	check(0, users)
 	check(0, func() error {
 		v, err := svc.GetAnalyticsSubscriptions(ctx, id, AnalyticsSubscriptionsQuery{Page: 1, Status: "all"})
@@ -154,11 +151,10 @@ func TestAnalyticsBudgetLedgerAndOrchestration(t *testing.T) {
 		}
 		return e
 	})
-	c.available = 0
 	clock.add(12 * time.Minute)
 	v, e := svc.GetAnalyticsUsers(ctx, id, AnalyticsUsersQuery{Page: 1, TopN: 5})
-	if e != nil || v.Summary.BudgetDeferredUsers != 5 || len(v.Users.Items) != 5 {
-		t.Fatal("deferred budget", e)
+	if e != nil || v.Summary.EvaluatedUsers != 5 || len(v.Users.Items) != 5 {
+		t.Fatal("stale refresh", e)
 	}
 }
 
@@ -357,35 +353,131 @@ func TestAnalyticsUserEnrichmentStates(t *testing.T) {
 	c := &enrichmentClient{}
 	svc, _, clock := newTestSiteOpsService(t, c, nil)
 	c.now = clock.now
-	c.available = 4
 	ctx := context.Background()
 	id := addTestSiteOpsInstance(t, svc, ctx).ID
-	for _, only := range []bool{false, true} {
+	for _, tc := range []struct {
+		topN  int
+		only  bool
+		delta int32
+	}{
+		{2, false, 7},
+		{5, true, 0},
+	} {
 		before := c.calls.Load()
-		v, err := svc.GetAnalyticsUsers(ctx, id, AnalyticsUsersQuery{Page: 1, TopN: 5, CacheOnly: only})
+		v, err := svc.GetAnalyticsUsers(ctx, id, AnalyticsUsersQuery{Page: 1, TopN: tc.topN, CacheOnly: tc.only})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if v.Domains["user_stats"].Quality != QualityTrusted || v.Summary.EvaluatedUsers != 2 || len(v.Users.Items) != 5 {
 			t.Fatal(v.Domains, v.Summary)
 		}
-		deferred := "deferred_budget"
-		if only {
-			deferred = "not_loaded"
-			if c.calls.Load() != before {
-				t.Fatal("cache_only 触发上游")
-			}
-		} else if c.calls.Load()-before != 7 {
-			t.Fatalf("五个目录/基础请求和两个七日窗，实际 %d", c.calls.Load()-before)
+		if got := c.calls.Load() - before; got != tc.delta {
+			t.Fatalf("upstream calls = %d, want %d", got, tc.delta)
 		}
 		for i, u := range v.Users.Items {
 			if i < 2 {
 				if u.AllTime == nil || u.AllTime.Quality != QualityUnavailable || u.Last7d == nil || u.EnrichmentState != "loaded" {
 					t.Fatal(u)
 				}
-			} else if u.EnrichmentState != deferred {
-				t.Fatal(i, u.EnrichmentState, deferred)
+			} else if u.EnrichmentState != "not_loaded" {
+				t.Fatal(i, u.EnrichmentState)
 			}
 		}
+	}
+}
+
+type syncingAnalytics struct {
+	countedAnalytics
+	stats atomic.Int32
+	today float64
+	total float64
+}
+
+func (c *syncingAnalytics) FetchUsersUsageBatch(context.Context, TargetEndpoint, []int64) (map[int64]SanitizedUserQuickUsage, UpstreamFetchMeta, error) {
+	return map[int64]SanitizedUserQuickUsage{1: {Today: ptr(c.today), Recent: ptr(c.total)}}, c.meta(), nil
+}
+
+func (c *syncingAnalytics) FetchUsageStats(ctx context.Context, target TargetEndpoint, query AnalyticsStatsQuery) (*SanitizedUsageStats, UpstreamFetchMeta, error) {
+	c.stats.Add(1)
+	return c.countedAnalytics.FetchUsageStats(ctx, target, query)
+}
+
+func TestAnalyticsSyncRefreshesOnlyChangedUsers(t *testing.T) {
+	ctx := context.Background()
+	client := &syncingAnalytics{today: 1, total: 2}
+	svc, _, clock := newTestSiteOpsService(t, client, nil)
+	client.now = clock.now
+	id := addTestSiteOpsInstance(t, svc, ctx).ID
+	round := func(core, market bool, wantStats, wantRequests int32) {
+		t.Helper()
+		beforeStats, beforeCalls := client.stats.Load(), client.calls.Load()
+		svc.syncAnalyticsRound(ctx, id, core, market)
+		if stats, calls := client.stats.Load()-beforeStats, client.calls.Load()-beforeCalls; stats != wantStats || calls != wantRequests {
+			t.Fatalf("stats = %d, requests = %d; want %d, %d", stats, calls, wantStats, wantRequests)
+		}
+	}
+	round(true, true, 10, 22)
+	clock.add(time.Minute)
+	round(true, false, 0, 5)
+	// Rehydrate the leaf cache from the database before the next round.
+	svc.analytics.invalidate(0, ErrGenerationMismatch)
+	client.total++
+	clock.add(time.Minute)
+	round(true, false, 2, 7)
+	clock.add(5 * time.Minute)
+	round(false, true, 0, 7)
+	clock.add(15 * time.Minute)
+	round(true, true, 10, 22)
+	clock.add(time.Minute)
+	clock.nanos.Store(nextMidnight(clock.now()).UnixNano())
+	round(true, true, 10, 22)
+	if client.userConcCalls.Load() != 0 {
+		t.Fatal("analytics scheduler called the concurrency endpoint owned by the Poller")
+	}
+}
+
+func TestAnalyticsSyncConfigDefaultsAndWorkerLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"", 300},
+		{`{"cny_per_usd":7.2}`, 300},
+		{`{"sync_interval_seconds":0}`, 0},
+		{`{"sync_interval_seconds":180}`, 180},
+	} {
+		if got := analyticsConfig(storage.SiteOpsInstance{AnalyticsConfigJSON: tc.raw}).SyncIntervalSeconds; got != tc.want {
+			t.Fatalf("interval = %d, want %d", got, tc.want)
+		}
+	}
+	ctx := context.Background()
+	c := &countedAnalytics{}
+	svc, store, clock := newTestSiteOpsService(t, c, nil)
+	c.now = clock.now
+	inst := addTestSiteOpsInstance(t, svc, ctx)
+	worker := func() analyticsSyncWorker {
+		svc.mu.Lock()
+		defer svc.mu.Unlock()
+		return svc.analyticsSync[inst.ID]
+	}
+	if worker().interval != 5*time.Minute {
+		t.Fatal("default worker did not start")
+	}
+	for _, seconds := range []int{0, 180} {
+		cfg := DefaultAnalyticsConfig()
+		cfg.SyncIntervalSeconds = seconds
+		if _, err := svc.UpdateAnalyticsConfig(ctx, inst.ID, cfg); err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.GetInstance(ctx, inst.ID)
+		if err != nil || got.Generation != inst.Generation || analyticsConfig(*got).SyncIntervalSeconds != seconds {
+			t.Fatal("sync config changed site generation or did not persist", err)
+		}
+		if worker().interval != time.Duration(seconds)*time.Second {
+			t.Fatal("worker did not reschedule")
+		}
+	}
+	if _, err := svc.UpdateInstance(ctx, inst.ID, UpdateInstanceInput{Enabled: ptr(false)}); err != nil || worker().interval != 0 {
+		t.Fatal("worker did not stop for disabled site", err)
 	}
 }

@@ -212,7 +212,6 @@ const (
 	ErrCodeMailSMTPUnavailable          ErrorCode = "MAIL_SMTP_UNAVAILABLE"
 	ErrCodeMailDeliveryUncertain        ErrorCode = "MAIL_DELIVERY_UNCERTAIN"
 	ErrCodeMailInternal                 ErrorCode = "SITE_OPS_INTERNAL_ERROR"
-	ErrCodeMailBudgetExceeded           ErrorCode = "SITE_OPS_BUDGET_EXCEEDED"
 	ErrCodeMailRateLimited              ErrorCode = "SITE_OPS_RATE_LIMITED"
 	ErrCodeMailActiveBatchExists        ErrorCode = "MAIL_ACTIVE_BATCH_EXISTS"
 	ErrCodeMailIdempotencyConflict      ErrorCode = "MAIL_IDEMPOTENCY_CONFLICT"
@@ -625,7 +624,6 @@ type MailAudienceClient interface {
 	FetchUserConcurrency(ctx context.Context, inst TargetEndpoint) (SanitizedUserConcurrencyMap, UpstreamFetchMeta, error)
 	FetchUsersUsageBatch(ctx context.Context, inst TargetEndpoint, ids []int64) (map[int64]SanitizedUserQuickUsage, UpstreamFetchMeta, error)
 	FetchUsageStats(ctx context.Context, inst TargetEndpoint, q AnalyticsStatsQuery) (*SanitizedUsageStats, UpstreamFetchMeta, error)
-	BudgetHeadroomForAnalytics(instanceID uint, dailyLimit int) (available, minuteReserve, dayReserve int)
 }
 
 type SMTPOutboundValidator interface {

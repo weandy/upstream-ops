@@ -1,28 +1,9 @@
 import { Activity, PencilLine, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Progress } from "@/components/ui/progress"
 import { TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { decimal, fullDateTime } from "@/lib/format"
-import type { SiteOpsAuditBudgetUsage, SiteOpsInstanceSummaryItem, SiteOpsInstanceView } from "@/lib/site-ops-types"
+import type { SiteOpsInstanceSummaryItem, SiteOpsInstanceView } from "@/lib/site-ops-types"
 import { InstanceStatusBadge, MetricValue } from "./quality-badge"
-
-function AuditBudget({ budget }: { budget?: SiteOpsAuditBudgetUsage }) {
-  return (
-    <div className="min-w-28 space-y-1 text-xs">
-      <div className="text-muted-foreground">
-        今日审计预算 {budget ? `${budget.used_today} / ${budget.daily_limit}` : "无数据"}
-      </div>
-      {budget && budget.daily_limit > 0 && (
-        <Progress
-          aria-label="今日审计预算使用比例"
-          title={`UTC 日期 ${budget.window_date_utc}`}
-          className="h-1.5"
-          value={Math.min(100, 100 * budget.used_today / budget.daily_limit)}
-        />
-      )}
-    </div>
-  )
-}
 
 export function InstanceSwitcher({
   instances, summaries, selected, readOnly, busy, onAdd, onEdit, onDelete, onDiagnose, onRefresh,
@@ -52,9 +33,6 @@ export function InstanceSwitcher({
                 <span className="text-xs text-muted-foreground">
                   QPS {item?.qps_current != null && Number.isFinite(item.qps_current) ? decimal(item.qps_current) : "无数据"}
                 </span>
-                <span className="text-xs text-muted-foreground">
-                  预算 {instance.audit_budget.used_today}/{instance.audit_budget.daily_limit}
-                </span>
               </TabsTrigger>
             )
           })}
@@ -69,7 +47,6 @@ export function InstanceSwitcher({
           <span className="text-muted-foreground">版本 {selected.last_version || "无数据"}</span>
           <span className="text-muted-foreground">观测 {fullDateTime(selected.last_observed_at)}</span>
           <span className="text-muted-foreground">验证 {fullDateTime(selected.last_verified_at)}</span>
-          <AuditBudget budget={selected.audit_budget} />
         </div>
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" size="sm" disabled={readOnly || busy} onClick={onEdit}><PencilLine />编辑</Button>
@@ -97,7 +74,6 @@ export function InstanceSwitcher({
                   <div>近 1 小时 SLA <MetricValue value={item?.sla_percent_1h} unit="%" /></div>
                   <div>QPS <MetricValue value={item?.qps_current} /></div>
                   <div>去重并发 <MetricValue value={item?.conc_used} quality={item?.conc_trust_state} /></div>
-                  <AuditBudget budget={instance.audit_budget} />
                 </div>
               )
             })}

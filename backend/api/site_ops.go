@@ -285,8 +285,6 @@ func failSiteOps(c *gin.Context, err error) {
 		c.JSON(http.StatusConflict, gin.H{"error": siteops.ErrGenerationMismatch.Error()})
 	case errors.Is(err, siteops.ErrRateLimited):
 		c.JSON(http.StatusTooManyRequests, gin.H{"code": siteops.ErrCodeRateLimited, "error": siteops.ErrRateLimited.Error()})
-	case errors.Is(err, siteops.ErrBudgetExceeded):
-		c.JSON(http.StatusTooManyRequests, gin.H{"code": siteops.ErrCodeBudgetExceeded, "error": siteops.ErrBudgetExceeded.Error()})
 	case errors.Is(err, siteops.ErrQueueTimeout):
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": siteops.ErrCodeQueueTimeout, "error": siteops.ErrQueueTimeout.Error()})
 	case errors.Is(err, siteops.ErrUnauthorized):

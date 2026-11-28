@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { defaultAnalyticsSyncSeconds, parseAnalyticsSyncInterval } from "@/lib/site-ops-analytics"
 import type {
   SiteOpsAnalyticsConfig,
   SiteOpsAnalyticsCurrency,
@@ -46,6 +47,9 @@ function ForecastRulesForm({
   config: SiteOpsAnalyticsConfig
   onSave: (change: PricingChange) => void
 }) {
+  const initialInterval = config.sync_interval_seconds ?? defaultAnalyticsSyncSeconds
+  const [syncValue, setSyncValue] = useState(String(initialInterval))
+  const [syncUnit, setSyncUnit] = useState<"seconds" | "minutes">("seconds")
   const [nearFull, setNearFull] = useState(String(config.near_full_pct ?? 85))
   const [underUse, setUnderUse] = useState(String(config.under_use_pct ?? 35))
   const [highConc, setHighConc] = useState(String(config.high_concurrency_pct ?? 85))
@@ -72,10 +76,16 @@ function ForecastRulesForm({
       setError("接近用满 50~99%，偏低 5~70% 且须小于接近用满，并发高载 50~100%，期望上限 10~100000。")
       return
     }
+    const interval = parseAnalyticsSyncInterval(syncValue, syncUnit)
+    if (interval === undefined) {
+      setError("同步间隔必须折合 60–86400 整秒，或填 0 关闭自动同步。")
+      return
+    }
     setError("")
     onSave({
       kind: "config",
       input: {
+        sync_interval_seconds: interval,
         cny_per_usd: config.cny_per_usd || 7.2,
         leverage_warn_threshold: config.leverage_warn_threshold ?? 3,
         leverage_danger_threshold: config.leverage_danger_threshold ?? 5,
@@ -88,6 +98,8 @@ function ForecastRulesForm({
   }
 
   function resetDefaults() {
+    setSyncValue(String(defaultAnalyticsSyncSeconds))
+    setSyncUnit("seconds")
     setNearFull("85")
     setUnderUse("35")
     setHighConc("85")
@@ -97,6 +109,30 @@ function ForecastRulesForm({
 
   return (
     <form className="space-y-3" onSubmit={submit}>
+      <fieldset className="space-y-2 rounded-md border p-3">
+        <legend className="px-1 text-xs font-medium">后台自动同步间隔</legend>
+        <div className="flex flex-wrap gap-1">
+          {([["1 分钟", 60], ["3 分钟", 180], ["5 分钟", 300],
+            ["15 分钟", 900], ["关闭", 0]] as const).map(([label, seconds]) => {
+            const selected = parseAnalyticsSyncInterval(syncValue, syncUnit) === seconds
+            return (
+              <Button key={seconds} type="button" size="sm" variant={selected ? "secondary" : "outline"}
+                aria-pressed={selected} onClick={() => { setSyncUnit("seconds"); setSyncValue(String(seconds)) }}>
+                {label}
+              </Button>
+            )
+          })}
+        </div>
+        <div className="flex gap-2">
+          <Input type="number" step="any" min={0} required aria-label="自定义同步间隔"
+            value={syncValue} onChange={(e) => setSyncValue(e.target.value)} />
+          <select className={selectClass} aria-label="同步间隔单位" value={syncUnit}
+            onChange={(e) => setSyncUnit(e.target.value as typeof syncUnit)}>
+            <option value="seconds">秒</option>
+            <option value="minutes">分钟</option>
+          </select>
+        </div>
+      </fieldset>
       <div className="grid grid-cols-2 gap-3">
         <label className="grid gap-1 text-xs">
           <span className="text-muted-foreground">接近用满门槛 %</span>
@@ -160,7 +196,7 @@ function ForecastRulesForm({
           恢复默认
         </Button>
         <Button type="submit" size="sm">
-          保存预测规则
+          保存设置
         </Button>
       </div>
     </form>
@@ -282,7 +318,7 @@ export function AnalyticsPricingDialog({
     <Dialog open onOpenChange={(open) => { if (!open && !(busy && data)) onClose() }}>
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>预测规则设置</DialogTitle>
+          <DialogTitle>同步与预测设置</DialogTitle>
           <DialogDescription>
             调整订阅周期消耗预测与并发高载判定门槛，也可按需维护分组参考月收款。
           </DialogDescription>
@@ -296,7 +332,7 @@ export function AnalyticsPricingDialog({
           >
             <Tabs defaultValue={initial ? "price" : "rules"}>
               <TabsList className="w-full">
-                <TabsTrigger value="rules">预测与提醒规则</TabsTrigger>
+                <TabsTrigger value="rules">同步与预测</TabsTrigger>
                 <TabsTrigger value="price">参考月收款</TabsTrigger>
               </TabsList>
               <TabsContent value="rules" className="pt-2">

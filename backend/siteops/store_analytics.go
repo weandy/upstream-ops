@@ -8,8 +8,13 @@ import (
 
 var _ AnalyticsStore = (*storage.SiteOpsStore)(nil)
 var _ AnalyticsStore = storageStore{}
+var _ AnalyticsSnapshotStore = storageStore{}
 var _ UserConcurrencyPeakStore = (*storage.SiteOpsStore)(nil)
 var _ UserConcurrencyPeakStore = storageStore{}
+
+func (s storageStore) UpsertAnalyticsSnapshot(ctx context.Context, generation int64, row storage.SiteOpsAnalyticsSnapshot) error {
+	return siteOpsStoreError(s.SiteOpsStore.UpsertAnalyticsSnapshot(ctx, generation, row))
+}
 
 func (s storageStore) ListReferencePrices(ctx context.Context, instanceID uint, targetBinding string) ([]storage.SiteOpsReferencePrice, error) {
 	rows, err := s.SiteOpsStore.ListReferencePrices(ctx, instanceID, targetBinding)

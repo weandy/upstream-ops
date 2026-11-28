@@ -270,24 +270,6 @@ func mailDomainError(err error) error {
 func (d *mailSegmentData) load(ctx context.Context, c MailAudienceClient, o MailAudienceOptions, users []MailDirectoryUser) error {
 	n := d.needs
 	quick := n.expired || n.dormant
-	calls := 0
-	if quick {
-		calls += (len(users) + 99) / 100
-	}
-	if n.concurrency {
-		calls++
-	}
-	windows := 0
-	if n.risk || n.cache {
-		windows = 2
-	} else if n.dormant {
-		windows = 1
-	}
-	calls += len(users) * windows
-	available, _, _ := c.BudgetHeadroomForAnalytics(o.Target.InstanceID, o.Target.AuditBudgetPerDay)
-	if calls > available {
-		return ErrMailPrepCoverageIncomplete
-	}
 	if n.concurrency {
 		v, _, err := c.FetchUserConcurrency(ctx, o.Target)
 		if err != nil {

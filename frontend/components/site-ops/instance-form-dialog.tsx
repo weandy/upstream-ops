@@ -28,7 +28,6 @@ export function InstanceFormDialog({
     const slug = String(form.get("slug") ?? "").trim()
     const baseUrl = String(form.get("base_url") ?? "").trim()
     const apiKey = String(form.get("api_key") ?? "").trim()
-    const budget = String(form.get("audit_budget_per_day") ?? "")
     const keyKind = form.get("key_kind") === "full" ? "full" : "scoped"
     if (!name || (!instance && !apiKey)) {
       setError("请填写名称和必需的 API Key。")
@@ -52,7 +51,6 @@ export function InstanceFormDialog({
       proxy_enabled: proxyEnabled,
       enabled,
       poll_interval_seconds: Number(form.get("poll_interval_seconds")),
-      audit_budget_per_day: budget === "" ? undefined : Number(budget),
       sort_order: Number(form.get("sort_order")),
     } as const
 
@@ -118,10 +116,6 @@ export function InstanceFormDialog({
             <div className="space-y-1.5">
               <Label htmlFor="site-ops-interval">轮询间隔（秒）</Label>
               <Input id="site-ops-interval" name="poll_interval_seconds" type="number" min={30} defaultValue={instance?.poll_interval_seconds ?? 60} required />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="site-ops-budget">每日审计调用预算</Label>
-              <Input id="site-ops-budget" name="audit_budget_per_day" type="number" min={0} defaultValue={instance?.audit_budget_per_day} placeholder="使用部署默认值" />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="site-ops-sort">排序权重</Label>

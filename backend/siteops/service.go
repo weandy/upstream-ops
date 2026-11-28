@@ -42,16 +42,17 @@ type ServiceDeps struct {
 }
 
 type Service struct {
-	lifecycle  sync.Mutex
-	mailWorker *mailWorker
-	analytics  *AnalyticsCache
-	deps       ServiceDeps
-	poller     *Poller
-	mu         sync.Mutex
-	cfg        config.SiteOpsConfig
-	auth       bool
-	active     bool
-	statsCache map[uint]cachedAccountStats
+	lifecycle     sync.Mutex
+	mailWorker    *mailWorker
+	analytics     *AnalyticsCache
+	analyticsSync map[uint]analyticsSyncWorker
+	deps          ServiceDeps
+	poller        *Poller
+	mu            sync.Mutex
+	cfg           config.SiteOpsConfig
+	auth          bool
+	active        bool
+	statsCache    map[uint]cachedAccountStats
 }
 
 func NewService(deps ServiceDeps) *Service {
@@ -80,19 +81,23 @@ func NewService(deps ServiceDeps) *Service {
 		}
 	}
 	cache := newAnalyticsCache(deps.Now)
+	cache.store, _ = deps.AnalyticsStore.(AnalyticsSnapshotStore)
+	if cache.store == nil {
+		cache.store, _ = deps.Store.(AnalyticsSnapshotStore)
+	}
 	if c, ok := deps.Client.(*Client); ok {
 		c.analytics = cache
 	}
 	cfg := copySiteOpsConfig(deps.InitialConfig)
 	poller := NewPoller(PollerDeps{
 		Store: deps.Store, EventStore: deps.EventStore, P1BStore: deps.P1BStore, Notifier: deps.Notifier, Cipher: deps.Cipher, Validator: deps.Validator, Client: deps.Client, Prober: deps.Prober,
-		Log: deps.Log, InitialConfig: cfg, Now: deps.Now, Jitter: deps.Jitter, SanitizeError: deps.SanitizeError,
+		Analytics: cache, Log: deps.Log, InitialConfig: cfg, Now: deps.Now, Jitter: deps.Jitter, SanitizeError: deps.SanitizeError,
 	})
 	if deps.Validator != nil {
 		deps.Validator.UpdatePolicy(cfg.AllowLoopback, cfg.AllowedOrigins, cfg.AllowedCIDRs)
 	}
 	poller.SetPollingAllowed(IsPollingAllowed(deps.AuthActive, cfg))
-	return &Service{analytics: cache, deps: deps, poller: poller, cfg: cfg, auth: deps.AuthActive, statsCache: make(map[uint]cachedAccountStats)}
+	return &Service{analytics: cache, analyticsSync: make(map[uint]analyticsSyncWorker), deps: deps, poller: poller, cfg: cfg, auth: deps.AuthActive, statsCache: make(map[uint]cachedAccountStats)}
 }
 
 // SetNotifier 注入专用直投通知器（零广播、不碰旧 fanout 与 notification_cooldowns）。
@@ -137,6 +142,9 @@ func (s *Service) Start() error {
 	}
 	s.poller.Start()
 	s.active = true
+	for _, inst := range instances {
+		s.reconcileAnalyticsSync(inst)
+	}
 	return nil
 }
 
@@ -145,6 +153,7 @@ func (s *Service) Stop() {
 	defer s.lifecycle.Unlock()
 	s.mu.Lock()
 	s.active = false
+	s.stopAnalyticsSync(0)
 	w := s.mailWorker
 	s.mailWorker = nil
 	s.mu.Unlock()
@@ -163,6 +172,16 @@ func (s *Service) ApplyRuntimeConfig(authActive bool, siteCfg config.SiteOpsConf
 	s.poller.applyRuntimeConfig(IsPollingAllowed(authActive, siteCfg), siteCfg, proxyCfg, upstreamCfg)
 	s.invalidateAnalytics(0, "policy")
 	s.cfg, s.auth = siteCfg, authActive
+	s.stopAnalyticsSync(0)
+	if s.active && IsPollingAllowed(authActive, siteCfg) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(siteCfg.BatchTimeoutSeconds)*time.Second)
+		defer cancel()
+		if instances, err := s.deps.Store.ListInstances(ctx); err == nil {
+			for _, inst := range instances {
+				s.reconcileAnalyticsSync(inst)
+			}
+		}
+	}
 	if s.mailWorker != nil {
 		s.mailWorker.interrupt(0, 0, false)
 	}
@@ -201,7 +220,7 @@ func (s *Service) CreateInstance(ctx context.Context, input CreateInstanceInput)
 	defer s.mu.Unlock()
 	inst := storage.SiteOpsInstance{Name: input.Name, Slug: input.Slug, BaseURL: input.BaseURL, KeyKind: input.KeyKind,
 		Enabled: true, ProxyEnabled: input.ProxyEnabled, SortOrder: input.SortOrder, PollIntervalSeconds: input.PollIntervalSeconds,
-		AuditBudgetPerDay: input.AuditBudgetPerDay, CredGen: 1, Generation: 1}
+		CredGen: 1, Generation: 1}
 	assignInput(&inst.Enabled, input.Enabled)
 	if err := s.validateInstance(&inst); err != nil {
 		return nil, err
@@ -216,6 +235,7 @@ func (s *Service) CreateInstance(ctx context.Context, input CreateInstanceInput)
 		return nil, err
 	}
 	s.poller.ReconcileInstance(inst)
+	s.reconcileAnalyticsSync(inst)
 	view := s.instanceView(inst, IsPollingAllowed(s.auth, s.cfg))
 	return &view, nil
 }
@@ -236,7 +256,6 @@ func (s *Service) UpdateInstance(ctx context.Context, id uint, input UpdateInsta
 	assignInput(&inst.Enabled, input.Enabled)
 	assignInput(&inst.SortOrder, input.SortOrder)
 	assignInput(&inst.PollIntervalSeconds, input.PollIntervalSeconds)
-	assignInput(&inst.AuditBudgetPerDay, input.AuditBudgetPerDay)
 	if err := s.validateInstance(&inst); err != nil {
 		return nil, err
 	}
@@ -274,6 +293,7 @@ func (s *Service) UpdateInstance(ctx context.Context, id uint, input UpdateInsta
 	}
 	s.invalidateAnalytics(id, reason)
 	s.poller.ReconcileInstance(inst)
+	s.reconcileAnalyticsSync(inst)
 	if credentialTargetChanged(*previous, inst) {
 		s.invalidateStatsCacheLocked(id)
 	}
@@ -318,12 +338,6 @@ func (s *Service) validateInstance(inst *storage.SiteOpsInstance) error {
 	}
 	if inst.PollIntervalSeconds < config.MinSiteOpsPollIntervalSeconds || int64(inst.PollIntervalSeconds) > int64((1<<63-1)/time.Second) {
 		return fmt.Errorf("%w: poll_interval_seconds", ErrInvalidInput)
-	}
-	if inst.AuditBudgetPerDay == 0 {
-		inst.AuditBudgetPerDay = s.cfg.DefaultAuditBudgetPerDay
-	}
-	if inst.AuditBudgetPerDay < 0 {
-		return fmt.Errorf("%w: audit_budget_per_day", ErrInvalidInput)
 	}
 	return nil
 }
@@ -410,6 +424,7 @@ func (s *Service) DeleteInstance(ctx context.Context, id uint) error {
 	if err != nil {
 		return err
 	}
+	s.stopAnalyticsSync(id)
 	s.invalidateAnalytics(id, "delete")
 	s.poller.RemoveInstance(id)
 	s.invalidateStatsCacheLocked(id)
@@ -479,7 +494,7 @@ func (s *Service) GetSummary(ctx context.Context) (*SummaryResponse, error) {
 		item := InstanceSummaryItem{ID: inst.ID, Name: inst.Name, Slug: inst.Slug, Enabled: inst.Enabled,
 			LastReachability: inst.LastReachability, LastStatus: inst.LastStatus, HealthScore: inst.LastHealthScore,
 			ConcTrustState: QualityUnavailable, LastVersion: inst.LastVersion, LastObservedAt: inst.LastObservedAt,
-			LastVerifiedAt: inst.LastVerifiedAt, AuditBudget: inst.AuditBudget,
+			LastVerifiedAt: inst.LastVerifiedAt,
 			LastErrorCode: inst.LastErrorCode, LastErrorSummary: inst.LastErrorSummary}
 		if snap, exists := latest[inst.ID]; exists && inst.LastObservedAt != nil {
 			item.SLAPercent1h, item.QPSCurrent = snap.SLAPercent1h, snap.QPSCurrent
@@ -605,10 +620,6 @@ func (s *Service) GetGroups(ctx context.Context, id uint) (*GroupsResponse, erro
 }
 
 func (s *Service) instanceView(inst storage.SiteOpsInstance, auth bool) InstanceView {
-	budget := AuditBudgetUsage{DailyLimit: inst.AuditBudgetPerDay}
-	if s.deps.Client != nil {
-		budget = s.deps.Client.BudgetUsage(inst.ID, inst.AuditBudgetPerDay)
-	}
 	status := InstanceStatus(inst.LastStatus)
 	if !auth && inst.Enabled {
 		status = StatusPausedNoAuth
@@ -618,8 +629,8 @@ func (s *Service) instanceView(inst storage.SiteOpsInstance, auth bool) Instance
 	return InstanceView{ID: inst.ID, Name: inst.Name, Slug: inst.Slug, BaseURL: inst.BaseURL,
 		APIKeySet: inst.APIKeyCipher != "", APIKeyHint: inst.APIKeyHint, KeyKind: inst.KeyKind, CredGen: inst.CredGen,
 		Generation: inst.Generation, ProxyEnabled: inst.ProxyEnabled, Enabled: inst.Enabled, SortOrder: inst.SortOrder,
-		PollIntervalSeconds: inst.PollIntervalSeconds, AuditBudgetPerDay: inst.AuditBudgetPerDay, AuditBudget: budget,
-		Capabilities: caps, LastReachability: ReachabilityState(inst.LastReachability),
+		PollIntervalSeconds: inst.PollIntervalSeconds,
+		Capabilities:        caps, LastReachability: ReachabilityState(inst.LastReachability),
 		LastStatus: status, LastHealthScore: inst.LastHealthScore, LastVersion: inst.LastVersion,
 		LastObservedAt: inst.LastObservedAt, LastVerifiedAt: inst.LastVerifiedAt, BackoffUntil: inst.BackoffUntil,
 		LastErrorCode: inst.LastErrorCode, LastErrorSummary: inst.LastErrorSummary, CreatedAt: inst.CreatedAt, UpdatedAt: inst.UpdatedAt}

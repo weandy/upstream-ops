@@ -222,7 +222,7 @@ func userActivityState(u AnalyticsUserRow, tags []OperationalTagView) string {
 }
 func riskLamp(w *SanitizedRiskControlStatus, m DomainMeta) RiskControlLampView {
 	v := RiskControlLampView{Level: SafetyLightUnknown, Quality: m.Quality, ObservedAt: m.ObservedAt, Reasons: []string{}}
-	if w == nil || m.Quality != QualityTrusted {
+	if w == nil || m.Quality != QualityTrusted && m.Quality != QualityStale {
 		return v
 	}
 	v.Engine = w.Engine
@@ -273,7 +273,7 @@ func riskLamp(w *SanitizedRiskControlStatus, m DomainMeta) RiskControlLampView {
 }
 func backupLamp(w SanitizedBackupsResult, m DomainMeta, now time.Time) BackupLampView {
 	v := BackupLampView{Level: SafetyLightUnknown, Quality: m.Quality, ObservedAt: m.ObservedAt, TotalCount: len(w.Rows), Reasons: []string{}}
-	if m.Quality != QualityTrusted {
+	if m.Quality != QualityTrusted && m.Quality != QualityStale {
 		return v
 	}
 	if w.Truncated {
@@ -287,6 +287,7 @@ func backupLamp(w SanitizedBackupsResult, m DomainMeta, now time.Time) BackupLam
 		return v
 	}
 	latest := w.Rows[0]
+	v.FileName = latest.FileName
 	v.LatestStatus, v.BackupType, v.SizeBytes, v.StartedAt, v.FinishedAt, v.ExpiresAt = latest.Status, latest.BackupType, latest.SizeBytes, latest.StartedAt, latest.FinishedAt, latest.ExpiresAt
 	valid := func(r SanitizedBackup) bool {
 		return r.StartedAt != nil && !r.StartedAt.After(now.Add(5*time.Minute)) && (r.FinishedAt == nil || !r.FinishedAt.Before(*r.StartedAt) && !r.FinishedAt.After(now.Add(5*time.Minute)))

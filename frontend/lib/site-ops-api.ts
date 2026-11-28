@@ -186,7 +186,7 @@ function analyticsPath(id: number, route: string, params: Record<string, string 
 
 export function fetchSiteOpsAnalyticsLights(
   id: number,
-  params: { force?: boolean } = {},
+  params: AnalyticsRead = {},
   options: AnalyticsOptions = {},
 ) {
   return apiFetch<SiteOpsAnalyticsLightsResponse>(analyticsPath(id, "lights", params), options)
