@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh.md)
 
-> This repository is a fork of [bejix/upstream-ops](https://github.com/bejix/upstream-ops), which is itself based on [worryzyy/upstream-hub](https://github.com/worryzyy/upstream-hub). The current release is **v0.4.2**. Update checks and the repository URL point to [weandy/upstream-ops](https://github.com/weandy/upstream-ops).
+> This repository is a fork of [bejix/upstream-ops](https://github.com/bejix/upstream-ops), which is itself based on [worryzyy/upstream-hub](https://github.com/worryzyy/upstream-hub). The current version is **v0.5.1**. Update checks and the repository URL point to [weandy/upstream-ops](https://github.com/weandy/upstream-ops).
 
 > UpstreamOps is a centralized monitoring and operations dashboard for NewAPI and Sub2API upstream sites. It helps manage upstream accounts, balances, spending, model or group rates, rate changes, upstream API keys, recharge and redeem workflows, subscriptions, announcements, and notification alerts.
 
@@ -14,22 +14,25 @@ The admin page is `/intelligence`. Public embed sites are configured at `/embed-
 
 The scheduler scans due jobs every 5 seconds by default (`intelligence.tickIntervalSeconds`). No plugin interval can be shorter than 60 seconds. After success, the next run is the previous planned anchor plus one interval, so request duration does not keep pushing the schedule later. The interval grows only after consecutive failures reach the alert threshold; a timeout counts as a failure. Manual runs skip the cache, and `POST /api/intelligence/targets/:id/run` stays open until that run finishes.
 
-Intelligence probes for the same upstream, key, model, and parameters may reuse another target's fresh original result within one interval. A target never reuses its own previous run, and a copied row cannot become a cache source.
+Intelligence probes for the same upstream, key, model, parameters, and effective request timeout may reuse another target's fresh original result within one interval. A target never reuses its own previous run, and a copied row cannot become a cache source.
 
 ### Liveness and the availability strip
 
-The `liveness` plugin sends a short sentence every 60 seconds by default, with a 30-second timeout, and records success, time to first token, and TPS. The availability strip always has 60 cells, and each cell spans one configured liveness interval (e.g. 60 minutes at a 1-minute interval, or 300 minutes at a 5-minute interval). A cell is colored only when it has a sample. If the current cell has no sample yet, the right edge aligns to the previous cell instead of showing a fake gray cell. Both the admin page and the public page use equal-height capsules.
+The `liveness` plugin sends a short sentence every 60 seconds by default with a 30-second timeout and a 64-token output budget. It records success, time to first token, and TPS. The availability strip always has 60 cells, and each cell spans one configured liveness interval (e.g. 60 minutes at a 1-minute interval, or 300 minutes at a 5-minute interval). A cell is colored only when it has a sample. If the current cell has no sample yet, the right edge aligns to the previous cell instead of showing a fake gray cell. Both the admin page and the public page use equal-height capsules.
+
+In the target's plugin settings at `/intelligence`, each of the five plugins accepts an output budget of 1–32,768 tokens and a request timeout of 5–600 seconds. Leave either field blank or enter `0` to use its default. These settings apply to scheduled and manual runs. Responses models can count reasoning tokens toward the output budget. Each of the three `lmfpd` rounds gets its own budget and timeout.
 
 ### Intelligence plugins
 
-| Plugin | Default interval | Default timeout | Behavior |
-| --- | --- | --- | --- |
-| `candy` | 3600s | 90s | Candy logic puzzle. Only a final standalone integer `21` passes. Values such as `121`, `21.0`, or `21 or 22` fail |
-| `lmfpd` | 3600s | 120s | Three numeric-sequence rounds, ranked against the whole reference bank. An empty `claimed_model` uses the model selected on the target. Rank 1 is normal; a bank hit that is not rank 1 is suspected degradation; a name missing from the bank still reports the closest model. Names are normalized, with fixed aliases for `gpt-6.1-sol` and `deepseek-flash` |
-| `pelican` | 3600s | 180s | Asks the model to reply with the classic pelican-on-a-bicycle HTML animation (inline SVG, no tools). Only a complete document up to 256KiB is stored |
-| `custom_prompt` | 3600s | 90s | Custom prompt with `exact_number`, `contains`, or `regex`, plus an optional forbidden string. Disabled configs do not block saving other plugins; enabling one requires both prompt and expected answer. It is not shown on the public page |
+| Plugin | Default interval | Default timeout | Default output tokens | Behavior |
+| --- | --- | --- | --- | --- |
+| `candy` | 3600s | 90s | 4096 | Candy logic puzzle. Only a final standalone integer `21` passes. Values such as `121`, `21.0`, or `21 or 22` fail |
+| `lmfpd` | 3600s | 120s | 2048 per round | Three numeric-sequence rounds, ranked against the whole reference bank. An empty `claimed_model` uses the model selected on the target. Rank 1 is normal; a bank hit that is not rank 1 is suspected degradation; a name missing from the bank still reports the closest model. Names are normalized, with fixed aliases for `gpt-6.1-sol` and `deepseek-flash` |
+| `pelican` | 3600s | 180s | 4096 | Asks the model to reply with the classic pelican-on-a-bicycle HTML animation (inline SVG, no tools). Only a complete document up to 256KiB is stored |
+| `custom_prompt` | 3600s | 90s | 1024 | Custom prompt with `exact_number`, `contains`, or `regex`, plus an optional forbidden string. Disabled configs do not block saving other plugins; enabling one requires both prompt and expected answer. It is not shown on the public page |
 
 Intelligence plugins accept `reasoning_effort`. For Anthropic `/v1/messages`, older Claude models use `thinking.budget_tokens`, while 4.6+ and 5.x use adaptive effort. `none` disables thinking, and `omit` sends no thinking field.
+For models that use a manual thinking budget, an explicit output budget must exceed 1024 tokens when thinking is enabled.
 
 A pelican timeout or a canceled connection does not keep a partial image; it stores a failed run. The public gallery shows at most 12 original drawings and skips cache copies. Candy and fingerprint history pages show at most 48 runs.
 
@@ -46,7 +49,7 @@ GET /embed/pelican/<run_uuid>?site=<slug>
 GET /api/public/status?site=<slug>
 ```
 
-A column, history page, or gallery appears only when that detector is marked visible for the site. The artifact route checks that the run belongs to the site; a UUID alone cannot read a private target.
+Public summaries, history pages, galleries, and artifacts require an enabled detector with public visibility on a target shown by the site. Disabling a detector or turning off its public visibility withdraws its public data and makes its public detail routes return 404. Admin history remains available, and restoring public visibility brings back eligible existing results. The overview and status API also report the latest visible liveness sample and the output token count for the latest displayed pelican result.
 
 ### Other differences
 
@@ -392,7 +395,7 @@ IMAGE_TAG=latest
 For production, pin a specific version:
 
 ```env
-IMAGE_TAG=v0.4.2
+IMAGE_TAG=v0.5.1
 ```
 
 ## MySQL / PostgreSQL Deployment
