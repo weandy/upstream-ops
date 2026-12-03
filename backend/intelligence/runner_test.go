@@ -3,6 +3,7 @@ package intelligence
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -488,9 +489,9 @@ func TestComputeSharedCacheKeyHandlesMixedCaseHeaders(t *testing.T) {
 	epALower := base
 	epALower.ExtraHeaders = map[string]string{"x-tenant-id": "alpha"}
 
-	kA := computeSharedCacheKey(&epA, DetectorKeyCandy, "gpt-6.2-sol", "omit", "")
-	kB := computeSharedCacheKey(&epB, DetectorKeyCandy, "gpt-6.2-sol", "omit", "")
-	kALower := computeSharedCacheKey(&epALower, DetectorKeyCandy, "gpt-6.2-sol", "omit", "")
+	kA := computeSharedCacheKey(&epA, DetectorKeyCandy, "gpt-6.2-sol", "omit", "", time.Minute)
+	kB := computeSharedCacheKey(&epB, DetectorKeyCandy, "gpt-6.2-sol", "omit", "", time.Minute)
+	kALower := computeSharedCacheKey(&epALower, DetectorKeyCandy, "gpt-6.2-sol", "omit", "", time.Minute)
 
 	if kA == kB {
 		t.Fatalf("expected distinct cache keys for different mixed-case header values, both got %s", kA)
@@ -581,6 +582,43 @@ func TestDispatchDueJobsDoesNotAdvanceScheduleBeforeAcquiringSlot(t *testing.T) 
 	}
 	if stub.calls.Load() != 0 {
 		t.Fatalf("expected 0 executions when slot full, got %d", stub.calls.Load())
+	}
+}
+
+func TestDispatchDueJobsSkipsBusyDetector(t *testing.T) {
+	stub := &countingStubLLM{
+		resp: &llmclient.Response{Content: "ok", Complete: true, HTTPStatus: 200},
+	}
+	cipher, err := crypto.NewCipher("detector-limit-test-key-32-bytes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(openIntelTestDB(t), cipher, nil, stub, nil)
+	busy := createLimitTestTarget(t, svc, "busy-liveness")
+	ready := createLimitTestTarget(t, svc, "ready-liveness")
+	for _, target := range []*storage.ProbeTarget{busy, ready} {
+		if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{
+			{DetectorKey: DetectorKeyLiveness, Enabled: true, ModelName: "probe-model"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unlock := svc.lockTargetDetector(busy.ID, DetectorKeyLiveness)
+	defer func() {
+		unlock()
+		svc.jobWG.Wait()
+	}()
+	tickCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	svc.dispatchDueJobs(tickCtx, context.Background(), make(chan struct{}, 1))
+
+	busyConfig, err := svc.Configs.Find(busy.ID, DetectorKeyLiveness)
+	if err != nil || busyConfig.LastRunAt != nil {
+		t.Fatalf("busy detector was dispatched again: %+v, %v", busyConfig, err)
+	}
+	readyConfig, err := svc.Configs.Find(ready.ID, DetectorKeyLiveness)
+	if err != nil || readyConfig.LastRunAt == nil {
+		t.Fatalf("ready detector was delayed by an unrelated busy detector: %+v, %v", readyConfig, err)
 	}
 }
 
@@ -735,5 +773,322 @@ func TestSaveTargetDetectorsScheduleAdjustmentsAndInFlightConfigReload(t *testin
 	}
 	if afterFinish.NextRunAt == nil || afterFinish.NextRunAt.Before(time.Now().UTC().Add(3500*time.Second)) {
 		t.Fatalf("stale in-flight cfg overwrote NextRunAt after completion: %v", afterFinish.NextRunAt)
+	}
+}
+
+func createLimitTestTarget(t *testing.T, svc *Service, name string) *storage.ProbeTarget {
+	t.Helper()
+	target, err := svc.CreateTarget(TargetInput{
+		Name: name, SourceKind: storage.ProbeSourceDirect, Protocol: storage.ProbeProtocolOpenAIChat,
+		BaseURL: "https://budget.example.com", APIKey: "test-key", Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target
+}
+
+func TestSaveAndRunBuiltInDetectorLimits(t *testing.T) {
+	cipher, err := crypto.NewCipher("detector-limit-test-key-32-bytes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := &stubLLMClient{resp: &llmclient.Response{Content: "21", Complete: true}}
+	svc := NewService(openIntelTestDB(t), cipher, nil, stub, nil)
+	target := createLimitTestTarget(t, svc, "budget-target")
+	for _, tc := range []struct {
+		key                           string
+		defaultParams, overrideParams string
+		tokens, timeout, calls        int
+	}{
+		{DetectorKeyLiveness, "", `{"max_tokens":30000}`, 64, 30, 1},
+		{DetectorKeyCandy, "", `{"max_tokens":30000}`, 4096, 90, 1},
+		{DetectorKeyLMFPD, "", `{"max_tokens":30000,"concurrency":2}`, 2048, 120, 3},
+		{DetectorKeyPelican, "", `{"max_tokens":30000}`, 4096, 180, 1},
+		{DetectorKeyCustomPrompt, `{"prompt":"test","match_mode":"contains","expected":"21"}`,
+			`{"prompt":"test","match_mode":"contains","expected":"21","max_tokens":30000}`, 1024, 90, 1},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			in := DetectorConfigInput{DetectorKey: tc.key, Enabled: true, ModelName: "example-model"}
+			for _, overridden := range []bool{false, true} {
+				wantTokens, wantTimeout := tc.tokens, tc.timeout
+				in.ParamsJSON = tc.defaultParams
+				if overridden {
+					in.ParamsJSON, in.TimeoutSeconds = tc.overrideParams, 600
+					wantTokens, wantTimeout = 30000, 600
+				}
+				if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{in}); err != nil {
+					t.Fatal(err)
+				}
+				stored, err := svc.Configs.Find(target.ID, tc.key)
+				if err != nil || stored.TimeoutSeconds != wantTimeout || stored.ParamsJSON != in.ParamsJSON ||
+					stored.AlertEnabled || stored.EmbedVisible {
+					t.Fatalf("incorrect persisted limits: cfg=%+v err=%v", stored, err)
+				}
+				start := len(stub.reqs)
+				if _, err := svc.ExecuteDetector(context.Background(), target.ID, tc.key, RunOptions{Manual: overridden}); err != nil {
+					t.Fatal(err)
+				}
+				requests := stub.reqs[start:]
+				if len(requests) != tc.calls {
+					t.Fatalf("got %d requests, want %d", len(requests), tc.calls)
+				}
+				for _, req := range requests {
+					if req.MaxTokens != wantTokens || req.Timeout != time.Duration(wantTimeout)*time.Second ||
+						req.ExplicitMaxTokens != overridden {
+						t.Fatalf("request limits = (%d, %v, explicit=%t), want (%d, %ds, explicit=%t)",
+							req.MaxTokens, req.Timeout, req.ExplicitMaxTokens, wantTokens, wantTimeout, overridden)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestDetectorLimitBatchValidationAndLegacyCompatibility(t *testing.T) {
+	cipher, err := crypto.NewCipher("detector-limit-test-key-32-bytes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := &stubLLMClient{resp: &llmclient.Response{Content: "21", Complete: true}}
+	svc := NewService(openIntelTestDB(t), cipher, nil, stub, nil)
+	target := createLimitTestTarget(t, svc, "legacy-target")
+	save := func(input ...DetectorConfigInput) error {
+		_, err := svc.SaveTargetDetectors(target.ID, input)
+		return err
+	}
+	candy := DetectorConfigInput{DetectorKey: DetectorKeyCandy, Enabled: true, ModelName: "model", TimeoutSeconds: 5}
+	if err := save(candy); err != nil {
+		t.Fatal(err)
+	}
+	for _, seconds := range []int{-1, 1, 4, 601} {
+		candy.TimeoutSeconds = seconds
+		if err := save(candy); err == nil || !strings.Contains(err.Error(), "timeout_seconds") || !strings.Contains(err.Error(), "candy") {
+			t.Fatalf("new timeout %d: %v", seconds, err)
+		}
+	}
+	candy.TimeoutSeconds = 600
+	disabled := DetectorConfigInput{DetectorKey: DetectorKeyCustomPrompt, ParamsJSON: `{"max_tokens":32769}`}
+	if err := save(candy, disabled); err == nil || !strings.Contains(err.Error(), "max_tokens") {
+		t.Fatalf("disabled invalid max_tokens: %v", err)
+	}
+	savedCandy, err := svc.Configs.Find(target.ID, candy.DetectorKey)
+	if err != nil || savedCandy.TimeoutSeconds != 5 {
+		t.Fatalf("invalid second item partially saved the first: %+v, %v", savedCandy, err)
+	}
+	disabled.ParamsJSON = ""
+	disabled.TimeoutSeconds = 4
+	if err := save(candy, disabled); err == nil || !strings.Contains(err.Error(), "timeout_seconds") {
+		t.Fatalf("disabled invalid timeout: %v", err)
+	}
+	disabled.TimeoutSeconds = 0
+	if err := save(candy, disabled); err != nil {
+		t.Fatalf("disabled empty custom configuration: %v", err)
+	}
+
+	candy.ParamsJSON = "[]"
+	if err := save(candy); err == nil {
+		t.Fatal("expected new Candy params to require an object")
+	}
+	if err := svc.Configs.Upsert(&storage.ProbeDetectorConfig{
+		TargetID: target.ID, DetectorKey: candy.DetectorKey, Enabled: true,
+		ModelName: candy.ModelName, ParamsJSON: candy.ParamsJSON,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(candy); err != nil {
+		t.Fatalf("unchanged legacy Candy parameters should save: %v", err)
+	}
+	if _, err := svc.ExecuteDetector(context.Background(), target.ID, candy.DetectorKey, RunOptions{Manual: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.reqs[len(stub.reqs)-1].MaxTokens; got != 4096 {
+		t.Fatalf("legacy Candy budget = %d, want 4096", got)
+	}
+
+	custom := DetectorConfigInput{
+		DetectorKey: DetectorKeyCustomPrompt, Enabled: true, ModelName: "model", TimeoutSeconds: 601,
+		ParamsJSON: `{"prompt":"test","match_mode":"contains","expected":"21","max_tokens":40000}`,
+	}
+	if err := svc.Configs.Upsert(&storage.ProbeDetectorConfig{
+		TargetID: target.ID, DetectorKey: custom.DetectorKey, Enabled: true, ModelName: "old-model",
+		TimeoutSeconds: custom.TimeoutSeconds, ParamsJSON: custom.ParamsJSON,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(custom); err != nil {
+		t.Fatalf("unchanged legacy values should save with a different model: %v", err)
+	}
+	if _, err := svc.ExecuteDetector(context.Background(), target.ID, custom.DetectorKey, RunOptions{Manual: true}); err != nil {
+		t.Fatal(err)
+	}
+	latest := stub.reqs[len(stub.reqs)-1]
+	if latest.MaxTokens != 40000 || latest.Timeout != 601*time.Second || latest.Model != "model" {
+		t.Fatalf("legacy limits lost: tokens=%d timeout=%v model=%q", latest.MaxTokens, latest.Timeout, latest.Model)
+	}
+	if _, err := svc.ExecuteDetector(context.Background(), target.ID, custom.DetectorKey, RunOptions{
+		Manual: true, ParamsOverride: custom.ParamsJSON,
+	}); err == nil || !strings.Contains(err.Error(), "max_tokens") {
+		t.Fatalf("expected a strict manual override, got %v", err)
+	}
+	changed := custom
+	changed.ParamsJSON = strings.Replace(custom.ParamsJSON, "40000", "40001", 1)
+	if err := save(changed); err == nil || !strings.Contains(err.Error(), "max_tokens") {
+		t.Fatalf("changed out-of-range budget was allowed: %v", err)
+	}
+	changed = custom
+	changed.ParamsJSON = strings.Replace(custom.ParamsJSON, `"expected":"21"`, `"expected":""`, 1)
+	if err := save(changed); err == nil || !strings.Contains(err.Error(), "expected") {
+		t.Fatalf("legacy exception suppressed other validation: %v", err)
+	}
+	changed = custom
+	changed.TimeoutSeconds = 602
+	if err := save(changed); err == nil || !strings.Contains(err.Error(), "timeout_seconds") {
+		t.Fatalf("changed out-of-range timeout was allowed: %v", err)
+	}
+
+	for _, legacy := range []struct {
+		timeout int
+		want    time.Duration
+	}{
+		{4, 4 * time.Second},
+		{-10, 90 * time.Second},
+	} {
+		if err := svc.Configs.Upsert(&storage.ProbeDetectorConfig{
+			TargetID: target.ID, DetectorKey: custom.DetectorKey, Enabled: true, ModelName: "model",
+			TimeoutSeconds: legacy.timeout, ParamsJSON: strings.Replace(custom.ParamsJSON, "40000", "-2", 1),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		custom.TimeoutSeconds = legacy.timeout
+		custom.ParamsJSON = strings.Replace(custom.ParamsJSON, "40000", "-2", 1)
+		if err := save(custom); err != nil {
+			t.Fatalf("legacy default override could not be retained: %v", err)
+		}
+		stored, err := svc.Configs.Find(target.ID, custom.DetectorKey)
+		if err != nil || stored.TimeoutSeconds != legacy.timeout || stored.ParamsJSON != custom.ParamsJSON {
+			t.Fatalf("legacy overrides were rewritten: %+v, %v", stored, err)
+		}
+		if _, err := svc.ExecuteDetector(context.Background(), target.ID, custom.DetectorKey, RunOptions{Manual: true}); err != nil {
+			t.Fatal(err)
+		}
+		got := stub.reqs[len(stub.reqs)-1]
+		if got.MaxTokens != 1024 || got.Timeout != legacy.want {
+			t.Fatalf("legacy fallback limits = (%d, %v)", got.MaxTokens, got.Timeout)
+		}
+	}
+	overflow := maxDurationSeconds + 1
+	if int64(int(overflow)) == overflow {
+		if _, err := effectiveDetectorTimeout(CandyDetector{}.Meta(), int(overflow), true); err == nil || !strings.Contains(err.Error(), "timeout_seconds") {
+			t.Fatalf("duration overflow should be rejected: %v", err)
+		}
+	}
+}
+
+func TestSharedDetectorCacheSeparatesBudgetsAndTimeouts(t *testing.T) {
+	cipher, err := crypto.NewCipher("detector-limit-test-key-32-bytes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := &countingStubLLM{resp: &llmclient.Response{Content: "21", Complete: true}}
+	svc := NewService(openIntelTestDB(t), cipher, nil, stub, nil)
+	save := func(target *storage.ProbeTarget, timeout int, params string) {
+		t.Helper()
+		_, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{{
+			DetectorKey: DetectorKeyCandy, Enabled: true, ModelName: "model", TimeoutSeconds: timeout, ParamsJSON: params,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(target *storage.ProbeTarget, manual bool, wantCalls int32) {
+		t.Helper()
+		if _, err := svc.ExecuteDetector(context.Background(), target.ID, DetectorKeyCandy, RunOptions{Manual: manual}); err != nil {
+			t.Fatal(err)
+		}
+		if got := stub.calls.Load(); got != wantCalls {
+			t.Fatalf("target %s: total calls=%d, want %d", target.Name, got, wantCalls)
+		}
+	}
+	a := createLimitTestTarget(t, svc, "budget-a")
+	b := createLimitTestTarget(t, svc, "budget-b")
+	save(a, 0, "")
+	save(b, 90, "")
+	run(a, false, 1)
+	run(b, false, 1)
+	save(b, 150, "")
+	run(b, false, 2)
+	save(a, 150, `{"max_tokens":8192}`)
+	run(a, false, 3)
+	save(b, 150, `{"max_tokens":8192}`)
+	run(b, false, 3)
+	run(b, true, 4)
+}
+
+func TestInFlightDetectorCacheSeparatesTimeouts(t *testing.T) {
+	cipher, err := crypto.NewCipher("detector-limit-test-key-32-bytes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	entered := make(chan time.Duration, 2)
+	release := make(chan struct{})
+	stub := probeLLMFunc(func(ctx context.Context, req llmclient.Request) (*llmclient.Response, error) {
+		entered <- req.Timeout
+		select {
+		case <-release:
+			return &llmclient.Response{Content: "21", Complete: true}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	svc := NewService(openIntelTestDB(t), cipher, nil, stub, nil)
+	launch := func(name string, timeout int) <-chan error {
+		t.Helper()
+		target := createLimitTestTarget(t, svc, name)
+		if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{{
+			DetectorKey: DetectorKeyCandy, Enabled: true, ModelName: "model", TimeoutSeconds: timeout,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan error, 1)
+		go func() {
+			_, err := svc.ExecuteDetector(ctx, target.ID, DetectorKeyCandy, RunOptions{Manual: true})
+			result <- err
+		}()
+		select {
+		case actual := <-entered:
+			if actual != time.Duration(timeout)*time.Second {
+				t.Fatalf("request timeout=%v, want %ds", actual, timeout)
+			}
+		case <-ctx.Done():
+			t.Fatalf("target with timeout %ds joined a different timeout's request", timeout)
+		}
+		return result
+	}
+	first := launch("inflight-a", 30)
+	second := launch("inflight-b", 250)
+	close(release)
+	for _, result := range []<-chan error{first, second} {
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSharedDetectorKeyPreservesLegacyBudgetPrecision(t *testing.T) {
+	ep := &resolvedEndpoint{BaseURL: "https://budget.example.com"}
+	key := func(params string) string {
+		return computeSharedCacheKey(ep, DetectorKeyCustomPrompt, "model", "", params, time.Minute)
+	}
+	a := key(`{"max_tokens":9007199254740992,"prompt":"test"}`)
+	b := key(`{"prompt":"test", "max_tokens":9007199254740992}`)
+	c := key(`{"max_tokens":9007199254740993,"prompt":"test"}`)
+	if a != b || a == c {
+		t.Fatalf("canonicalization dropped a budget distinction or depended on field order")
+	}
+	if key(`{"max_tokens":4096,"MAX_TOKENS":8192}`) == key(`{"MAX_TOKENS":8192,"max_tokens":4096}`) {
+		t.Fatal("cache key shared between different effective budgets")
 	}
 }

@@ -2,7 +2,6 @@ package intelligence
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -26,27 +25,33 @@ type ParamField struct {
 	Default     any      `json:"default,omitempty"`
 	Options     []string `json:"options,omitempty"`
 	Description string   `json:"description,omitempty"`
+	Min         *int     `json:"min,omitempty"`
+	Max         *int     `json:"max,omitempty"`
+	Step        *int     `json:"step,omitempty"`
+	Unit        string   `json:"unit,omitempty"`
 }
 
 // DetectorMeta 描述检测插件的展示元信息与默认运行参数。
 type DetectorMeta struct {
-	Key                string       `json:"key"`
-	Name               string       `json:"name"`
-	Category           string       `json:"category"` // liveness | intelligence
-	Description        string       `json:"description"`
-	DefaultIntervalSec int          `json:"default_interval_seconds"`
-	DefaultTimeoutSec  int          `json:"default_timeout_seconds"`
-	DefaultAlertThresh int          `json:"default_alert_threshold"`
-	SupportsEmbed      bool         `json:"supports_embed"`
-	SupportsReasoning  bool         `json:"supports_reasoning"`
-	ParamsSchema       []ParamField `json:"params_schema,omitempty"`
+	Key                string                `json:"key"`
+	Name               string                `json:"name"`
+	Category           string                `json:"category"` // liveness | intelligence
+	Description        string                `json:"description"`
+	DefaultIntervalSec int                   `json:"default_interval_seconds"`
+	DefaultTimeoutSec  int                   `json:"default_timeout_seconds"`
+	TimeoutRange       *DetectorTimeoutRange `json:"timeout_range,omitempty"`
+	DefaultAlertThresh int                   `json:"default_alert_threshold"`
+	SupportsEmbed      bool                  `json:"supports_embed"`
+	SupportsReasoning  bool                  `json:"supports_reasoning"`
+	ParamsSchema       []ParamField          `json:"params_schema,omitempty"`
 }
 
 // DetectorRunRequest 单次插件执行上下文入参。
 type DetectorRunRequest struct {
-	TargetID   uint
-	Request    llmclient.Request
-	ParamsJSON string
+	TargetID          uint
+	Request           llmclient.Request
+	ParamsJSON        string
+	allowLegacyBudget bool
 }
 
 // DetectorRunResult 单次插件执行的统一输出。
@@ -145,6 +150,7 @@ func (LivenessDetector) Meta() DetectorMeta {
 		Description:        "定期发起轻量流式请求，采集首字延迟（TTFT）、平均延迟、TPS、24 小时成功率与近 60 分钟可用率趋势。",
 		DefaultIntervalSec: DefaultLivenessIntervalSec,
 		DefaultTimeoutSec:  DefaultLivenessTimeoutSec,
+		TimeoutRange:       detectorTimeoutRange("从请求发起到读取响应。"),
 		DefaultAlertThresh: 3,
 		SupportsEmbed:      true,
 		SupportsReasoning:  false,
@@ -155,46 +161,35 @@ func (LivenessDetector) Meta() DetectorMeta {
 				Type:        "textarea",
 				Description: "留空使用内置轻量英文短句提示词（约 20 词）。",
 			},
-			{
-				Key:         "max_tokens",
-				Label:       "最大输出 Token",
-				Type:        "number",
-				Default:     64,
-				Description: "单次测活输出上限，建议 32~128。",
-			},
+			detectorBudgetField("最大输出 Token", defaultLivenessMaxTokens, "限制单次测活输出。"),
 		},
 	}
 }
 
 func (LivenessDetector) ValidateParams(rawJSON string) error {
-	raw := strings.TrimSpace(rawJSON)
-	if raw == "" || raw == "{}" {
-		return nil
-	}
+	_, err := parseLivenessParams(rawJSON)
+	return err
+}
+
+func parseLivenessParams(rawJSON string) (livenessParams, error) {
 	var p livenessParams
-	if err := json.Unmarshal([]byte(raw), &p); err != nil {
-		return fmt.Errorf("invalid liveness params: %w", err)
+	if err := decodeDetectorParams(DetectorKeyLiveness, rawJSON, &p); err != nil {
+		return p, err
 	}
-	if p.MaxTokens < 0 || p.MaxTokens > 1024 {
-		return errors.New("max_tokens must be between 0 and 1024")
-	}
-	return nil
+	return p, validateDetectorBudget(DetectorKeyLiveness, p.MaxTokens)
 }
 
 func (LivenessDetector) Run(ctx context.Context, client LLMClient, req DetectorRunRequest) (*DetectorRunResult, error) {
 	llmReq := req.Request
-	if raw := strings.TrimSpace(req.ParamsJSON); raw != "" && raw != "{}" {
-		var p livenessParams
-		if err := json.Unmarshal([]byte(raw), &p); err != nil {
-			return nil, fmt.Errorf("invalid liveness params: %w", err)
-		}
-		if strings.TrimSpace(p.Prompt) != "" {
-			llmReq.Prompt = p.Prompt
-		}
-		if p.MaxTokens > 0 {
-			llmReq.MaxTokens = p.MaxTokens
-		}
+	p, err := parseLivenessParams(req.ParamsJSON)
+	if err != nil {
+		return nil, err
 	}
+	if strings.TrimSpace(p.Prompt) != "" {
+		llmReq.Prompt = p.Prompt
+	}
+	llmReq.ExplicitMaxTokens = llmReq.ExplicitMaxTokens || p.MaxTokens > 0
+	llmReq.MaxTokens = effectiveDetectorBudget(p.MaxTokens, llmReq.MaxTokens, defaultLivenessMaxTokens)
 	sample, retryAfter := runLivenessProbeDetailed(ctx, client, llmReq, req.TargetID)
 	status := storage.IntelligenceStatusNormal
 	summary := fmt.Sprintf("TTFT %dms · %.1f t/s", sample.FirstTokenMS, sample.TPS)

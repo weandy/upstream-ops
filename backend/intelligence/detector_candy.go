@@ -84,23 +84,39 @@ func (CandyDetector) Meta() DetectorMeta {
 		Category:           DetectorCategoryIntelligence,
 		Description:        "向模型发送经典糖果最坏情况逻辑推理题，仅当最终回答给出唯一独立整数 21 时判定通过。",
 		DefaultIntervalSec: 3600,
-		DefaultTimeoutSec:  90,
+		DefaultTimeoutSec:  defaultCandyTimeoutSec,
+		TimeoutRange:       detectorTimeoutRange("包含思考和接收最终答案。"),
 		DefaultAlertThresh: 3,
 		SupportsEmbed:      true,
 		SupportsReasoning:  true,
+		ParamsSchema:       []ParamField{detectorBudgetField("最大输出 Token", defaultCandyMaxTokens, "限制单道题请求输出。")},
 	}
 }
 
-func (CandyDetector) ValidateParams(_ string) error { return nil }
+func (CandyDetector) ValidateParams(rawJSON string) error {
+	_, err := parseCandyBudget(rawJSON)
+	return err
+}
+
+func parseCandyBudget(rawJSON string) (int, error) {
+	budget, err := readDetectorBudget(DetectorKeyCandy, rawJSON)
+	if err != nil {
+		return 0, err
+	}
+	return budget, validateDetectorBudget(DetectorKeyCandy, budget)
+}
 
 func (CandyDetector) Run(ctx context.Context, client LLMClient, req DetectorRunRequest) (*DetectorRunResult, error) {
 	llmReq := req.Request
 	llmReq.Prompt = CandyPrompt
-	if llmReq.MaxTokens <= 0 {
-		llmReq.MaxTokens = 4096
+	budget, err := parseCandyBudget(req.ParamsJSON)
+	if err != nil {
+		return nil, err
 	}
+	llmReq.ExplicitMaxTokens = llmReq.ExplicitMaxTokens || budget > 0
+	llmReq.MaxTokens = effectiveDetectorBudget(budget, llmReq.MaxTokens, defaultCandyMaxTokens)
 	if llmReq.Timeout <= 0 {
-		llmReq.Timeout = 90 * time.Second
+		llmReq.Timeout = defaultCandyTimeoutSec * time.Second
 	}
 
 	resp, err := client.Complete(ctx, llmReq)

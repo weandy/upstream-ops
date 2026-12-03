@@ -969,6 +969,10 @@ export interface DetectorParamField {
   default?: unknown
   options?: string[]
   description?: string
+  min?: number
+  max?: number
+  step?: number
+  unit?: string
 }
 
 export interface DetectorMeta {
@@ -978,6 +982,7 @@ export interface DetectorMeta {
   description: string
   default_interval_seconds: number
   default_timeout_seconds: number
+  timeout_range?: { min: number; max: number; description: string }
   default_alert_threshold: number
   supports_embed: boolean
   supports_reasoning: boolean

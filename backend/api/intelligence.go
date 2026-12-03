@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -258,7 +259,10 @@ func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 			ReasoningEffort string `json:"reasoning_effort"`
 			ParamsJSON      string `json:"params_json"`
 		}
-		_ = c.ShouldBindJSON(&body)
+		if err := c.ShouldBindJSON(&body); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body: " + err.Error()})
+			return
+		}
 		key := strings.TrimSpace(body.DetectorKey)
 		if key == "" {
 			results, err := d.Intelligence.RunEnabledDetectors(c.Request.Context(), id)

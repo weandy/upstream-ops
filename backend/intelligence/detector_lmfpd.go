@@ -16,6 +16,7 @@ import (
 type lmfpdParams struct {
 	ClaimedModel string `json:"claimed_model,omitempty"`
 	Concurrency  int    `json:"concurrency,omitempty"`
+	MaxTokens    int    `json:"max_tokens,omitempty"`
 }
 
 // LMFPDDetector 基于 MIT 协议 Ikaleio/lm-detector 的纯 Go 数字指纹检测插件。
@@ -39,11 +40,13 @@ func (*LMFPDDetector) Meta() DetectorMeta {
 		Category:           DetectorCategoryIntelligence,
 		Description:        "随机抽取 3 轮 1-355 随机整数生成挑战，按数值分布与序列特征和 lm-detector 参考库比对，给出最像的模型候选排名（结果仅供参考，不作绝对身份证明）。",
 		DefaultIntervalSec: 3600,
-		DefaultTimeoutSec:  120,
+		DefaultTimeoutSec:  defaultLMFPDTimeoutSec,
+		TimeoutRange:       detectorTimeoutRange("每轮取得并发槽后开始计时。"),
 		DefaultAlertThresh: 2,
 		SupportsEmbed:      true,
 		SupportsReasoning:  true,
 		ParamsSchema: []ParamField{
+			detectorBudgetField("最大输出 Token（每轮）", defaultLMFPDMaxTokens, "三轮分别使用该上限。"),
 			{
 				Key:         "claimed_model",
 				Label:       "声称对照模型名（可选）",
@@ -62,13 +65,9 @@ func (*LMFPDDetector) Meta() DetectorMeta {
 }
 
 func (*LMFPDDetector) ValidateParams(rawJSON string) error {
-	raw := strings.TrimSpace(rawJSON)
-	if raw == "" || raw == "{}" {
-		return nil
-	}
-	var p lmfpdParams
-	if err := json.Unmarshal([]byte(raw), &p); err != nil {
-		return fmt.Errorf("invalid lmfpd params: %w", err)
+	p, err := parseLMFPDParams(rawJSON)
+	if err != nil {
+		return err
 	}
 	if p.Concurrency < 0 || p.Concurrency > lmfpd.ChallengeCount {
 		return fmt.Errorf("concurrency must be between 0 and %d", lmfpd.ChallengeCount)
@@ -76,7 +75,19 @@ func (*LMFPDDetector) ValidateParams(rawJSON string) error {
 	return nil
 }
 
+func parseLMFPDParams(rawJSON string) (lmfpdParams, error) {
+	var p lmfpdParams
+	if err := decodeDetectorParams(DetectorKeyLMFPD, rawJSON, &p); err != nil {
+		return p, err
+	}
+	return p, validateDetectorBudget(DetectorKeyLMFPD, p.MaxTokens)
+}
+
 func (d *LMFPDDetector) Run(ctx context.Context, client LLMClient, req DetectorRunRequest) (*DetectorRunResult, error) {
+	p, err := parseLMFPDParams(req.ParamsJSON)
+	if err != nil {
+		return nil, err
+	}
 	eng, err := d.manager.Engine()
 	if err != nil {
 		return &DetectorRunResult{
@@ -86,11 +97,11 @@ func (d *LMFPDDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 		}, nil
 	}
 
-	var p lmfpdParams
-	if raw := strings.TrimSpace(req.ParamsJSON); raw != "" && raw != "{}" {
-		if err := json.Unmarshal([]byte(raw), &p); err != nil {
-			return nil, fmt.Errorf("invalid lmfpd params: %w", err)
-		}
+	roundRequest := req.Request
+	roundRequest.ExplicitMaxTokens = roundRequest.ExplicitMaxTokens || p.MaxTokens > 0
+	roundRequest.MaxTokens = effectiveDetectorBudget(p.MaxTokens, roundRequest.MaxTokens, defaultLMFPDMaxTokens)
+	if roundRequest.Timeout <= 0 {
+		roundRequest.Timeout = directLMFPDTimeoutSec * time.Second
 	}
 	concurrency := p.Concurrency
 	if concurrency <= 0 || concurrency > lmfpd.ChallengeCount {
@@ -131,15 +142,14 @@ func (d *LMFPDDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 				return
 			}
 
-			llmReq := req.Request
+			if err := ctx.Err(); err != nil {
+				rounds[i].errMsg = err.Error()
+				return
+			}
+
+			llmReq := roundRequest
 			llmReq.SystemPrompt = ch.Instructions
 			llmReq.Prompt = ch.Prompt
-			if llmReq.MaxTokens <= 0 {
-				llmReq.MaxTokens = 2048
-			}
-			if llmReq.Timeout <= 0 {
-				llmReq.Timeout = 90 * time.Second
-			}
 
 			resp, callErr := client.Complete(ctx, llmReq)
 			if resp != nil {

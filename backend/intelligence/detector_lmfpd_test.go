@@ -3,8 +3,11 @@ package intelligence
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,11 +17,14 @@ import (
 )
 
 type sequenceStubLLM struct {
+	mu      sync.Mutex
 	replies []string
 	idx     int
 }
 
 func (s *sequenceStubLLM) Complete(_ context.Context, _ llmclient.Request) (*llmclient.Response, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	text := ""
 	if s.idx < len(s.replies) {
 		text = s.replies[s.idx]
@@ -140,5 +146,97 @@ func TestLiveLMFPDDetector(t *testing.T) {
 	}
 	if res.TopCandidate == "" {
 		t.Fatalf("expected non-empty top candidate, got %+v", res)
+	}
+}
+
+type probeLLMFunc func(context.Context, llmclient.Request) (*llmclient.Response, error)
+
+func (f probeLLMFunc) Complete(ctx context.Context, req llmclient.Request) (*llmclient.Response, error) {
+	return f(ctx, req)
+}
+
+func (f probeLLMFunc) ListModels(context.Context, llmclient.Endpoint) ([]string, error) {
+	return nil, nil
+}
+
+func TestLMFPDRoundLimitsAndConcurrency(t *testing.T) {
+	det := NewLMFPDDetector(nil)
+	for _, limit := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("concurrency-%d", limit), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			requests := make(chan llmclient.Request, 3)
+			release := make(chan struct{})
+			var active, peak atomic.Int32
+			stub := probeLLMFunc(func(ctx context.Context, req llmclient.Request) (*llmclient.Response, error) {
+				count := active.Add(1)
+				defer active.Add(-1)
+				for prev := peak.Load(); count > prev && !peak.CompareAndSwap(prev, count); prev = peak.Load() {
+				}
+				requests <- req
+				select {
+				case <-release:
+					return &llmclient.Response{Content: "1", Complete: true}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})
+			result := make(chan error, 1)
+			go func() {
+				_, err := det.Run(ctx, stub, DetectorRunRequest{
+					ParamsJSON: fmt.Sprintf(`{"concurrency":%d,"max_tokens":29000}`, limit),
+					Request:    llmclient.Request{Timeout: 7 * time.Second},
+				})
+				result <- err
+			}()
+			for round := 0; round < lmfpd.ChallengeCount; round++ {
+				select {
+				case req := <-requests:
+					if req.MaxTokens != 29000 || req.Timeout != 7*time.Second {
+						t.Fatalf("round limits = (%d, %v)", req.MaxTokens, req.Timeout)
+					}
+				case <-ctx.Done():
+					t.Fatal("round did not reach the transport")
+				}
+				if round+1 >= limit {
+					select {
+					case release <- struct{}{}:
+					case <-ctx.Done():
+						t.Fatal("round did not hold a concurrency slot")
+					}
+				}
+			}
+			for range limit - 1 {
+				select {
+				case release <- struct{}{}:
+				case <-ctx.Done():
+					t.Fatal("round did not hold a concurrency slot")
+				}
+			}
+			if err := <-result; err != nil || peak.Load() != int32(limit) {
+				t.Fatalf("Run: %v, peak concurrency=%d, want %d", err, peak.Load(), limit)
+			}
+		})
+	}
+}
+
+func TestLMFPDQueuedRoundsStopAfterParentCancellation(t *testing.T) {
+	det := NewLMFPDDetector(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stub := probeLLMFunc(func(ctx context.Context, req llmclient.Request) (*llmclient.Response, error) {
+		if req.MaxTokens != 2048 || req.Timeout != 90*time.Second {
+			t.Errorf("direct run defaults = (%d, %v)", req.MaxTokens, req.Timeout)
+		}
+		cancel()
+		return nil, ctx.Err()
+	})
+	var calls atomic.Int32
+	counting := probeLLMFunc(func(ctx context.Context, req llmclient.Request) (*llmclient.Response, error) {
+		calls.Add(1)
+		return stub(ctx, req)
+	})
+	if _, err := det.Run(ctx, counting, DetectorRunRequest{ParamsJSON: `{"concurrency":1}`}); err != nil || calls.Load() != 1 {
+		t.Fatalf("expected only the active round to reach the transport: calls=%d err=%v", calls.Load(), err)
 	}
 }

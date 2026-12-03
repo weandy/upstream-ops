@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -82,6 +83,10 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 	if _, err := s.Targets.FindByID(targetID); err != nil {
 		return nil, err
 	}
+	// An empty key is reserved for serializing saves of the target's whole configuration.
+	unlock := s.lockTargetDetector(targetID, "")
+	defer unlock()
+
 	existingList, err := s.Configs.ListByTarget(targetID)
 	if err != nil {
 		return nil, err
@@ -92,6 +97,7 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 	}
 
 	now := time.Now().UTC()
+	configs := make([]*storage.ProbeDetectorConfig, 0, len(items))
 	for _, in := range items {
 		key := strings.TrimSpace(in.DetectorKey)
 		det, ok := s.Registry.Get(key)
@@ -104,10 +110,22 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 		if in.Enabled && modelName == "" {
 			return nil, fmt.Errorf("detector %q requires model_name when enabled", key)
 		}
-		if in.Enabled {
-			if err := det.ValidateParams(in.ParamsJSON); err != nil {
-				return nil, fmt.Errorf("detector %q invalid params: %w", key, err)
+		prev, hasPrev := existingMap[key]
+		params := strings.TrimSpace(in.ParamsJSON)
+		validationParams := params
+		if hasPrev && params == strings.TrimSpace(prev.ParamsJSON) {
+			validationParams = storedDetectorParams(key, params)
+		}
+		allowLegacyBudget := false
+		if key == DetectorKeyCustomPrompt && hasPrev {
+			previousBudget, priorErr := readDetectorBudget(key, prev.ParamsJSON)
+			if priorErr == nil && validateDetectorBudget(key, previousBudget) != nil {
+				newBudget, newErr := readDetectorBudget(key, in.ParamsJSON)
+				allowLegacyBudget = newErr == nil && newBudget == previousBudget
 			}
+		}
+		if err := validateDetectorConfigParams(det, meta, validationParams, in.Enabled, allowLegacyBudget); err != nil {
+			return nil, fmt.Errorf("detector %q invalid params: %w", key, err)
 		}
 
 		interval := in.IntervalSeconds
@@ -117,9 +135,13 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 		if interval < MinDetectorIntervalSec {
 			interval = MinDetectorIntervalSec
 		}
-		timeout := in.TimeoutSeconds
-		if timeout <= 0 {
-			timeout = meta.DefaultTimeoutSec
+		allowLegacyTimeout := hasPrev && prev.TimeoutSeconds == in.TimeoutSeconds
+		timeout, err := effectiveDetectorTimeout(meta, in.TimeoutSeconds, allowLegacyTimeout)
+		if err != nil {
+			return nil, err
+		}
+		if allowLegacyTimeout && in.TimeoutSeconds < 0 {
+			timeout = in.TimeoutSeconds
 		}
 		threshold := in.AlertThreshold
 		if threshold <= 0 {
@@ -131,7 +153,7 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 		}
 
 		var nextRunAt *time.Time
-		if prev, hasPrev := existingMap[key]; hasPrev {
+		if hasPrev {
 			nextRunAt = prev.NextRunAt
 			// 从禁用切换为启用、或缺少计划时间时，立即安排下一轮执行。
 			if in.Enabled && (!prev.Enabled || nextRunAt == nil) {
@@ -176,16 +198,35 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 			TimeoutSeconds:    timeout,
 			AlertEnabled:      in.AlertEnabled,
 			AlertThreshold:    threshold,
-			ParamsJSON:        strings.TrimSpace(in.ParamsJSON),
+			ParamsJSON:        params,
 			EmbedVisible:      in.EmbedVisible,
 			ConsecutiveErrors: 0,
 			LastErrorClass:    "",
 			BackoffUntil:      nil,
 			NextRunAt:         nextRunAt,
 		}
-		if err := s.Configs.Upsert(cfg); err != nil {
-			return nil, err
+		configs = append(configs, cfg)
+	}
+
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		repo := storage.NewProbeDetectorConfigs(tx)
+		for _, cfg := range configs {
+			alertEnabled, embedVisible := cfg.AlertEnabled, cfg.EmbedVisible
+			if err := repo.Upsert(cfg); err != nil {
+				return err
+			}
+			// GORM applies the model's default true to zero-valued booleans in a struct upsert.
+			if cfg.AlertEnabled != alertEnabled || cfg.EmbedVisible != embedVisible {
+				if err := tx.Model(&storage.ProbeDetectorConfig{}).
+					Where("target_id = ? AND detector_key = ?", targetID, cfg.DetectorKey).
+					UpdateColumns(map[string]any{"alert_enabled": alertEnabled, "embed_visible": embedVisible}).Error; err != nil {
+					return err
+				}
+			}
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	s.notifyPublicDataChanged()
 	return s.Configs.ListByTarget(targetID)
@@ -193,7 +234,10 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 
 // ExecuteDetector 对指定目标运行指定监测插件（含单目标互斥、同源共享去重、落库与告警钩子）。
 func (s *Service) ExecuteDetector(ctx context.Context, targetID uint, detectorKey string, opts RunOptions) (*DetectorRunResult, error) {
-	key := strings.TrimSpace(detectorKey)
+	return s.executeDetector(ctx, targetID, strings.TrimSpace(detectorKey), opts, false)
+}
+
+func (s *Service) executeDetector(ctx context.Context, targetID uint, key string, opts RunOptions, lockedByScheduler bool) (*DetectorRunResult, error) {
 	det, ok := s.Registry.Get(key)
 	if !ok {
 		return nil, fmt.Errorf("unknown detector_key %q", key)
@@ -235,24 +279,28 @@ func (s *Service) ExecuteDetector(ctx context.Context, targetID uint, detectorKe
 		effort = cfg.ReasoningEffort
 	}
 	params := strings.TrimSpace(opts.ParamsOverride)
-	if params == "" {
-		params = strings.TrimSpace(cfg.ParamsJSON)
+	fromConfig := params == ""
+	if fromConfig {
+		params = storedDetectorParams(key, cfg.ParamsJSON)
 	}
-	if err := det.ValidateParams(params); err != nil {
+	if err := validateDetectorConfigParams(det, meta, params, true, fromConfig); err != nil {
 		return nil, err
 	}
-	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
-	if timeout <= 0 {
-		timeout = time.Duration(meta.DefaultTimeoutSec) * time.Second
+	timeoutSec, err := effectiveDetectorTimeout(meta, cfg.TimeoutSeconds, true)
+	if err != nil {
+		return nil, err
 	}
+	timeout := time.Duration(timeoutSec) * time.Second
 	interval := time.Duration(cfg.IntervalSeconds) * time.Second
 	if interval <= 0 {
 		interval = time.Duration(meta.DefaultIntervalSec) * time.Second
 	}
 
 	// 同目标同插件串行互斥，防止慢请求叠加重入。
-	unlock := s.lockTargetDetector(target.ID, key)
-	defer unlock()
+	if !lockedByScheduler {
+		unlock := s.lockTargetDetector(target.ID, key)
+		defer unlock()
+	}
 
 	// 主动测活不做跨目标缓存复用，需要如实采集本目标实时延迟。
 	if meta.Category == DetectorCategoryLiveness {
@@ -292,7 +340,7 @@ func (s *Service) ExecuteDetector(ctx context.Context, targetID uint, detectorKe
 	}
 
 	// 智力检测：支持同源 SHA-256 共享去重（数据库 TTL 复用 + singleflight 并发合并）。
-	sharedKey := computeSharedCacheKey(ep, key, model, effort, params)
+	sharedKey := computeSharedCacheKey(ep, key, model, effort, params, timeout)
 	now := time.Now().UTC()
 
 	if !opts.Manual {
@@ -334,8 +382,9 @@ func (s *Service) ExecuteDetector(ctx context.Context, targetID uint, detectorKe
 
 	res, shared, runErr := s.inflight.Do(sharedKey, func() (*DetectorRunResult, error) {
 		return det.Run(ctx, s.Client, DetectorRunRequest{
-			TargetID:   target.ID,
-			ParamsJSON: params,
+			TargetID:          target.ID,
+			ParamsJSON:        params,
+			allowLegacyBudget: fromConfig && key == DetectorKeyCustomPrompt,
 			Request: llmclient.Request{
 				BaseURL:         ep.BaseURL,
 				APIKey:          ep.APIKey,
@@ -579,12 +628,20 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, sem chan stru
 		case <-tickCtx.Done():
 			return
 		}
-
-		// 拿到槽位后再抢先推进 next_run_at，避免下个 Tick 重复拾取仍在执行中的慢任务。
-		preAdvancedNext := now.Add(interval)
-		if err := s.Configs.UpdateSchedule(cfg.ID, now, preAdvancedNext); err != nil {
+		// 慢任务跨过下一个到期时间时，等它完成排期再拾取。
+		lock := s.targetDetectorMutex(cfg.TargetID, cfg.DetectorKey)
+		if !lock.TryLock() {
 			<-sem
-			if s.Log != nil {
+			continue
+		}
+
+		// 拿到槽位后检查任务是否仍到期，再推进 next_run_at。
+		preAdvancedNext := now.Add(interval)
+		advanced, err := s.Configs.AdvanceDueSchedule(cfg.ID, now, preAdvancedNext)
+		if err != nil || !advanced {
+			<-sem
+			lock.Unlock()
+			if err != nil && s.Log != nil {
 				s.Log.Warn("advance probe schedule failed", "config_id", cfg.ID, "err", err)
 			}
 			continue
@@ -594,7 +651,8 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, sem chan stru
 		go func() {
 			defer s.jobWG.Done()
 			defer func() { <-sem }()
-			res, execErr := s.ExecuteDetector(jobCtx, cfg.TargetID, cfg.DetectorKey, RunOptions{Manual: false})
+			defer lock.Unlock()
+			res, execErr := s.executeDetector(jobCtx, cfg.TargetID, cfg.DetectorKey, RunOptions{}, true)
 			finished := time.Now().UTC()
 			if jobCtx.Err() != nil {
 				return
@@ -634,14 +692,18 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, sem chan stru
 }
 
 func (s *Service) lockTargetDetector(targetID uint, key string) func() {
-	lockKey := fmt.Sprintf("%d:%s", targetID, key)
-	v, _ := s.targetDetectorLocks.LoadOrStore(lockKey, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
+	mu := s.targetDetectorMutex(targetID, key)
 	mu.Lock()
 	return mu.Unlock
 }
 
-func computeSharedCacheKey(ep *resolvedEndpoint, detectorKey, model, effort, params string) string {
+func (s *Service) targetDetectorMutex(targetID uint, key string) *sync.Mutex {
+	lockKey := fmt.Sprintf("%d:%s", targetID, key)
+	v, _ := s.targetDetectorLocks.LoadOrStore(lockKey, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+func computeSharedCacheKey(ep *resolvedEndpoint, detectorKey, model, effort, params string, timeout time.Duration) string {
 	keyHash := sha256.Sum256([]byte(ep.APIKey))
 	canonicalParams := canonicalizeJSON(params)
 	normalizedHeaders := make(map[string]string, len(ep.ExtraHeaders))
@@ -673,6 +735,7 @@ func computeSharedCacheKey(ep *resolvedEndpoint, detectorKey, model, effort, par
 		strings.ToLower(strings.TrimSpace(effort)),
 		strings.TrimSpace(detectorKey),
 		canonicalParams,
+		timeout.String(),
 		strings.TrimSpace(ep.UserAgent),
 		strings.TrimSpace(ep.ProxyURL),
 		headerPart.String(),
@@ -686,9 +749,22 @@ func canonicalizeJSON(raw string) string {
 	if s == "" {
 		return ""
 	}
+	decoder := json.NewDecoder(strings.NewReader(s))
+	decoder.UseNumber()
 	var v any
-	if err := json.Unmarshal([]byte(s), &v); err != nil {
+	if decoder.Decode(&v) != nil || decoder.Decode(&struct{}{}) != io.EOF {
 		return s
+	}
+	if fields, ok := v.(map[string]any); ok {
+		seen := make(map[string]bool, len(fields))
+		for name := range fields {
+			folded := strings.ToLower(name)
+			if seen[folded] {
+				// The struct decoder uses the last matching field, so order matters.
+				return s
+			}
+			seen[folded] = true
+		}
 	}
 	b, err := json.Marshal(v)
 	if err != nil {

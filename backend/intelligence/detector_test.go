@@ -2,7 +2,10 @@ package intelligence
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/intelligence/llmclient"
 )
@@ -96,5 +99,60 @@ func TestLivenessDetectorAdapter(t *testing.T) {
 	}
 	if res.LivenessSample == nil || !res.LivenessSample.Success || res.Status != "normal" {
 		t.Fatalf("unexpected liveness detector result: %+v", res)
+	}
+	if got := stub.reqs[0]; got.MaxTokens != 64 || got.Timeout != 30*time.Second {
+		t.Fatalf("unexpected default liveness limits: tokens=%d timeout=%v", got.MaxTokens, got.Timeout)
+	}
+	_, err = d.Run(context.Background(), stub, DetectorRunRequest{
+		ParamsJSON: `{"max_tokens":32768,"prompt":"test"}`,
+		Request:    llmclient.Request{Timeout: 180 * time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.reqs[1]; got.MaxTokens != 32768 || got.Timeout != 180*time.Second || got.Prompt != "test" {
+		t.Fatalf("unexpected liveness overrides: tokens=%d timeout=%v prompt=%q", got.MaxTokens, got.Timeout, got.Prompt)
+	}
+}
+
+func TestBuiltInDetectorBudgetValidation(t *testing.T) {
+	detectors := []Detector{NewLivenessDetector(), NewCandyDetector(), NewLMFPDDetector(nil), NewPelicanDetector(), NewCustomPromptDetector()}
+	for _, detector := range detectors {
+		t.Run(detector.Key(), func(t *testing.T) {
+			for _, tc := range []struct {
+				value, errorText string
+			}{
+				{"", ""}, {"null", ""}, {"0", ""}, {"1", ""}, {"1025", ""}, {"32768", ""},
+				{"-1", "1–32768"}, {"32769", "1–32768"}, {"1.5", "JSON 整数"}, {"1e2", "JSON 整数"},
+				{`"100"`, "JSON 整数"}, {`""`, "JSON 整数"}, {"true", "JSON 整数"},
+				{"[]", "JSON 整数"}, {"{}", "JSON 整数"}, {"9999999999999999999999", "JSON 整数"},
+			} {
+				t.Run(tc.value, func(t *testing.T) {
+					fields := []string{}
+					if detector.Key() == DetectorKeyCustomPrompt {
+						fields = append(fields, `"prompt":"test","match_mode":"contains","expected":"21"`)
+					}
+					if tc.value != "" {
+						fields = append(fields, fmt.Sprintf(`"max_tokens":%s`, tc.value))
+					}
+					raw := "{" + strings.Join(fields, ",") + "}"
+					err := detector.ValidateParams(raw)
+					if tc.errorText == "" {
+						if err != nil {
+							t.Fatalf("ValidateParams(%s): %v", raw, err)
+						}
+						return
+					}
+					if err == nil || !strings.Contains(err.Error(), tc.errorText) ||
+						!strings.Contains(err.Error(), "max_tokens") || !strings.Contains(err.Error(), detector.Key()) {
+						t.Fatalf("ValidateParams(%s) = %v, want %q budget error", raw, err, tc.errorText)
+					}
+					stub := &stubLLMClient{}
+					if _, err := detector.Run(context.Background(), stub, DetectorRunRequest{ParamsJSON: raw}); err == nil || len(stub.reqs) != 0 {
+						t.Fatalf("invalid budget reached detector transport: err=%v requests=%d", err, len(stub.reqs))
+					}
+				})
+			}
+		})
 	}
 }

@@ -3,6 +3,7 @@ package llmclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -283,6 +284,33 @@ func TestAnthropicReasoningEffortMapping(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit_output_limit_is_preserved", func(t *testing.T) {
+		req := Request{
+			Model: "claude-sonnet-4-5-20250929", ReasoningEffort: "high",
+			MaxTokens: 4096, ExplicitMaxTokens: true,
+		}
+		_, raw, err := buildRequestBody(storage.ProbeProtocolAnthropic, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body struct {
+			MaxTokens int `json:"max_tokens"`
+			Thinking  struct {
+				Budget int `json:"budget_tokens"`
+			} `json:"thinking"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.MaxTokens != req.MaxTokens || body.Thinking.Budget != 3072 {
+			t.Fatalf("unexpected output and thinking limits: %+v", body)
+		}
+		req.MaxTokens = 1024
+		if _, _, err := buildRequestBody(storage.ProbeProtocolAnthropic, req); err == nil {
+			t.Fatal("expected an error when the configured output limit cannot fit manual thinking")
+		}
+	})
+
 	t.Run("none_disables_thinking_and_omit_skips", func(t *testing.T) {
 		var bodies []map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -512,5 +540,118 @@ func TestLiveEndpoint(t *testing.T) {
 		}
 		t.Logf("live [%s] content=%q ttft=%dms latency=%dms out_tokens=%d tps=%.1f",
 			proto, resp.Content, resp.FirstTokenMS, resp.LatencyMS, resp.OutputTokens, resp.TPS)
+	}
+}
+
+func TestCompleteSendsFullOutputBudgetInEachProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, field, stream string
+		complete                      bool
+	}{
+		{"chat", storage.ProbeProtocolOpenAIChat, "max_tokens",
+			`data: {"choices":[{"delta":{"content":"21"}}]}
+
+data: [DONE]
+
+`, true},
+		{"responses", storage.ProbeProtocolOpenAIResponses, "max_output_tokens",
+			`event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"21"}
+
+event: response.completed
+data: {"type":"response.completed","response":{"status":"completed"}}
+
+`, true},
+		{"responses-budget-exhausted", storage.ProbeProtocolOpenAIResponses, "max_output_tokens",
+			`event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","delta":"thinking"}
+
+event: response.incomplete
+data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}
+
+`, false},
+		{"anthropic", storage.ProbeProtocolAnthropic, "max_tokens",
+			`event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"21"}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload map[string]json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode request: %v", err)
+				} else if got := string(payload[tc.field]); got != "32768" {
+					t.Errorf("%s=%s, want 32768", tc.field, got)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, tc.stream)
+			}))
+			defer srv.Close()
+
+			resp, err := New().Complete(context.Background(), Request{
+				BaseURL: srv.URL, Model: "model", Protocol: tc.protocol, Prompt: "test", MaxTokens: 32768,
+			})
+			if err != nil || resp == nil || resp.Complete != tc.complete {
+				t.Fatalf("complete=%t, resp=%+v err=%v", tc.complete, resp, err)
+			}
+			if tc.complete && resp.Content != "21" {
+				t.Fatalf("complete stream content=%q", resp.Content)
+			}
+			if !tc.complete && (resp.Content != "" || resp.ErrorClass != ErrorClassTruncated) {
+				t.Fatalf("incomplete output budget was misclassified: %+v", resp)
+			}
+		})
+	}
+}
+
+func TestCompleteHonorsTimeoutAndParentCancellationDuringStreamRead(t *testing.T) {
+	for _, cancelParent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel-parent=%v", cancelParent), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			flushed := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"21\"}}]}\n\n")
+				w.(http.Flusher).Flush()
+				close(flushed)
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
+				}
+			}))
+			defer srv.Close()
+			if cancelParent {
+				go func() {
+					select {
+					case <-flushed:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+			}
+
+			timeout := 350 * time.Millisecond
+			if cancelParent {
+				timeout = 3 * time.Second
+			}
+			resp, err := New().Complete(ctx, Request{
+				BaseURL: srv.URL, Protocol: storage.ProbeProtocolOpenAIChat, Model: "model", Prompt: "test", Timeout: timeout,
+			})
+			if resp == nil || resp.Complete || err == nil {
+				t.Fatalf("partially read stream should fail: resp=%+v err=%v", resp, err)
+			}
+			if cancelParent {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected parent cancellation, got %v", err)
+				}
+			} else if resp.ErrorClass != ErrorClassTimeout || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected request timeout, got %+v err=%v", resp, err)
+			}
+		})
 	}
 }

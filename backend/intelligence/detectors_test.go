@@ -330,3 +330,49 @@ func TestLiveIntelligenceDetectors(t *testing.T) {
 		t.Fatalf("expected live pelican normal with svg, got status=%s err=%s", pelicanRes.Status, pelicanRes.ErrorMessage)
 	}
 }
+
+func TestSingleCallDetectorsApplyOutputBudgets(t *testing.T) {
+	for _, entry := range []struct {
+		detector             Detector
+		params, customParams string
+		defaultTokens        int
+		timeout              time.Duration
+	}{
+		{NewCandyDetector(), "", `{"max_tokens":8192}`, 4096, 90 * time.Second},
+		{NewPelicanDetector(), `{"variant":"all-in-one"}`, `{"variant":"original","max_tokens":8192}`, 4096, 180 * time.Second},
+		{NewCustomPromptDetector(), `{"prompt":"test","match_mode":"contains","expected":"21"}`,
+			`{"prompt":"test","match_mode":"contains","expected":"21","max_tokens":8192}`, 1024, 90 * time.Second},
+	} {
+		t.Run(entry.detector.Key(), func(t *testing.T) {
+			stub := &stubLLMClient{resp: &llmclient.Response{Content: "21", Complete: true}}
+			for _, tc := range []struct {
+				params                      string
+				requestTokens, wantTokens   int
+				requestTimeout, wantTimeout time.Duration
+			}{
+				{entry.params, 0, entry.defaultTokens, 0, entry.timeout},
+				{entry.params, 2048, 2048, 7 * time.Second, 7 * time.Second},
+				{entry.customParams, 0, 8192, 250 * time.Second, 250 * time.Second},
+			} {
+				_, err := entry.detector.Run(context.Background(), stub, DetectorRunRequest{
+					ParamsJSON: tc.params, Request: llmclient.Request{MaxTokens: tc.requestTokens, Timeout: tc.requestTimeout},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := stub.reqs[len(stub.reqs)-1]
+				if got.MaxTokens != tc.wantTokens || got.Timeout != tc.wantTimeout {
+					t.Fatalf("request limits = (%d, %v), want (%d, %v)", got.MaxTokens, got.Timeout, tc.wantTokens, tc.wantTimeout)
+				}
+			}
+			if entry.detector.Key() == DetectorKeyPelican {
+				_, err := entry.detector.Run(context.Background(), stub, DetectorRunRequest{
+					ParamsJSON: entry.customParams, Request: llmclient.Request{MaxTokens: 3072},
+				})
+				if err != nil || stub.reqs[len(stub.reqs)-1].MaxTokens != 3072 {
+					t.Fatalf("pelican did not preserve explicit request priority: %v", err)
+				}
+			}
+		})
+	}
+}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useId, useRef, useState } from "react"
 import { toast } from "sonner"
 import { KeyRound, Loader2, RefreshCw, Save, Sparkles } from "lucide-react"
 import {
@@ -51,6 +51,8 @@ interface EditableDetector {
   reasoning_effort: string
   interval_seconds: string
   timeout_seconds: string
+  originalTimeout?: number
+  originalBudget?: number | bigint
   alert_enabled: boolean
   alert_threshold: string
   embed_visible: boolean
@@ -78,13 +80,58 @@ function parseDetectorIntInput(
   return n
 }
 
+function parseRunLimit<T extends number | bigint>(
+  raw: unknown,
+  min: number,
+  max: number,
+  original?: T,
+): number | T | null {
+  if (raw != null && typeof raw !== "string" && typeof raw !== "number" && typeof raw !== "bigint") {
+    return null
+  }
+  const text = String(raw ?? "").trim()
+  if (text === "") return 0
+  if (original !== undefined && text === String(original)) return original
+  if (!/^[0-9]+$/.test(text)) return null
+  const n = Number(text)
+  return Number.isSafeInteger(n) && (n === 0 || (n >= min && n <= max))
+    ? n
+    : null
+}
+
+function runLimitHelp(min: number, max: number, unit: string, legacy: boolean) {
+  const range = `留空或填 0 使用默认值，有效范围为 ${min}–${max} ${unit}。`
+  return legacy ? `${range} 旧值可保留，修改后使用新范围。` : range
+}
+
 function parseParamsObject(raw?: string): Record<string, unknown> {
   if (!raw || !raw.trim()) return {}
   try {
-    const v = JSON.parse(raw)
-    if (v && typeof v === "object" && !Array.isArray(v)) {
-      return v as Record<string, unknown>
+    const params = JSON.parse(raw) as Record<string, unknown> | null
+    if (!params || typeof params !== "object" || Array.isArray(params)) return {}
+
+    // Read the original top-level token before JSON.parse can round a legacy integer.
+    // Go's struct decoder matches this field case-insensitively and skips null.
+    delete params.max_tokens
+    let depth = 0
+    for (const match of raw.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\]]/g)) {
+      const token = match[0]
+      if (token === "{" || token === "[") {
+        depth += 1
+      } else if (token === "}" || token === "]") {
+        depth -= 1
+      } else if (depth === 1 && String(JSON.parse(token)).toLowerCase() === "max_tokens") {
+        const source = raw.slice(match.index + token.length).match(/^\s*:\s*("(?:[^"\\]|\\.)*"|[^,}\s]+)/)?.[1]
+        if (source === undefined || source === "null") continue
+        if (/^-?[0-9]+$/.test(source)) {
+          const value = Number(source)
+          params.max_tokens = Number.isSafeInteger(value) ? value : BigInt(source)
+        } else {
+          params.max_tokens = source
+        }
+      }
     }
+    return params
   } catch {
     // ignore malformed
   }
@@ -94,7 +141,7 @@ function parseParamsObject(raw?: string): Record<string, unknown> {
 function buildDefaultParams(meta: DetectorMeta): Record<string, unknown> {
   const out: Record<string, unknown> = {}
   for (const f of meta.params_schema ?? []) {
-    if (f.default !== undefined) {
+    if (f.default !== undefined && (f.key !== "max_tokens" || f.max === undefined)) {
       out[f.key] = f.default
     }
   }
@@ -174,6 +221,7 @@ function serializeParams(
   const schema = meta.params_schema ?? []
   if (schema.length === 0) return ""
   const out: Record<string, unknown> = {}
+  let legacyBudget: bigint | undefined
   for (const field of schema) {
     const val = params[field.key]
     if (val === undefined || val === null) continue
@@ -181,6 +229,10 @@ function serializeParams(
       continue
     }
     if (field.type === "number") {
+      if (field.key === "max_tokens" && typeof val === "bigint") {
+        legacyBudget = val
+        continue
+      }
       const n = Number(val)
       if (Number.isFinite(n) && n !== 0) {
         out[field.key] = n
@@ -207,6 +259,11 @@ function serializeParams(
     }
     delete out.variant
   }
+  if (legacyBudget !== undefined) {
+    // params_json embeds an integer literal so persisted 64-bit values stay exact.
+    const fields = JSON.stringify(out).slice(1, -1)
+    return `{${fields ? `${fields},` : ""}"max_tokens":${legacyBudget}}`
+  }
   return Object.keys(out).length > 0 ? JSON.stringify(out) : ""
 }
 
@@ -223,6 +280,8 @@ export function DetectorsDrawer({
   const targetID = target?.id ?? null
   const [rows, setRows] = useState<Record<string, EditableDetector>>({})
   const [loading, setLoading] = useState(false)
+  const [loadedTargetID, setLoadedTargetID] = useState<number | null>(null)
+  const canSave = targetID !== null && loadedTargetID === targetID && !loading
   const [saving, setSaving] = useState(false)
   const [models, setModels] = useState<string[]>([])
   const [loadingModels, setLoadingModels] = useState(false)
@@ -242,6 +301,8 @@ export function DetectorsDrawer({
     setLoadingModels(false)
     setOpenSelectKey(null)
     setModels([])
+    setRows({})
+    setLoadedTargetID(null)
 
     if (!open || !targetID) {
       setEnsuringKey(false)
@@ -262,6 +323,22 @@ export function DetectorsDrawer({
         const next: Record<string, EditableDetector> = {}
         for (const meta of detectors) {
           const existing = byKey.get(meta.key)
+          const savedParams = parseParamsObject(existing?.params_json)
+          const savedBudget = savedParams.max_tokens
+          const budgetLimit = meta.params_schema?.find((field) => field.key === "max_tokens")?.max
+          if (budgetLimit !== undefined && savedBudget === 0) delete savedParams.max_tokens
+          const savedTimeout = existing?.timeout_seconds
+          const timeoutRange = meta.timeout_range
+          const originalTimeout = timeoutRange && savedTimeout !== undefined &&
+            parseRunLimit(savedTimeout, timeoutRange.min, timeoutRange.max) === null
+            ? savedTimeout
+            : undefined
+          const originalBudget = meta.key === "custom_prompt" &&
+            (typeof savedBudget === "bigint" ||
+              (typeof savedBudget === "number" && Number.isSafeInteger(savedBudget) &&
+                budgetLimit !== undefined && (savedBudget < 0 || savedBudget > budgetLimit)))
+            ? savedBudget
+            : undefined
           next[meta.key] = {
             detector_key: meta.key,
             enabled: existing ? existing.enabled : false,
@@ -270,9 +347,11 @@ export function DetectorsDrawer({
             interval_seconds: String(
               existing?.interval_seconds || meta.default_interval_seconds,
             ),
-            timeout_seconds: String(
-              existing?.timeout_seconds || meta.default_timeout_seconds,
-            ),
+            timeout_seconds: savedTimeout && savedTimeout !== meta.default_timeout_seconds
+              ? String(savedTimeout)
+              : "",
+            originalTimeout,
+            originalBudget,
             alert_enabled: existing ? existing.alert_enabled : true,
             alert_threshold: String(
               existing?.alert_threshold || meta.default_alert_threshold,
@@ -282,11 +361,12 @@ export function DetectorsDrawer({
               : meta.supports_embed,
             params: normalizeSelectParams(meta, {
               ...buildDefaultParams(meta),
-              ...parseParamsObject(existing?.params_json),
+              ...savedParams,
             }),
           }
         }
         setRows(next)
+        setLoadedTargetID(targetID)
       })
       .catch((err) => {
         if (!cancelled && sessionRef.current === session) {
@@ -423,7 +503,7 @@ export function DetectorsDrawer({
   }
 
   async function handleSave() {
-    if (!target) return
+    if (!target || !canSave || saving) return
     const items: DetectorConfigInput[] = []
     for (const meta of detectors) {
       const row = rows[meta.key]
@@ -457,16 +537,26 @@ export function DetectorsDrawer({
         toast.error(`「${meta.name}」执行周期须为不少于 60 的整数秒`)
         return
       }
-      const timeoutSeconds = parseDetectorIntInput(
-        row.timeout_seconds,
-        meta.default_timeout_seconds,
-        5,
-        undefined,
-        !row.enabled,
-      )
+      const timeoutRange = meta.timeout_range
+      const timeoutSeconds = timeoutRange
+        ? parseRunLimit(row.timeout_seconds, timeoutRange.min, timeoutRange.max, row.originalTimeout)
+        : parseDetectorIntInput(row.timeout_seconds, meta.default_timeout_seconds, 5, undefined, true)
       if (timeoutSeconds === null) {
-        toast.error(`「${meta.name}」单次超时须为不少于 5 的整数秒`)
+        toast.error(timeoutRange
+          ? `「${meta.name}」单次超时须为 0 或 ${timeoutRange.min}–${timeoutRange.max} 的整数秒`
+          : `「${meta.name}」单次超时须为不少于 5 的整数秒`)
         return
+      }
+      const budgetField = meta.params_schema?.find((field) => field.key === "max_tokens")
+      let params = row.params
+      if (budgetField?.max !== undefined) {
+        const min = Math.max(1, budgetField.min ?? 1)
+        const budget = parseRunLimit(params.max_tokens, min, budgetField.max, row.originalBudget)
+        if (budget === null) {
+          toast.error(`「${meta.name}」${budgetField.label}须为 0 或 ${min}–${budgetField.max} 的整数`)
+          return
+        }
+        params = { ...params, max_tokens: budget }
       }
       const alertThreshold = parseDetectorIntInput(
         row.alert_threshold,
@@ -490,11 +580,12 @@ export function DetectorsDrawer({
         timeout_seconds: timeoutSeconds,
         alert_enabled: row.alert_enabled,
         alert_threshold: alertThreshold,
-        params_json: serializeParams(meta, row.params),
+        params_json: serializeParams(meta, params),
         embed_visible: meta.supports_embed ? row.embed_visible : false,
       })
     }
 
+    const session = sessionRef.current
     setSaving(true)
     try {
       await apiFetch(`/intelligence/targets/${target.id}/detectors`, {
@@ -503,7 +594,7 @@ export function DetectorsDrawer({
       })
       toast.success("插拔式检测配置已保存并立即纳入后台调度")
       onSaved()
-      onOpenChange(false)
+      if (sessionRef.current === session) onOpenChange(false)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "保存插件配置失败")
     } finally {
@@ -587,10 +678,17 @@ export function DetectorsDrawer({
               <Loader2 className="mr-2 size-4 animate-spin" />
               加载插件配置中...
             </div>
+          ) : !canSave ? (
+            <p className="py-12 text-center text-sm text-muted-foreground">
+              插件配置未加载，请关闭抽屉后重试。
+            </p>
           ) : (
             detectors.map((meta) => {
               const row = rows[meta.key]
               if (!row) return null
+              const budgetField = meta.params_schema?.find((field) => field.key === "max_tokens")
+              const otherFields = (meta.params_schema ?? []).filter((field) => field.key !== "max_tokens")
+              const timeoutRange = meta.timeout_range
               return (
                 <div
                   key={meta.key}
@@ -758,19 +856,36 @@ export function DetectorsDrawer({
                         />
                       </div>
 
-                      <div className="min-w-0 space-y-1.5">
-                        <Label className="text-xs">单次超时（秒）</Label>
+                    </div>
+                    <div className="grid gap-2.5 sm:grid-cols-2">
+                      {budgetField ? (
+                        <DynamicParamControl
+                          field={budgetField}
+                          value={row.params.max_tokens}
+                          legacy={row.originalBudget !== undefined}
+                          onChange={(value) => updateParam(meta.key, "max_tokens", value)}
+                        />
+                      ) : null}
+                      <div className="min-w-0 space-y-1">
+                        <Label htmlFor={`${meta.key}-timeout`} className="text-xs">单次超时（秒）</Label>
                         <Input
-                          type="number"
-                          min={5}
+                          id={`${meta.key}-timeout`}
+                          aria-describedby={timeoutRange ? `${meta.key}-timeout-help` : undefined}
+                          type={timeoutRange ? "text" : "number"}
+                          inputMode="numeric"
+                          pattern={timeoutRange && row.originalTimeout === undefined ? "[0-9]+" : undefined}
+                          min={timeoutRange ? undefined : 5}
                           className="h-8 font-mono text-xs"
                           value={row.timeout_seconds}
-                          onChange={(e) =>
-                            updateRow(meta.key, {
-                              timeout_seconds: e.target.value,
-                            })
-                          }
+                          placeholder={String(meta.default_timeout_seconds)}
+                          onChange={(e) => updateRow(meta.key, { timeout_seconds: e.target.value })}
                         />
+                        {timeoutRange ? (
+                          <p id={`${meta.key}-timeout-help`} className="text-[11px] leading-4 text-muted-foreground">
+                            {runLimitHelp(timeoutRange.min, timeoutRange.max, "秒", row.originalTimeout !== undefined)}{" "}
+                            {timeoutRange.description}
+                          </p>
+                        ) : null}
                       </div>
                     </div>
                   </div>
@@ -814,7 +929,7 @@ export function DetectorsDrawer({
                     ) : null}
                   </div>
 
-                  {meta.params_schema && meta.params_schema.length > 0 ? (
+                  {otherFields.length > 0 ? (
                     <div className="mt-3 space-y-2.5 rounded-lg border border-border/70 bg-muted/30 p-3">
                       <p className="text-[11px] font-medium text-muted-foreground">
                         插件专属参数
@@ -827,7 +942,7 @@ export function DetectorsDrawer({
                             onChange={(patch) => updateParams(meta.key, patch)}
                           />
                         ) : null}
-                        {meta.params_schema.map((field) => (
+                        {otherFields.map((field) => (
                           <DynamicParamControl
                             key={field.key}
                             field={field}
@@ -858,7 +973,7 @@ export function DetectorsDrawer({
           <Button
             type="button"
             onClick={handleSave}
-            disabled={saving || loading}
+            disabled={saving || !canSave}
             className="gap-1.5"
           >
             {saving ? (
@@ -878,20 +993,27 @@ function DynamicParamControl({
   field,
   value,
   onChange,
+  legacy = false,
 }: {
   field: DetectorParamField
   value: unknown
   onChange: (val: unknown) => void
+  legacy?: boolean
 }) {
+  const inputId = useId()
+  const helpId = field.description || field.max !== undefined ? `${inputId}-help` : undefined
   const fullWidth = field.type === "textarea"
+  const bounded = field.type === "number" && field.max !== undefined
   return (
     <div className={cn("space-y-1", fullWidth && "sm:col-span-2")}>
-      <Label className="text-xs">
+      <Label htmlFor={inputId} className="text-xs">
         {field.label}
         {field.required ? <span className="ml-0.5 text-destructive">*</span> : null}
       </Label>
       {field.type === "textarea" ? (
         <Textarea
+          id={inputId}
+          aria-describedby={helpId}
           rows={3}
           className="text-xs"
           value={String(value ?? "")}
@@ -903,7 +1025,7 @@ function DynamicParamControl({
           value={String(value ?? field.default ?? "")}
           onValueChange={(v) => onChange(v)}
         >
-          <SelectTrigger className="h-8 w-full text-xs">
+          <SelectTrigger id={inputId} aria-describedby={helpId} className="h-8 w-full text-xs">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -917,33 +1039,46 @@ function DynamicParamControl({
       ) : field.type === "boolean" ? (
         <div className="flex h-8 items-center">
           <Switch
+            id={inputId}
+            aria-describedby={helpId}
             checked={Boolean(value ?? field.default ?? false)}
             onCheckedChange={(v) => onChange(v)}
           />
         </div>
       ) : field.type === "number" ? (
         <Input
-          type="number"
+          id={inputId}
+          aria-describedby={helpId}
+          type={bounded ? "text" : "number"}
+          inputMode={bounded ? "numeric" : undefined}
+          pattern={bounded && !legacy ? "[0-9]+" : undefined}
+          step={bounded ? undefined : field.step}
           className="h-8 font-mono text-xs"
-          value={value === undefined || value === null ? "" : String(value)}
+          value={String(value ?? "")}
           placeholder={
             field.default !== undefined ? String(field.default) : undefined
           }
           onChange={(e) =>
-            onChange(e.target.value === "" ? "" : Number(e.target.value))
+            onChange(bounded || e.target.value === "" ? e.target.value : Number(e.target.value))
           }
         />
       ) : (
         <Input
+          id={inputId}
+          aria-describedby={helpId}
           className="h-8 text-xs"
           value={String(value ?? "")}
           placeholder={field.description}
           onChange={(e) => onChange(e.target.value)}
         />
       )}
-      {field.description ? (
-        <p className="text-[11px] leading-4 text-muted-foreground">
-          {field.description}
+      {field.description || bounded ? (
+        <p id={helpId} className="text-[11px] leading-4 text-muted-foreground">
+          {field.max !== undefined && bounded
+            ? runLimitHelp(Math.max(1, field.min ?? 1), field.max, field.unit ?? "", legacy)
+            : null}
+          {" "}{field.description}
+          {field.key === "max_tokens" ? " Responses 的思考 Token 可能计入此预算。" : null}
         </p>
       ) : null}
     </div>

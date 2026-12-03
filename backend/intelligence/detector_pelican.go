@@ -132,7 +132,8 @@ func (PelicanDetector) Meta() DetectorMeta {
 		Category:           DetectorCategoryIntelligence,
 		Description:        "定时请求模型绘制「鹈鹕骑自行车」的 HTML 动画，结果落库并通过双层沙箱 iframe 隔离渲染。",
 		DefaultIntervalSec: 3600,
-		DefaultTimeoutSec:  180,
+		DefaultTimeoutSec:  defaultPelicanTimeoutSec,
+		TimeoutRange:       detectorTimeoutRange("包含等待完整 HTML 响应。"),
 		DefaultAlertThresh: 3,
 		SupportsEmbed:      true,
 		SupportsReasoning:  true,
@@ -143,60 +144,39 @@ func (PelicanDetector) Meta() DetectorMeta {
 				Type:    "textarea",
 				Default: pelicanPromptOriginal,
 			},
-			{
-				Key:         "max_tokens",
-				Label:       "最大输出 Token",
-				Type:        "number",
-				Default:     4096,
-				Description: "默认 4096（兼容绝大多数中转站上限），如上游支持更高上限可按需调大。",
-			},
+			detectorBudgetField("最大输出 Token", defaultPelicanMaxTokens, "限制单次画面生成输出。"),
 		},
 	}
 }
 
 func (PelicanDetector) ValidateParams(rawJSON string) error {
-	raw := strings.TrimSpace(rawJSON)
-	if raw == "" || raw == "{}" {
-		return nil
-	}
+	_, err := parsePelicanParams(rawJSON)
+	return err
+}
+
+func parsePelicanParams(rawJSON string) (pelicanParams, error) {
 	var p pelicanParams
-	if err := json.Unmarshal([]byte(raw), &p); err != nil {
-		return fmt.Errorf("invalid pelican params: %w", err)
+	if err := decodeDetectorParams(DetectorKeyPelican, rawJSON, &p); err != nil {
+		return p, err
 	}
-	if err := validatePelicanParams(p); err != nil {
-		return err
+	if err := validateDetectorBudget(DetectorKeyPelican, p.MaxTokens); err != nil {
+		return p, err
 	}
-	if p.MaxTokens < 0 || p.MaxTokens > 32768 {
-		return errors.New("max_tokens must be between 0 and 32768")
-	}
-	return nil
+	return p, validatePelicanParams(p)
 }
 
 func (PelicanDetector) Run(ctx context.Context, client LLMClient, req DetectorRunRequest) (*DetectorRunResult, error) {
-	variant := pelicanBuiltinVersion
-	maxTokens := 4096
-	prompt := pelicanPromptOriginal
-	if raw := strings.TrimSpace(req.ParamsJSON); raw != "" && raw != "{}" {
-		var p pelicanParams
-		if err := json.Unmarshal([]byte(raw), &p); err != nil {
-			return nil, fmt.Errorf("invalid pelican params: %w", err)
-		}
-		if err := validatePelicanParams(p); err != nil {
-			return nil, err
-		}
-		variant, prompt = resolvePelicanPrompt(p)
-		if p.MaxTokens > 0 {
-			maxTokens = p.MaxTokens
-		}
+	p, err := parsePelicanParams(req.ParamsJSON)
+	if err != nil {
+		return nil, err
 	}
-
+	variant, prompt := resolvePelicanPrompt(p)
 	llmReq := req.Request
 	llmReq.Prompt = prompt
-	if llmReq.MaxTokens <= 0 {
-		llmReq.MaxTokens = maxTokens
-	}
+	llmReq.ExplicitMaxTokens = llmReq.ExplicitMaxTokens || (llmReq.MaxTokens <= 0 && p.MaxTokens > 0)
+	llmReq.MaxTokens = effectiveDetectorBudget(llmReq.MaxTokens, p.MaxTokens, defaultPelicanMaxTokens)
 	if llmReq.Timeout <= 0 {
-		llmReq.Timeout = 180 * time.Second
+		llmReq.Timeout = defaultPelicanTimeoutSec * time.Second
 	}
 
 	resp, err := client.Complete(ctx, llmReq)

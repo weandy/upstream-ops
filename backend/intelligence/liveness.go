@@ -29,7 +29,7 @@ func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclie
 		req.Prompt = DefaultLivenessPrompt
 	}
 	if req.MaxTokens <= 0 {
-		req.MaxTokens = 64
+		req.MaxTokens = defaultLivenessMaxTokens
 	}
 	if req.Timeout <= 0 {
 		req.Timeout = DefaultLivenessTimeoutSec * time.Second

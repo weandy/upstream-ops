@@ -36,7 +36,8 @@ func (CustomPromptDetector) Meta() DetectorMeta {
 		Category:           DetectorCategoryIntelligence,
 		Description:        "自定义测试提示词与答案校验规则（独立整数匹配 / 包含子串 / 正则表达式 + 禁止词），灵活扩展私有验真题库。",
 		DefaultIntervalSec: 3600,
-		DefaultTimeoutSec:  90,
+		DefaultTimeoutSec:  defaultCustomPromptTimeoutSec,
+		TimeoutRange:       detectorTimeoutRange("从请求发起到读取响应。"),
 		DefaultAlertThresh: 3,
 		SupportsEmbed:      false,
 		SupportsReasoning:  true,
@@ -47,13 +48,17 @@ func (CustomPromptDetector) Meta() DetectorMeta {
 			{Key: "expected", Label: "期望结果/正则", Type: "string", Required: true},
 			{Key: "forbid", Label: "禁止包含内容（可选）", Type: "string"},
 			{Key: "case_sensitive", Label: "区分大小写", Type: "boolean", Default: false},
-			{Key: "max_tokens", Label: "最大输出 Token", Type: "number", Default: 1024},
+			detectorBudgetField("最大输出 Token", defaultCustomPromptMaxTokens, "限制单道自定义题请求输出。"),
 		},
 	}
 }
 
 func (CustomPromptDetector) ValidateParams(rawJSON string) error {
-	p, err := parseCustomPromptParams(rawJSON)
+	return validateCustomPrompt(rawJSON, false)
+}
+
+func validateCustomPrompt(rawJSON string, allowLegacyBudget bool) error {
+	p, err := parseCustomPromptParams(rawJSON, allowLegacyBudget)
 	if err != nil {
 		return err
 	}
@@ -65,13 +70,18 @@ func (CustomPromptDetector) ValidateParams(rawJSON string) error {
 	return nil
 }
 
-func parseCustomPromptParams(rawJSON string) (*customPromptParams, error) {
+func parseCustomPromptParams(rawJSON string, allowLegacyBudget bool) (*customPromptParams, error) {
 	if strings.TrimSpace(rawJSON) == "" {
 		return nil, errors.New("custom_prompt params_json is required")
 	}
 	var p customPromptParams
-	if err := json.Unmarshal([]byte(rawJSON), &p); err != nil {
-		return nil, fmt.Errorf("invalid custom_prompt params: %w", err)
+	if err := decodeDetectorParams(DetectorKeyCustomPrompt, rawJSON, &p); err != nil {
+		return nil, err
+	}
+	if !allowLegacyBudget {
+		if err := validateDetectorBudget(DetectorKeyCustomPrompt, p.MaxTokens); err != nil {
+			return nil, err
+		}
 	}
 	p.Prompt = strings.TrimSpace(p.Prompt)
 	p.Expected = strings.TrimSpace(p.Expected)
@@ -91,7 +101,7 @@ func parseCustomPromptParams(rawJSON string) (*customPromptParams, error) {
 }
 
 func (CustomPromptDetector) Run(ctx context.Context, client LLMClient, req DetectorRunRequest) (*DetectorRunResult, error) {
-	p, err := parseCustomPromptParams(req.ParamsJSON)
+	p, err := parseCustomPromptParams(req.ParamsJSON, req.allowLegacyBudget)
 	if err != nil {
 		return nil, err
 	}
@@ -101,13 +111,10 @@ func (CustomPromptDetector) Run(ctx context.Context, client LLMClient, req Detec
 	if strings.TrimSpace(p.SystemPrompt) != "" {
 		llmReq.SystemPrompt = p.SystemPrompt
 	}
-	if p.MaxTokens > 0 {
-		llmReq.MaxTokens = p.MaxTokens
-	} else if llmReq.MaxTokens <= 0 {
-		llmReq.MaxTokens = 1024
-	}
+	llmReq.ExplicitMaxTokens = llmReq.ExplicitMaxTokens || p.MaxTokens > 0
+	llmReq.MaxTokens = effectiveDetectorBudget(p.MaxTokens, llmReq.MaxTokens, defaultCustomPromptMaxTokens)
 	if llmReq.Timeout <= 0 {
-		llmReq.Timeout = 90 * time.Second
+		llmReq.Timeout = defaultCustomPromptTimeoutSec * time.Second
 	}
 
 	resp, err := client.Complete(ctx, llmReq)

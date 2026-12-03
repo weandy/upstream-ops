@@ -3,6 +3,7 @@ package intelligence
 import (
 	"context"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,12 +12,15 @@ import (
 )
 
 type stubLLMClient struct {
+	mu   sync.Mutex
 	resp *llmclient.Response
 	err  error
 	reqs []llmclient.Request
 }
 
 func (s *stubLLMClient) Complete(_ context.Context, req llmclient.Request) (*llmclient.Response, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.reqs = append(s.reqs, req)
 	return s.resp, s.err
 }

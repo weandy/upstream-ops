@@ -69,6 +69,7 @@ type ResultHook func(ctx context.Context, target *storage.ProbeTarget, cfg *stor
 
 // Service 外挂式监测核心领域服务。
 type Service struct {
+	db         *gorm.DB
 	Targets    *storage.ProbeTargets
 	Configs    *storage.ProbeDetectorConfigs
 	Liveness   *storage.ProbeLivenessSamples
@@ -123,6 +124,7 @@ func NewService(
 	_ = reg.Register(NewCustomPromptDetector())
 
 	return &Service{
+		db:             db,
 		Targets:        storage.NewProbeTargets(db),
 		Configs:        storage.NewProbeDetectorConfigs(db),
 		Liveness:       storage.NewProbeLivenessSamples(db),
@@ -549,14 +551,28 @@ func (s *Service) RunLivenessNow(ctx context.Context, targetID uint, modelOverri
 	}
 
 	model := strings.TrimSpace(modelOverride)
-	timeout := DefaultLivenessTimeoutSec * time.Second
-	if cfg, err := s.Configs.Find(target.ID, DetectorKeyLiveness); err == nil && cfg != nil {
+	timeoutSec := DefaultLivenessTimeoutSec
+	maxTokens := defaultLivenessMaxTokens
+	cfg, err := s.Configs.Find(target.ID, DetectorKeyLiveness)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+	if cfg != nil {
 		if model == "" {
 			model = strings.TrimSpace(cfg.ModelName)
 		}
-		if cfg.TimeoutSeconds > 0 {
-			timeout = time.Duration(cfg.TimeoutSeconds) * time.Second
+		timeoutSec, err = effectiveDetectorTimeout(LivenessDetector{}.Meta(), cfg.TimeoutSeconds, true)
+		if err != nil {
+			return nil, err
 		}
+		budget, err := readDetectorBudget(DetectorKeyLiveness, cfg.ParamsJSON)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateDetectorBudget(DetectorKeyLiveness, budget); err != nil {
+			return nil, err
+		}
+		maxTokens = effectiveDetectorBudget(budget, 0, defaultLivenessMaxTokens)
 	}
 	if model == "" {
 		return nil, errors.New("model_name is required for liveness probe")
@@ -571,12 +587,14 @@ func (s *Service) RunLivenessNow(ctx context.Context, targetID uint, modelOverri
 		UserAgent:    ep.UserAgent,
 		ExtraHeaders: ep.ExtraHeaders,
 		ProxyURL:     ep.ProxyURL,
-		Timeout:      timeout,
+		Timeout:      time.Duration(timeoutSec) * time.Second,
+		MaxTokens:    maxTokens,
 	}, target.ID)
 
 	if err := s.Liveness.Append(sample); err != nil {
 		return sample, err
 	}
+	s.notifyPublicDataChanged()
 	return sample, nil
 }
 

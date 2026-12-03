@@ -388,3 +388,41 @@ func TestServiceLiveLivenessEndToEnd(t *testing.T) {
 	t.Logf("live overview: samples=%d success_rate=%.1f%% ttft=%dms latency=%dms tps=%.1f",
 		ov.Performance.SampleCount, ov.Performance.SuccessRate, ov.Performance.AvgFirstTokenMS, ov.Performance.AvgLatencyMS, ov.Performance.TPS)
 }
+
+func TestRunLivenessNowAppliesPersistedBudgetAndTimeout(t *testing.T) {
+	cipher, err := crypto.NewCipher("detector-limit-test-key-32-bytes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := &stubLLMClient{resp: &llmclient.Response{Content: "test", Complete: true}}
+	svc := NewService(openIntelTestDB(t), cipher, nil, stub, nil)
+	target := createLimitTestTarget(t, svc, "legacy-liveness")
+	var invalidations int
+	svc.SetOnPublicDataChanged(func() { invalidations++ })
+	check := func(model string, tokens int, timeout time.Duration, wantCalls int) {
+		t.Helper()
+		sample, err := svc.RunLivenessNow(context.Background(), target.ID, model)
+		if err != nil || sample == nil || !sample.Success || len(stub.reqs) != wantCalls {
+			t.Fatalf("RunLivenessNow: sample=%+v err=%v calls=%d", sample, err, len(stub.reqs))
+		}
+		req := stub.reqs[len(stub.reqs)-1]
+		if req.Model != model || req.MaxTokens != tokens || req.Timeout != timeout || req.Prompt != DefaultLivenessPrompt {
+			t.Fatalf("legacy request model=%q tokens=%d timeout=%v prompt=%q", req.Model, req.MaxTokens, req.Timeout, req.Prompt)
+		}
+		samples, err := svc.Liveness.ListRecentByTarget(target.ID, 10)
+		if err != nil || len(samples) != wantCalls {
+			t.Fatalf("persisted samples=%d, want %d: %v", len(samples), wantCalls, err)
+		}
+	}
+	check("default-model", 64, 30*time.Second, 1)
+	if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{{
+		DetectorKey: DetectorKeyLiveness, ModelName: "saved-model", Enabled: true,
+		TimeoutSeconds: 210, ParamsJSON: `{"prompt":"saved custom prompt","max_tokens":12000}`,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	check("override-model", 12000, 210*time.Second, 2)
+	if invalidations != 3 {
+		t.Fatalf("expected invalidation after each probe and the config save, got %d", invalidations)
+	}
+}

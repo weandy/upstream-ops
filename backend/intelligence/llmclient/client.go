@@ -55,20 +55,21 @@ type Endpoint struct {
 
 // Request 一次流式模型探测请求参数。
 type Request struct {
-	BaseURL         string
-	APIKey          string
-	Protocol        string
-	AuthStyle       string
-	Model           string
-	SystemPrompt    string
-	Prompt          string
-	ReasoningEffort string
-	MaxTokens       int
-	Temperature     *float64
-	UserAgent       string
-	ExtraHeaders    map[string]string
-	ProxyURL        string
-	Timeout         time.Duration
+	BaseURL           string
+	APIKey            string
+	Protocol          string
+	AuthStyle         string
+	Model             string
+	SystemPrompt      string
+	Prompt            string
+	ReasoningEffort   string
+	MaxTokens         int
+	ExplicitMaxTokens bool // Keep a configured probe budget as the total output limit.
+	Temperature       *float64
+	UserAgent         string
+	ExtraHeaders      map[string]string
+	ProxyURL          string
+	Timeout           time.Duration
 }
 
 // Response 一次探测的结构化结果（含延迟、首字、速率与思考分离文本）。
@@ -346,20 +347,21 @@ func anthropicUsesManualThinking(model string) bool {
 
 // applyAnthropicReasoning 将统一的 reasoning_effort 映射为 Anthropic /v1/messages 参数。
 // 返回值表示是否启用了 thinking（启用时 Anthropic 要求不传非 1.0 的 temperature）。
-func applyAnthropicReasoning(body map[string]any, model, effort string, maxTokens int) bool {
+func applyAnthropicReasoning(body map[string]any, model, effort string, maxTokens int, explicitMaxTokens bool) (bool, error) {
 	if effort == "" {
-		return false
+		return false, nil
 	}
 	if effort == "none" {
 		body["thinking"] = map[string]any{"type": "disabled"}
-		return false
+		return false, nil
 	}
 
 	if anthropicUsesManualThinking(model) {
+		const minThinkingBudget = 1024
 		budget := 4096
 		switch effort {
 		case "minimal":
-			budget = 1024
+			budget = minThinkingBudget
 		case "low":
 			budget = 2048
 		case "medium":
@@ -373,13 +375,20 @@ func applyAnthropicReasoning(body map[string]any, model, effort string, maxToken
 		}
 		// Anthropic 严格要求 max_tokens > thinking.budget_tokens。
 		if maxTokens <= budget {
-			body["max_tokens"] = budget + 1024
+			if !explicitMaxTokens {
+				body["max_tokens"] = budget + minThinkingBudget
+			} else {
+				if maxTokens <= minThinkingBudget {
+					return false, fmt.Errorf("Anthropic manual thinking requires max_tokens greater than %d", minThinkingBudget)
+				}
+				budget = max(minThinkingBudget, maxTokens-minThinkingBudget)
+			}
 		}
 		body["thinking"] = map[string]any{
 			"type":          "enabled",
 			"budget_tokens": budget,
 		}
-		return true
+		return true, nil
 	}
 
 	// Claude 4.6+ / 5.x：Adaptive Thinking + output_config.effort。
@@ -389,7 +398,7 @@ func applyAnthropicReasoning(body map[string]any, model, effort string, maxToken
 	}
 	body["thinking"] = map[string]any{"type": "adaptive"}
 	body["output_config"] = map[string]any{"effort": mappedEffort}
-	return true
+	return true, nil
 }
 
 func buildRequestBody(proto string, req Request) (string, []byte, error) {
@@ -431,7 +440,10 @@ func buildRequestBody(proto string, req Request) (string, []byte, error) {
 		if strings.TrimSpace(req.SystemPrompt) != "" {
 			body["system"] = req.SystemPrompt
 		}
-		thinkingEnabled := applyAnthropicReasoning(body, req.Model, effort, maxTokens)
+		thinkingEnabled, err := applyAnthropicReasoning(body, req.Model, effort, maxTokens, req.ExplicitMaxTokens)
+		if err != nil {
+			return "", nil, err
+		}
 		if req.Temperature != nil && !thinkingEnabled {
 			body["temperature"] = *req.Temperature
 		}

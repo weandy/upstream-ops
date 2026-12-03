@@ -161,6 +161,14 @@ func (r *ProbeDetectorConfigs) ListDue(now time.Time) ([]ProbeDetectorConfig, er
 	return list, nil
 }
 
+// AdvanceDueSchedule claims a config that is still enabled and due at the scan time.
+func (r *ProbeDetectorConfigs) AdvanceDueSchedule(id uint, now, next time.Time) (bool, error) {
+	result := r.db.Model(&ProbeDetectorConfig{}).
+		Where("id = ? AND enabled = ? AND (next_run_at IS NULL OR next_run_at <= ?)", id, true, now).
+		Updates(map[string]any{"last_run_at": now, "next_run_at": next})
+	return result.RowsAffected > 0, result.Error
+}
+
 func (r *ProbeDetectorConfigs) UpdateSchedule(id uint, lastRunAt, nextRunAt time.Time) error {
 	return r.db.Model(&ProbeDetectorConfig{}).Where("id = ?", id).Updates(map[string]any{
 		"last_run_at": lastRunAt,

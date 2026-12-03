@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -182,6 +183,30 @@ func TestIntelligencePluginWorkflowAndArtifactSandboxAPI(t *testing.T) {
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT detectors status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	for _, tc := range []struct{ name, params, field string }{
+		{"string timeout", `"timeout_seconds":"90"`, "timeout_seconds"},
+		{"fractional timeout", `"timeout_seconds":5.5`, "timeout_seconds"},
+		{"oversized timeout", `"timeout_seconds":601`, "timeout_seconds"},
+		{"string budget", `"params_json":"{\"max_tokens\":\"2048\"}"`, "max_tokens"},
+		{"fractional budget", `"params_json":"{\"max_tokens\":1.5}"`, "max_tokens"},
+		{"oversized budget", `"params_json":"{\"max_tokens\":32769}"`, "max_tokens"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"items":[{"detector_key":"candy","enabled":true,"model_name":"changed","timeout_seconds":250},{"detector_key":"pelican",%s}]}`, tc.params)
+			req := httptest.NewRequest(http.MethodPut, "/api/intelligence/targets/1/detectors", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.field) {
+				t.Fatalf("invalid detector config: status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			cfg, err := intelSvc.Configs.Find(1, intelligence.DetectorKeyCandy)
+			if err != nil || cfg.TimeoutSeconds != 90 || cfg.ModelName != "gpt-6.2-sol" {
+				t.Fatalf("invalid batch changed an earlier config: %+v, %v", cfg, err)
+			}
+		})
 	}
 
 	// 4. 手动执行全部已启用插件
