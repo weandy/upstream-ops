@@ -42,7 +42,7 @@ func (s *Service) resolveSiteCached(rawSlug string) (*SiteDTO, error) {
 	if ttl <= 0 {
 		return s.ResolveSite(rawSlug)
 	}
-	key := "site:" + normalizeSlug(rawSlug)
+	key := s.cache.siteCacheKey(rawSlug)
 	now := s.nowUTC()
 	if negErr, ok := s.cache.negatives.Get(key, now); ok {
 		return nil, negErr
@@ -71,7 +71,7 @@ func (s *Service) resolveSiteCached(rawSlug string) (*SiteDTO, error) {
 	return site, err
 }
 
-func (s *Service) getSnapshotCached(site *SiteDTO) (*SiteSnapshot, string, error) {
+func (s *Service) getSnapshotCached(site *SiteDTO, version uint64) (*SiteSnapshot, string, error) {
 	if s.cache == nil {
 		s.snapshotBuildCount.Add(1)
 		snap, err := s.BuildSiteSnapshot(site)
@@ -83,7 +83,7 @@ func (s *Service) getSnapshotCached(site *SiteDTO) (*SiteSnapshot, string, error
 		snap, err := s.BuildSiteSnapshot(site)
 		return snap, cacheStatusBypass, err
 	}
-	key := "snap:" + site.Slug
+	key := versionedCacheKey(version, "snap:"+site.Slug)
 	now := s.nowUTC()
 	if snap, ok := s.cache.snapshots.Get(key, now); ok {
 		return snap, cacheStatusHit, nil
@@ -111,6 +111,7 @@ func (s *Service) getSnapshotCached(site *SiteDTO) (*SiteSnapshot, string, error
 }
 
 func (s *Service) handleOverview(c *gin.Context) {
+	version := s.cache.contentVersion()
 	site, err := s.resolveSiteCached(c.Query("site"))
 	if err != nil {
 		s.renderEmbedError(c, err)
@@ -143,7 +144,7 @@ func (s *Service) handleOverview(c *gin.Context) {
 		return
 	}
 
-	htmlKey := "html:overview:" + site.Slug
+	htmlKey := versionedCacheKey(version, "html:overview:"+site.Slug)
 	now := s.nowUTC()
 	if htmlBytes, ok := s.cache.overviewHTML.Get(htmlKey, now); ok {
 		c.Header("X-Embed-Cache", cacheStatusHit)
@@ -156,7 +157,7 @@ func (s *Service) handleOverview(c *gin.Context) {
 		if cached, ok := s.cache.overviewHTML.Get(htmlKey, nowInner); ok {
 			return cached, nil
 		}
-		snap, _, err := s.getSnapshotCached(site)
+		snap, _, err := s.getSnapshotCached(site, version)
 		if err != nil {
 			return nil, err
 		}
@@ -185,6 +186,7 @@ func (s *Service) handleSubpage(
 	tpl *template.Template,
 	build func(site *SiteDTO, targetSlug string) (any, error),
 ) {
+	version := s.cache.contentVersion()
 	site, err := s.resolveSiteCached(c.Query("site"))
 	if err != nil {
 		s.renderEmbedError(c, err)
@@ -215,7 +217,7 @@ func (s *Service) handleSubpage(
 		return
 	}
 
-	key := "sub:" + pageKind + ":" + site.Slug + ":" + normalizeSlug(targetSlug)
+	key := versionedCacheKey(version, "sub:"+pageKind+":"+site.Slug+":"+normalizeSlug(targetSlug))
 	now := s.nowUTC()
 	if negErr, ok := s.cache.negatives.Get(key, now); ok {
 		c.Header("X-Embed-Cache", cacheStatusHit)
@@ -281,6 +283,7 @@ func (s *Service) handlePelicanGallery(c *gin.Context) {
 }
 
 func (s *Service) handlePelicanArtifact(c *gin.Context) {
+	version := s.cache.contentVersion()
 	site, err := s.resolveSiteCached(c.Query("site"))
 	if err != nil {
 		s.renderEmbedError(c, err)
@@ -316,7 +319,7 @@ func (s *Service) handlePelicanArtifact(c *gin.Context) {
 		return
 	}
 
-	key := "artifact:" + site.Slug + ":" + runUUID
+	key := versionedCacheKey(version, "artifact:"+site.Slug+":"+runUUID)
 	now := s.nowUTC()
 	if negErr, ok := s.cache.negatives.Get(key, now); ok {
 		c.Header("X-Embed-Cache", cacheStatusHit)
@@ -373,6 +376,7 @@ func (s *Service) handlePublicStatusOptions(c *gin.Context) {
 }
 
 func (s *Service) handlePublicStatus(c *gin.Context) {
+	version := s.cache.contentVersion()
 	site, err := s.resolveSiteCached(c.Query("site"))
 	if err != nil {
 		if errors.Is(err, ErrSiteNotFound) {
@@ -384,7 +388,7 @@ func (s *Service) handlePublicStatus(c *gin.Context) {
 	}
 	// CORS 响应头始终基于当前请求 Origin 动态计算，绝不与快照缓存共享。
 	ApplyCORSHeaders(c, site.CORSOrigins)
-	snap, cacheStatus, err := s.getSnapshotCached(site)
+	snap, cacheStatus, err := s.getSnapshotCached(site, version)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to build public status"})
 		return

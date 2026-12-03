@@ -136,9 +136,7 @@ export default function IntelligencePage() {
       if (!ov) continue
       totalSamples += ov.performance.sample_count
       totalSuccess += ov.performance.success_count
-      const hasSuspected = Object.values(ov.latest_runs ?? {}).some(
-        (r) => r.status === "suspected" || r.status === "error",
-      )
+      const hasSuspected = hasEnabledDetectorIssue(ov)
       const lowRate =
         ov.performance.sample_count > 0 && ov.performance.success_rate < 90
       if (hasSuspected || lowRate) alertTargets++
@@ -173,9 +171,7 @@ export default function IntelligencePage() {
         const hasIssue =
           (ov.performance.sample_count > 0 &&
             ov.performance.success_rate < 90) ||
-          Object.values(ov.latest_runs ?? {}).some(
-            (r) => r.status === "suspected" || r.status === "error",
-          )
+          hasEnabledDetectorIssue(ov)
         if (!hasIssue) return false
       }
       return true
@@ -489,6 +485,7 @@ export default function IntelligencePage() {
               (c) => c.enabled,
             )
             const activeBackoffs = getActiveBackoffs(enabledCfgs, nowMs)
+            const enabledKeys = new Set(enabledCfgs.map((cfg) => cfg.detector_key))
             const candyRun = ov?.latest_runs?.candy
             const lmfpdRun = ov?.latest_runs?.lmfpd
             const pelicanRun = ov?.latest_runs?.pelican
@@ -707,8 +704,7 @@ export default function IntelligencePage() {
                     <span className="text-[11px] font-medium text-muted-foreground">
                       模型智力检测：
                     </span>
-                    {candyRun ||
-                    enabledCfgs.some((c) => c.detector_key === "candy") ? (
+                    {enabledKeys.has("candy") ? (
                       <button
                         type="button"
                         onClick={() => setHistoryState({ target, tab: "candy" })}
@@ -729,8 +725,7 @@ export default function IntelligencePage() {
                       </button>
                     ) : null}
 
-                    {lmfpdRun ||
-                    enabledCfgs.some((c) => c.detector_key === "lmfpd") ? (
+                    {enabledKeys.has("lmfpd") ? (
                       <button
                         type="button"
                         onClick={() => setHistoryState({ target, tab: "lmfpd" })}
@@ -751,8 +746,7 @@ export default function IntelligencePage() {
                       </button>
                     ) : null}
 
-                    {pelicanRun ||
-                    enabledCfgs.some((c) => c.detector_key === "pelican") ? (
+                    {enabledKeys.has("pelican") ? (
                       <button
                         type="button"
                         onClick={() =>
@@ -779,10 +773,7 @@ export default function IntelligencePage() {
                       </button>
                     ) : null}
 
-                    {customRun ||
-                    enabledCfgs.some(
-                      (c) => c.detector_key === "custom_prompt",
-                    ) ? (
+                    {enabledKeys.has("custom_prompt") ? (
                       <button
                         type="button"
                         onClick={() =>
@@ -804,12 +795,7 @@ export default function IntelligencePage() {
                       </button>
                     ) : null}
 
-                    {!candyRun &&
-                    !lmfpdRun &&
-                    !pelicanRun &&
-                    !customRun &&
-                    enabledCfgs.filter((c) => c.detector_key !== "liveness")
-                      .length === 0 ? (
+                    {!enabledCfgs.some((c) => c.detector_key !== "liveness") ? (
                       <span className="text-[11px] text-muted-foreground">
                         暂未开启智力监测插件，点击「插件配置」自由勾选
                       </span>
@@ -956,6 +942,14 @@ function formatRemainingDuration(ms: number): string {
   const hours = Math.floor(mins / 60)
   const remMins = mins % 60
   return remMins > 0 ? `${hours}h${remMins}m` : `${hours}h`
+}
+
+function hasEnabledDetectorIssue(overview: TargetOverview) {
+  const enabledCfgs = (overview.detector_configs ?? []).filter((cfg) => cfg.enabled)
+  return enabledCfgs.some(({ detector_key }) => {
+    const status = overview.latest_runs?.[detector_key]?.status
+    return status === "suspected" || status === "error"
+  })
 }
 
 function getActiveBackoffs(

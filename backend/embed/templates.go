@@ -571,6 +571,12 @@ a.check:hover .check-text {
   color: var(--ink-muted);
   white-space: normal;
 }
+.liveness-latest {
+  margin: 0 0 2px;
+  font-size: 10px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
 .trend-grid {
   display: flex;
   width: max-content;
@@ -1226,19 +1232,26 @@ const tplOverview = `<!doctype html>
                   <span class="channel-name">{{ .Name }}</span>
                 </span>
               </td>
+              {{- with .Performance }}
               <td class="num cell-metric" data-label="TPS">
-                {{ fmtFloat1 .Performance.TPS }}{{- if gt .Performance.TPS 0.0 }}<span class="unit">t/s</span>{{- end }}
+                {{ fmtFloat1 .TPS }}{{- if gt .TPS 0.0 }}<span class="unit">t/s</span>{{- end }}
               </td>
-              <td class="num cell-metric" data-label="平均首字">{{ fmtMS .Performance.AvgFirstTokenMS }}</td>
-              <td class="num cell-metric" data-label="平均延迟">{{ fmtMS .Performance.AvgLatencyMS }}</td>
-              <td class="num cell-rate {{ rateClass .Performance.SuccessRate .Performance.SampleCount }}" data-label="24h 成功率">
-                {{ fmtPct .Performance.SuccessRate .Performance.SampleCount }}
+              <td class="num cell-metric" data-label="平均首字">{{ fmtMS .AvgFirstTokenMS }}</td>
+              <td class="num cell-metric" data-label="平均延迟">{{ fmtMS .AvgLatencyMS }}</td>
+              <td class="num cell-rate {{ rateClass .SuccessRate .SampleCount }}" data-label="24h 成功率">
+                {{ fmtPct .SuccessRate .SampleCount }}
               </td>
+              {{- else }}
+              <td class="num cell-metric" data-label="TPS">—</td>
+              <td class="num cell-metric" data-label="平均首字">—</td>
+              <td class="num cell-metric" data-label="平均延迟">—</td>
+              <td class="num cell-rate" data-label="24h 成功率">—</td>
+              {{- end }}
               {{- if $.Site.ShowIdentityColumn }}
               <td class="identity-cell" data-label="模型检测">
                 <div class="checks">
                   {{- if and .Pelican .Pelican.LatestRunUUID }}
-                  <a class="pelican-thumb" href="/embed/pelican?site={{ queryEscape $.Site.Slug }}&amp;target={{ queryEscape .Slug }}" title="查看最近的画鹈鹕 SVG 画廊">
+                  <a class="pelican-thumb" href="/embed/pelican?site={{ queryEscape $.Site.Slug }}&amp;target={{ queryEscape .Slug }}" title="查看最近的画鹈鹕 SVG 画廊{{ if gt .Pelican.LatestOutputTokens 0 }} · {{ .Pelican.LatestOutputTokens }} tok{{ end }}">
                     <iframe sandbox="" loading="lazy" referrerpolicy="no-referrer" tabindex="-1" title="Pelican Preview" src="/embed/pelican/{{ queryEscape .Pelican.LatestRunUUID }}?site={{ queryEscape $.Site.Slug }}"></iframe>
                   </a>
                   {{- end }}
@@ -1272,8 +1285,14 @@ const tplOverview = `<!doctype html>
                 </div>
               </td>
               {{- end }}
+              {{- if .Performance }}
               <td class="cell-trend" data-label="{{ trendLabel .TrendWindowMinutes }}">
                 <div class="trend-caption">{{ trendLabel .TrendWindowMinutes }}</div>
+                {{- with .LatestLiveness }}
+                <div class="liveness-latest num" title="首字 {{ fmtMS .FirstTokenMS }} · 延迟 {{ fmtMS .LatencyMS }} · 输出 {{ if gt .OutputTokens 0 }}{{ .OutputTokens }} tok{{ else }}—{{ end }} · TPS {{ fmtFloat1 .TPS }} · HTTP {{ if gt .HTTPStatus 0 }}{{ .HTTPStatus }}{{ else }}—{{ end }} · {{ fmtTimeFull .ObservedAt }}">最近测活 · {{ if .Success }}成功{{ else }}失败{{ end }} · {{ fmtClock .ObservedAt }}{{ if .Success }} · {{ fmtMS .LatencyMS }}{{ else if .ErrorClass }} · {{ .ErrorClass }}{{ end }}</div>
+                {{- else }}
+                <div class="liveness-latest st-muted">最近测活 · 待测</div>
+                {{- end }}
                 <div class="trend-slot">
                 <div class="trend-grid" role="img" aria-label="{{ .Name }} {{ trendLabel .TrendWindowMinutes }}">
                   {{- $window := .TrendWindowMinutes }}
@@ -1283,6 +1302,9 @@ const tplOverview = `<!doctype html>
                 </div>
                 </div>
               </td>
+              {{- else }}
+              <td class="cell-trend" data-label="测活可用率">—</td>
+              {{- end }}
             </tr>
             {{- end }}
           </tbody>
@@ -1534,7 +1556,7 @@ const tplPelican = `<!doctype html>
               <article class="gallery-card">
                 <iframe class="gallery-frame" sandbox="" loading="lazy" referrerpolicy="no-referrer" title="Pelican SVG {{ .RunUUID }}" src="/embed/pelican/{{ queryEscape .RunUUID }}?site={{ queryEscape $.Site.Slug }}"></iframe>
                 <div class="gallery-meta">
-                  <span class="gallery-meta-left num" title="{{ .ModelName }} · {{ fmtMS .LatencyMS }}">{{ .ModelName }} · {{ fmtMS .LatencyMS }}</span>
+                  <span class="gallery-meta-left num" title="{{ .ModelName }} · {{ fmtMS .LatencyMS }}{{ if gt .OutputTokens 0 }} · {{ .OutputTokens }} tok{{ end }}">{{ .ModelName }} · {{ fmtMS .LatencyMS }}{{ if gt .OutputTokens 0 }} · {{ .OutputTokens }} tok{{ end }}</span>
                   <span class="gallery-meta-right">
                     <span class="num" title="{{ fmtTimeFull .ObservedAt }}">{{ fmtClock .ObservedAt }}</span>
                     <a class="gallery-open" href="/embed/pelican/{{ queryEscape .RunUUID }}?site={{ queryEscape $.Site.Slug }}" target="_blank" rel="noopener noreferrer" title="新窗口查看大图">大图 &#8599;</a>

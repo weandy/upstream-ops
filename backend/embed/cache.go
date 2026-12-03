@@ -2,7 +2,9 @@ package embed
 
 import (
 	"errors"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -150,9 +152,11 @@ type cachedSiteResult struct {
 
 // embedCache 统一管理公开嵌入页与公开只读 JSON API 的分层进程内微缓存。
 type embedCache struct {
-	mu         sync.RWMutex
-	ttl        time.Duration
-	artifactTT time.Duration
+	mu          sync.RWMutex
+	ttl         time.Duration
+	artifactTT  time.Duration
+	version     atomic.Uint64
+	siteVersion atomic.Uint64
 
 	sites        *boundedCache[*SiteDTO]
 	snapshots    *boundedCache[*SiteSnapshot]
@@ -161,11 +165,11 @@ type embedCache struct {
 	artifacts    *boundedCache[[]byte]
 	negatives    *boundedCache[error]
 
-	sfSite      singleflightGroup[*SiteDTO]
-	sfSnapshot  singleflightGroup[*SiteSnapshot]
-	sfOverview  singleflightGroup[[]byte]
-	sfSubpage   singleflightGroup[[]byte]
-	sfArtifact  singleflightGroup[[]byte]
+	sfSite     singleflightGroup[*SiteDTO]
+	sfSnapshot singleflightGroup[*SiteSnapshot]
+	sfOverview singleflightGroup[[]byte]
+	sfSubpage  singleflightGroup[[]byte]
+	sfArtifact singleflightGroup[[]byte]
 }
 
 func newEmbedCache(ttl time.Duration) *embedCache {
@@ -207,7 +211,14 @@ func (c *embedCache) currentTTLs() (time.Duration, time.Duration) {
 
 // InvalidateAll 清空所有分区（站点配置变更时调用）。
 func (c *embedCache) InvalidateAll() {
+	c.siteVersion.Add(1)
+	c.InvalidateSnapshots()
 	c.sites.Clear()
+}
+
+// InvalidateSnapshots 清空数据快照与渲染 HTML 分区（目标变更或手动检测后调用）。
+func (c *embedCache) InvalidateSnapshots() {
+	c.version.Add(1)
 	c.snapshots.Clear()
 	c.overviewHTML.Clear()
 	c.subpageHTML.Clear()
@@ -215,13 +226,19 @@ func (c *embedCache) InvalidateAll() {
 	c.negatives.Clear()
 }
 
-// InvalidateSnapshots 清空数据快照与渲染 HTML 分区（目标变更或手动检测后调用）。
-func (c *embedCache) InvalidateSnapshots() {
-	c.snapshots.Clear()
-	c.overviewHTML.Clear()
-	c.subpageHTML.Clear()
-	c.artifacts.Clear()
-	c.negatives.Clear()
+func (c *embedCache) contentVersion() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.version.Load()
+}
+
+func versionedCacheKey(version uint64, key string) string {
+	return strconv.FormatUint(version, 10) + ":" + key
+}
+
+func (c *embedCache) siteCacheKey(rawSlug string) string {
+	return versionedCacheKey(c.siteVersion.Load(), "site:"+normalizeSlug(rawSlug))
 }
 
 func isNegativeCacheableErr(err error) bool {

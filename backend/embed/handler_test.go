@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/intelligence"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
@@ -296,5 +297,165 @@ func TestPelicanGalleryMultiRowAndDayGroupingHTML(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("pelican gallery HTML missing %q", want)
 		}
+	}
+}
+
+func TestPublicLatestLivenessAndPelicanTokens(t *testing.T) {
+	svc, intel := openTestEmbedEnv(t)
+	off := false
+	svc.UpdateRuntimeConfig(config.EmbedConfig{RateLimitEnabled: &off})
+	now := time.Date(2026, 11, 30, 10, 20, 0, 0, time.UTC)
+	svc.NowFunc = func() time.Time { return now }
+	intel.SetOnPublicDataChanged(svc.InvalidateSnapshots)
+	target, err := intel.CreateTarget(intelligence.TargetInput{
+		Name: "public-metrics", BaseURL: "https://probe.example.com",
+		SourceKind: storage.ProbeSourceDirect, Enabled: true, EmbedVisible: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateSite(SiteInput{
+		Slug: "portal", Title: "public metrics", Enabled: true, ShowIdentityColumn: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	liveness := intelligence.DetectorConfigInput{
+		DetectorKey: intelligence.DetectorKeyLiveness, Enabled: true, EmbedVisible: true, ModelName: "probe-model",
+	}
+	pelican := intelligence.DetectorConfigInput{
+		DetectorKey: intelligence.DetectorKeyPelican, Enabled: true, EmbedVisible: true, ModelName: "pelican-model",
+	}
+	save := func(inputs ...intelligence.DetectorConfigInput) {
+		t.Helper()
+		if _, err := intel.SaveTargetDetectors(target.ID, inputs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(liveness, pelican)
+	router := gin.New()
+	svc.RegisterPublic(router)
+	get := func(path string, status int) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != status {
+			t.Fatalf("GET %s: status %d, want %d", path, rec.Code, status)
+		}
+		return rec.Body.String()
+	}
+	const overview = "/embed?site=portal"
+	const status = "/api/public/status?site=portal"
+	const gallery = "/embed/pelican?site=portal&target=public-metrics"
+	publicRow := func() map[string]json.RawMessage {
+		t.Helper()
+		var reply struct {
+			Data struct{ Targets []map[string]json.RawMessage }
+		}
+		if err := json.Unmarshal([]byte(get(status, http.StatusOK)), &reply); err != nil {
+			t.Fatal(err)
+		}
+		if len(reply.Data.Targets) != 1 {
+			t.Fatalf("expected one target: %+v", reply.Data.Targets)
+		}
+		return reply.Data.Targets[0]
+	}
+	row := publicRow()
+	if row["latest_liveness"] != nil || row["performance"] == nil || row["trend_window_minutes"] == nil {
+		t.Fatalf("incorrect fields for enabled probe without samples: %+v", row)
+	}
+	var trend []json.RawMessage
+	if err := json.Unmarshal(row["trend"], &trend); err != nil || len(trend) != 60 {
+		t.Fatalf("expected 60 visible trend cells: count=%d err=%v", len(trend), err)
+	}
+	if page := get(overview, http.StatusOK); !strings.Contains(page, "最近测活 · 待测") || strings.Count(page, `class="tcell"`) != 60 {
+		t.Fatal("sampleless overview did not render pending label and 60 trend cells")
+	}
+
+	for _, sample := range []storage.ProbeLivenessSample{
+		{Success: true, LatencyMS: 900, FirstTokenMS: 123, OutputTokens: 45, TPS: 55.5, HTTPStatus: 200, ObservedAt: now.Add(-time.Minute)},
+		{ErrorClass: "timeout", ErrorMessage: "private upstream response", ObservedAt: now},
+	} {
+		sample.TargetID = target.ID
+		if err := intel.Liveness.Append(&sample); err != nil {
+			t.Fatal(err)
+		}
+		svc.InvalidateSnapshots()
+		raw := publicRow()["latest_liveness"]
+		var latest PublicLivenessLatest
+		wantError := sample.ErrorClass
+		if sample.Success {
+			wantError = ""
+		}
+		if err := json.Unmarshal(raw, &latest); err != nil || latest.Success != sample.Success ||
+			latest.LatencyMS != sample.LatencyMS || latest.OutputTokens != sample.OutputTokens ||
+			latest.ErrorClass != wantError || !latest.ObservedAt.Equal(sample.ObservedAt) ||
+			strings.Contains(string(raw), "error_message") || strings.Contains(string(raw), "private upstream response") {
+			t.Fatalf("unexpected JSON latest sample: %s, err=%v", raw, err)
+		}
+		page := get(overview, http.StatusOK)
+		clock := sample.ObservedAt.Local().Format("15:04")
+		marker := "最近测活 · 失败 · " + clock + " · timeout"
+		if sample.Success {
+			marker = "最近测活 · 成功 · " + clock + " · 900ms"
+			if !strings.Contains(page, "首字 123ms · 延迟 900ms · 输出 45 tok · TPS 55.5 · HTTP 200 · "+
+				sample.ObservedAt.Local().Format("2006-01-02 15:04:05")) {
+				t.Fatal("latest-sample tooltip is missing metrics")
+			}
+		}
+		if !strings.Contains(page, marker) || strings.Contains(page, "private upstream response") {
+			t.Fatal("overview latest-sample marker missing or leaked private data")
+		}
+	}
+	for i, tokens := range []int{1832, 0} {
+		latest := &storage.ProbeIntelligenceRun{
+			TargetID: target.ID, DetectorKey: intelligence.DetectorKeyPelican,
+			ModelName: pelican.ModelName, Status: storage.IntelligenceStatusNormal,
+			LatencyMS: 986, OutputTokens: tokens, ObservedAt: now.Add(time.Duration(i) * time.Second),
+			ArtifactSVG: "<svg></svg>",
+		}
+		if err := intel.Runs.Append(latest); err != nil {
+			t.Fatal(err)
+		}
+		svc.InvalidateSnapshots()
+		var summary map[string]json.RawMessage
+		if err := json.Unmarshal(publicRow()["pelican"], &summary); err != nil {
+			t.Fatal(err)
+		}
+		main := get(overview, http.StatusOK)
+		wall := get(gallery, http.StatusOK)
+		if tokens > 0 {
+			if string(summary["latest_output_tokens"]) != "1832" ||
+				!strings.Contains(main, `画廊 · 1832 tok"`) ||
+				!strings.Contains(wall, `pelican-model · 986ms · 1832 tok"`) {
+				t.Fatal("pelican token count differs between JSON, thumbnail and gallery")
+			}
+		} else if summary["latest_output_tokens"] != nil || strings.Contains(main, "1832 tok") ||
+			!strings.Contains(wall, `title="pelican-model · 986ms">pelican-model · 986ms</span>`) ||
+			strings.Contains(wall, " · 0 tok") {
+			t.Fatal("zero-token pelican run rendered a token count")
+		}
+	}
+
+	for _, state := range []struct{ enabled, published bool }{{false, true}, {true, false}} {
+		liveness.Enabled, liveness.EmbedVisible = state.enabled, state.published
+		save(liveness)
+		row := publicRow()
+		for _, key := range []string{"latest_liveness", "performance", "trend", "trend_window_minutes"} {
+			if row[key] != nil {
+				t.Fatalf("hidden liveness field %q present in JSON", key)
+			}
+		}
+		page := get(overview, http.StatusOK)
+		if strings.Contains(page, "最近测活 ·") || strings.Contains(page, `class="tcell"`) ||
+			strings.Count(page, ">—</td>") != 5 ||
+			!strings.Contains(page, `data-label="测活可用率">—</td>`) {
+			t.Fatal("hidden liveness should render five placeholders and no details")
+		}
+	}
+	pelican.Enabled = false
+	save(pelican)
+	if body := get(status, http.StatusOK); !strings.Contains(body, `"targets":[]`) ||
+		strings.Contains(get(overview, http.StatusOK), "public-metrics") {
+		t.Fatal("target without any public plugin was still rendered")
 	}
 }

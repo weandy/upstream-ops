@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/intelligence"
+	"github.com/bejix/upstream-ops/backend/intelligence/llmclient"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"gorm.io/gorm"
 )
@@ -36,11 +37,24 @@ type PublicFingerprintSummary struct {
 
 // PublicPelicanSummary 对外展示的最新画鹈鹕缩略摘要。
 type PublicPelicanSummary struct {
-	Enabled       bool       `json:"enabled"`
-	ModelName     string     `json:"model_name,omitempty"`
-	LatestRunUUID string     `json:"latest_run_uuid,omitempty"`
-	LatestStatus  string     `json:"latest_status,omitempty"`
-	LatestAt      *time.Time `json:"latest_at,omitempty"`
+	Enabled            bool       `json:"enabled"`
+	ModelName          string     `json:"model_name,omitempty"`
+	LatestRunUUID      string     `json:"latest_run_uuid,omitempty"`
+	LatestStatus       string     `json:"latest_status,omitempty"`
+	LatestAt           *time.Time `json:"latest_at,omitempty"`
+	LatestOutputTokens int        `json:"latest_output_tokens,omitempty"`
+}
+
+// PublicLivenessLatest is the public subset of the latest liveness sample.
+type PublicLivenessLatest struct {
+	Success      bool      `json:"success"`
+	ErrorClass   string    `json:"error_class,omitempty"`
+	HTTPStatus   int       `json:"http_status,omitempty"`
+	FirstTokenMS int64     `json:"first_token_ms,omitempty"`
+	LatencyMS    int64     `json:"latency_ms,omitempty"`
+	OutputTokens int       `json:"output_tokens,omitempty"`
+	TPS          float64   `json:"tps,omitempty"`
+	ObservedAt   time.Time `json:"observed_at"`
 }
 
 // PublicTargetStatus 对外公开的单行渠道性能与智力检测视图（绝对不含密钥、BaseURL、内部笔记）。
@@ -48,9 +62,10 @@ type PublicTargetStatus struct {
 	Slug               string                            `json:"slug"`
 	Name               string                            `json:"name"`
 	Family             string                            `json:"family"`
-	Performance        intelligence.PerformanceSummary   `json:"performance"`
-	Trend              []intelligence.AvailabilityBucket `json:"trend"`
-	TrendWindowMinutes int                               `json:"trend_window_minutes"`
+	Performance        *intelligence.PerformanceSummary  `json:"performance,omitempty"`
+	Trend              []intelligence.AvailabilityBucket `json:"trend,omitempty"`
+	TrendWindowMinutes int                               `json:"trend_window_minutes,omitempty"`
+	LatestLiveness     *PublicLivenessLatest             `json:"latest_liveness,omitempty"`
 	Candy              *PublicCandySummary               `json:"candy,omitempty"`
 	Fingerprint        *PublicFingerprintSummary         `json:"fingerprint,omitempty"`
 	Pelican            *PublicPelicanSummary             `json:"pelican,omitempty"`
@@ -203,10 +218,12 @@ func (s *Service) BuildSiteSnapshot(site *SiteDTO) (*SiteSnapshot, error) {
 	}
 
 	maxLookback := 24 * time.Hour
+	livenessTargetIDs := make([]uint, 0, len(targets))
 	intervalByTarget := make(map[uint]int, len(targets))
 	for _, tid := range targetIDs {
 		for _, cfg := range cfgsByTarget[tid] {
-			if cfg.DetectorKey == intelligence.DetectorKeyLiveness && cfg.IntervalSeconds > 0 {
+			if cfg.DetectorKey == intelligence.DetectorKeyLiveness && isPublicDetector(&cfg) {
+				livenessTargetIDs = append(livenessTargetIDs, tid)
 				intervalByTarget[tid] = cfg.IntervalSeconds
 				if lb := intelligence.TrendLookback(cfg.IntervalSeconds); lb > maxLookback {
 					maxLookback = lb
@@ -216,7 +233,7 @@ func (s *Service) BuildSiteSnapshot(site *SiteDTO) (*SiteSnapshot, error) {
 		}
 	}
 
-	samplesByTarget, err := s.Liveness.ListByTargetsSince(targetIDs, now.Add(-maxLookback))
+	samplesByTarget, err := s.Liveness.ListByTargetsSince(livenessTargetIDs, now.Add(-maxLookback))
 	if err != nil {
 		return nil, err
 	}
@@ -265,6 +282,9 @@ func (s *Service) BuildSiteSnapshot(site *SiteDTO) (*SiteSnapshot, error) {
 			latestCFByTarget[t.ID],
 			pelicansByTarget[t.ID][intelligence.DetectorKeyPelican],
 		)
+		if row.Performance == nil && row.Candy == nil && row.Fingerprint == nil && row.Pelican == nil {
+			continue
+		}
 		if row.LastUpdatedAt != nil && (latestData == nil || row.LastUpdatedAt.After(*latestData)) {
 			ts := *row.LastUpdatedAt
 			latestData = &ts
@@ -568,7 +588,7 @@ func (s *Service) ResolvePelicanArtifact(site *SiteDTO, runUUID string) (string,
 		}
 		return "", err
 	}
-	if !cfg.EmbedVisible {
+	if !isPublicDetector(cfg) {
 		return "", ErrArtifactNotFound
 	}
 	return run.ArtifactSVG, nil
@@ -625,10 +645,14 @@ func (s *Service) resolveVisibleTargetDetector(site *SiteDTO, targetSlug, detect
 		}
 		return nil, nil, err
 	}
-	if !cfg.EmbedVisible {
+	if !isPublicDetector(cfg) {
 		return nil, nil, ErrTargetNotVisible
 	}
 	return target, cfg, nil
+}
+
+func isPublicDetector(cfg *storage.ProbeDetectorConfig) bool {
+	return cfg != nil && cfg.Enabled && cfg.EmbedVisible
 }
 
 func buildTargetRowFromBatch(
@@ -642,124 +666,123 @@ func buildTargetRowFromBatch(
 	latestCF map[string][]storage.ProbeIntelligenceRun,
 	recentPelicans []storage.ProbeIntelligenceRun,
 ) PublicTargetStatus {
-	perf, trend := intelligence.AggregateLiveness(samples, now, intelligence.LivenessBucketDuration(intervalSec))
-
-	var lastUpdated *time.Time
-	for _, sample := range samples {
-		ts := sample.ObservedAt.UTC()
-		if lastUpdated == nil || ts.After(*lastUpdated) {
-			v := ts
-			lastUpdated = &v
+	row := PublicTargetStatus{Slug: target.Slug, Name: target.Name, Family: target.Family}
+	updateTime := func(observedAt time.Time) *time.Time {
+		ts := observedAt.UTC()
+		if row.LastUpdatedAt == nil || ts.After(*row.LastUpdatedAt) {
+			row.LastUpdatedAt = &ts
 		}
+		return &ts
 	}
 
-	row := PublicTargetStatus{
-		Slug:               target.Slug,
-		Name:               target.Name,
-		Family:             target.Family,
-		Performance:        perf,
-		Trend:              trend,
-		TrendWindowMinutes: intelligence.TrendWindowMinutes(intervalSec),
+	cfgMap := make(map[string]*storage.ProbeDetectorConfig, len(cfgs))
+	for i := range cfgs {
+		cfgMap[cfgs[i].DetectorKey] = &cfgs[i]
+	}
+
+	if isPublicDetector(cfgMap[intelligence.DetectorKeyLiveness]) {
+		bucket := intelligence.LivenessBucketDuration(intervalSec)
+		perf, trend := intelligence.AggregateLiveness(samples, now, bucket)
+		row.Performance = &perf
+		row.Trend = trend
+		row.TrendWindowMinutes = intelligence.TrendWindowMinutes(intervalSec)
+
+		var latest *storage.ProbeLivenessSample
+		cutoff := now.Add(-24 * time.Hour)
+		trendStart, trendEnd := trend[0].Timestamp, trend[len(trend)-1].Timestamp.Add(bucket)
+		for i := range samples {
+			sample := &samples[i]
+			if sample.ObservedAt.Before(cutoff) {
+				if !sample.ObservedAt.Before(trendStart) && sample.ObservedAt.Before(trendEnd) {
+					updateTime(sample.ObservedAt)
+				}
+				continue
+			}
+			if latest == nil || sample.ObservedAt.After(latest.ObservedAt) {
+				latest = sample
+			}
+		}
+		if latest != nil {
+			updateTime(latest.ObservedAt)
+			row.LatestLiveness = &PublicLivenessLatest{
+				Success: latest.Success, HTTPStatus: latest.HTTPStatus,
+				FirstTokenMS: latest.FirstTokenMS, LatencyMS: latest.LatencyMS,
+				OutputTokens: latest.OutputTokens, TPS: latest.TPS, ObservedAt: latest.ObservedAt.UTC(),
+			}
+			if !latest.Success {
+				row.LatestLiveness.ErrorClass = publicLivenessErrorClass(latest.ErrorClass)
+			}
+		}
 	}
 
 	if !includeIdentity {
-		row.LastUpdatedAt = lastUpdated
 		return row
 	}
 
-	cfgMap := make(map[string]storage.ProbeDetectorConfig, len(cfgs))
-	for _, c := range cfgs {
-		cfgMap[c.DetectorKey] = c
-	}
-
-	if cfg, ok := cfgMap[intelligence.DetectorKeyCandy]; ok && cfg.EmbedVisible {
-		latestRuns := latestCF[intelligence.DetectorKeyCandy]
-		if cfg.Enabled || len(latestRuns) > 0 {
-			passed, checked := 0, 0
-			for _, r := range candy24h {
-				if r.Status == storage.IntelligenceStatusError {
-					continue
-				}
-				checked++
-				if r.Status == storage.IntelligenceStatusNormal {
-					passed++
-				}
+	if cfg := cfgMap[intelligence.DetectorKeyCandy]; isPublicDetector(cfg) {
+		sum := &PublicCandySummary{Enabled: true, ModelName: cfg.ModelName}
+		for _, r := range candy24h {
+			if r.Status == storage.IntelligenceStatusError {
+				continue
 			}
-			sum := &PublicCandySummary{
-				Enabled:    cfg.Enabled,
-				ModelName:  cfg.ModelName,
-				Passed24h:  passed,
-				Checked24h: checked,
+			sum.Checked24h++
+			if r.Status == storage.IntelligenceStatusNormal {
+				sum.Passed24h++
 			}
-			if len(latestRuns) > 0 {
-				lr := latestRuns[0]
-				ts := lr.ObservedAt.UTC()
-				sum.LatestStatus = lr.Status
-				sum.LatestSummary = lr.Summary
-				sum.LatestAt = &ts
-				if lastUpdated == nil || ts.After(*lastUpdated) {
-					v := ts
-					lastUpdated = &v
-				}
-			}
-			row.Candy = sum
 		}
-	}
-
-	if cfg, ok := cfgMap[intelligence.DetectorKeyLMFPD]; ok && cfg.EmbedVisible {
-		latestRuns := latestCF[intelligence.DetectorKeyLMFPD]
-		if cfg.Enabled || len(latestRuns) > 0 {
-			sum := &PublicFingerprintSummary{
-				Enabled:   cfg.Enabled,
-				ModelName: cfg.ModelName,
-			}
-			if len(latestRuns) > 0 {
-				lr := latestRuns[0]
-				ts := lr.ObservedAt.UTC()
-				sum.ClaimedRank = lr.ClaimedRank
-				sum.TopCandidate = lr.TopCandidate
-				sum.LatestStatus = lr.Status
-				sum.LatestSummary = lr.Summary
-				sum.LatestAt = &ts
-				if lastUpdated == nil || ts.After(*lastUpdated) {
-					v := ts
-					lastUpdated = &v
-				}
-			}
-			row.Fingerprint = sum
+		if runs := latestCF[intelligence.DetectorKeyCandy]; len(runs) > 0 {
+			lr := runs[0]
+			sum.LatestStatus = lr.Status
+			sum.LatestSummary = lr.Summary
+			sum.LatestAt = updateTime(lr.ObservedAt)
 		}
+		row.Candy = sum
 	}
 
-	if cfg, ok := cfgMap[intelligence.DetectorKeyPelican]; ok && cfg.EmbedVisible {
-		if cfg.Enabled || len(recentPelicans) > 0 {
-			sum := &PublicPelicanSummary{
-				Enabled:   cfg.Enabled,
-				ModelName: cfg.ModelName,
-			}
-			for _, pr := range recentPelicans {
-				if pr.Status == storage.IntelligenceStatusNormal {
-					ts := pr.ObservedAt.UTC()
-					sum.LatestRunUUID = pr.RunUUID
-					sum.LatestStatus = pr.Status
-					sum.LatestAt = &ts
-					if lastUpdated == nil || ts.After(*lastUpdated) {
-						v := ts
-						lastUpdated = &v
-					}
+	if cfg := cfgMap[intelligence.DetectorKeyLMFPD]; isPublicDetector(cfg) {
+		sum := &PublicFingerprintSummary{Enabled: true, ModelName: cfg.ModelName}
+		if runs := latestCF[intelligence.DetectorKeyLMFPD]; len(runs) > 0 {
+			lr := runs[0]
+			sum.ClaimedRank = lr.ClaimedRank
+			sum.TopCandidate = lr.TopCandidate
+			sum.LatestStatus = lr.Status
+			sum.LatestSummary = lr.Summary
+			sum.LatestAt = updateTime(lr.ObservedAt)
+		}
+		row.Fingerprint = sum
+	}
+
+	if cfg := cfgMap[intelligence.DetectorKeyPelican]; isPublicDetector(cfg) {
+		sum := &PublicPelicanSummary{Enabled: true, ModelName: cfg.ModelName}
+		if len(recentPelicans) > 0 {
+			latest := recentPelicans[0]
+			for _, run := range recentPelicans {
+				if run.Status == storage.IntelligenceStatusNormal {
+					latest = run
+					sum.LatestRunUUID = run.RunUUID
 					break
 				}
 			}
-			if sum.LatestRunUUID == "" && len(recentPelicans) > 0 {
-				ts := recentPelicans[0].ObservedAt.UTC()
-				sum.LatestStatus = recentPelicans[0].Status
-				sum.LatestAt = &ts
+			sum.LatestStatus = latest.Status
+			sum.LatestAt = updateTime(latest.ObservedAt)
+			if latest.OutputTokens > 0 {
+				sum.LatestOutputTokens = latest.OutputTokens
 			}
-			row.Pelican = sum
 		}
+		row.Pelican = sum
 	}
 
-	row.LastUpdatedAt = lastUpdated
 	return row
+}
+
+func publicLivenessErrorClass(class string) string {
+	switch class {
+	case llmclient.ErrorClassTimeout, llmclient.ErrorClassRateLimit, llmclient.ErrorClassAuth,
+		llmclient.ErrorClassConfig, llmclient.ErrorClassUpstream, llmclient.ErrorClassNetwork, llmclient.ErrorClassTruncated:
+		return class
+	default:
+		return ""
+	}
 }
 
 func sitePublicMeta(site *SiteDTO) SitePublicMeta {

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/intelligence"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 func setupEmbedBenchmarkFixture(t testing.TB) (*Service, *gin.Engine, *SiteDTO) {
@@ -287,4 +289,177 @@ func BenchmarkEmbedOverviewCache(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestDetectorSavePublicCacheInvalidation(t *testing.T) {
+	db := openTestEmbedDB(t)
+	intel := intelligence.NewService(db, nil, nil, nil, nil)
+	svc := NewService(db, intel)
+	intel.SetOnPublicDataChanged(svc.InvalidateSnapshots)
+	now := time.Date(2026, 11, 30, 11, 0, 0, 0, time.UTC)
+	svc.NowFunc = func() time.Time { return now }
+	off, ttl := false, 60
+	svc.UpdateRuntimeConfig(config.EmbedConfig{CacheTTLSeconds: &ttl, RateLimitEnabled: &off})
+	target, err := intel.CreateTarget(intelligence.TargetInput{
+		Name: "cache-probe", BaseURL: "https://probe.example.com",
+		SourceKind: storage.ProbeSourceDirect, Enabled: true, EmbedVisible: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateSite(SiteInput{
+		Slug: "portal", Title: "public cache", Enabled: true, ShowIdentityColumn: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{intelligence.DetectorKeyLiveness, intelligence.DetectorKeyCandy,
+		intelligence.DetectorKeyLMFPD, intelligence.DetectorKeyPelican}
+	save := func(enabled, published bool) {
+		t.Helper()
+		configs := make([]intelligence.DetectorConfigInput, 0, len(keys))
+		for _, key := range keys {
+			configs = append(configs, intelligence.DetectorConfigInput{
+				DetectorKey: key, ModelName: "cache-model", Enabled: enabled, EmbedVisible: published,
+			})
+		}
+		if _, err := intel.SaveTargetDetectors(target.ID, configs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := intel.Liveness.Append(&storage.ProbeLivenessSample{
+		TargetID: target.ID, Success: true, LatencyMS: 123, ObservedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var pelicanUUID string
+	for _, key := range keys[1:] {
+		run := &storage.ProbeIntelligenceRun{
+			TargetID: target.ID, DetectorKey: key, Status: storage.IntelligenceStatusNormal,
+			ObservedAt: now, OutputTokens: 882, ArtifactSVG: "<svg>cache-marker</svg>",
+		}
+		if err := intel.Runs.Append(run); err != nil {
+			t.Fatal(err)
+		}
+		if key == intelligence.DetectorKeyPelican {
+			pelicanUUID = run.RunUUID
+		}
+	}
+
+	router := gin.New()
+	svc.RegisterPublic(router)
+	request := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
+	type routeCase struct {
+		path, marker string
+		hiddenStatus int
+	}
+	routes := []routeCase{
+		{"/embed?site=portal", "最近测活 · 成功", http.StatusOK},
+		{"/api/public/status?site=portal", `"latest_output_tokens":882`, http.StatusOK},
+		{"/embed/candy?site=portal&target=cache-probe", "cache-probe", http.StatusNotFound},
+		{"/embed/fingerprint?site=portal&target=cache-probe", "cache-probe", http.StatusNotFound},
+		{"/embed/pelican?site=portal&target=cache-probe", "882 tok", http.StatusNotFound},
+		{"/embed/pelican/" + pelicanUUID + "?site=portal", "cache-marker", http.StatusNotFound},
+	}
+	check := func(t *testing.T, route routeCase, rec *httptest.ResponseRecorder, visible bool) {
+		t.Helper()
+		wantStatus := route.hiddenStatus
+		if visible {
+			wantStatus = http.StatusOK
+		}
+		body := rec.Body.String()
+		if rec.Code != wantStatus || strings.Contains(body, route.marker) != visible {
+			t.Fatalf("GET %s visibility=%v: status=%d, marker present=%v", route.path, visible, rec.Code, strings.Contains(body, route.marker))
+		}
+		if strings.Contains(route.path, "/api/public/status") {
+			if strings.Contains(body, `"latest_liveness":`) != visible {
+				t.Fatal("latest liveness JSON does not match visibility")
+			}
+			if !visible && !strings.Contains(body, `"targets":[]`) {
+				t.Fatal("hidden target was included in JSON")
+			}
+		}
+	}
+
+	// Verify initial private writes, warm success/404 caches, and restore the original UUID.
+	for _, state := range []struct{ enabled, published bool }{
+		{true, false}, {true, true}, {false, true}, {true, true}, {true, false}, {true, true},
+	} {
+		save(state.enabled, state.published)
+		for _, route := range routes {
+			check(t, route, request(route.path), state.enabled && state.published)
+			warm := request(route.path)
+			check(t, route, warm, state.enabled && state.published)
+			if got := warm.Header().Get("X-Embed-Cache"); got != cacheStatusHit {
+				t.Fatalf("GET %s should hit the warmed cache, got %q", route.path, got)
+			}
+		}
+	}
+
+	type configReadGate struct {
+		read    chan struct{}
+		release chan struct{}
+	}
+	var nextConfigRead atomic.Pointer[configReadGate]
+	if err := db.Callback().Query().After("gorm:after_query").Register("embed_test:hold_config_read", func(tx *gorm.DB) {
+		if tx.Statement.Table != "probe_detector_configs" {
+			return
+		}
+		if gate := nextConfigRead.Swap(nil); gate != nil {
+			close(gate.read)
+			<-gate.release
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, route := range routes {
+		for _, initiallyVisible := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/initially-visible=%t", strings.Split(route.path, "?")[0], initiallyVisible), func(t *testing.T) {
+				save(initiallyVisible, true)
+				gate := &configReadGate{read: make(chan struct{}), release: make(chan struct{})}
+				nextConfigRead.Store(gate)
+				unblock := sync.OnceFunc(func() { close(gate.release) })
+				defer unblock()
+				defer nextConfigRead.Store(nil)
+
+				previous := make(chan *httptest.ResponseRecorder, 1)
+				go func() { previous <- request(route.path) }()
+				select {
+				case <-gate.read:
+				case <-time.After(3 * time.Second):
+					t.Fatal("old request did not reach the configuration read")
+				}
+				save(!initiallyVisible, true)
+				current := make(chan *httptest.ResponseRecorder, 1)
+				go func() { current <- request(route.path) }()
+				select {
+				case rec := <-current:
+					check(t, route, rec, !initiallyVisible)
+				case <-time.After(3 * time.Second):
+					t.Fatal("post-save request joined the old in-flight build")
+				}
+
+				unblock()
+				select {
+				case rec := <-previous:
+					check(t, route, rec, initiallyVisible)
+				case <-time.After(3 * time.Second):
+					t.Fatal("old request did not complete")
+				}
+				check(t, route, request(route.path), !initiallyVisible)
+			})
+		}
+	}
+	runs, err := intel.Runs.ListByTargetAndDetector(target.ID, intelligence.DetectorKeyPelican, 10)
+	if err != nil || len(runs) != 1 || runs[0].RunUUID != pelicanUUID {
+		t.Fatalf("management history lost the original run: count=%d err=%v", len(runs), err)
+	}
+	artifact, err := intel.Runs.FindByUUID(pelicanUUID)
+	if err != nil || artifact.ArtifactSVG != "<svg>cache-marker</svg>" {
+		t.Fatalf("management history lost the original artifact: %v", err)
+	}
 }

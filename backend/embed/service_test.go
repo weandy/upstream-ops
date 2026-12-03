@@ -9,9 +9,10 @@ import (
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/intelligence"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"gorm.io/gorm"
 )
 
-func openTestEmbedEnv(t *testing.T) (*Service, *intelligence.Service) {
+func openTestEmbedDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db, err := storage.Open(storage.DBConfig{
 		Driver: storage.DBDriverSQLite,
@@ -28,6 +29,12 @@ func openTestEmbedEnv(t *testing.T) (*Service, *intelligence.Service) {
 	if err := storage.AutoMigrate(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	return db
+}
+
+func openTestEmbedEnv(t *testing.T) (*Service, *intelligence.Service) {
+	t.Helper()
+	db := openTestEmbedDB(t)
 	cipher, err := crypto.NewCipher("test-embed-secret-0123456789abcdef")
 	if err != nil {
 		t.Fatalf("cipher: %v", err)
@@ -364,5 +371,116 @@ func TestBuildPelicanGalleryGroupsByDayAndSkipsReusedOrFailed(t *testing.T) {
 	wantOlderShort := olderDay.Format("01-02")
 	if view.DayGroups[2].Date != wantOlderDate || view.DayGroups[2].Label != wantOlderDate || view.DayGroups[2].ShortLabel != wantOlderShort || len(view.DayGroups[2].Items) != 1 || view.DayGroups[2].Items[0].RunUUID != olderRun.RunUUID {
 		t.Fatalf("unexpected older group: %+v", view.DayGroups[2])
+	}
+}
+
+func TestSnapshotLatestLivenessUsesVisible24hSamples(t *testing.T) {
+	svc, intel := openTestEmbedEnv(t)
+	now := time.Date(2026, 11, 30, 8, 30, 0, 0, time.UTC)
+	svc.NowFunc = func() time.Time { return now }
+	target, err := intel.CreateTarget(intelligence.TargetInput{
+		Name: "recent-probe", BaseURL: "https://probe.example.com",
+		SourceKind: storage.ProbeSourceDirect, Enabled: true, EmbedVisible: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	site := &SiteDTO{Slug: "portal"}
+	liveness := intelligence.DetectorConfigInput{
+		DetectorKey: intelligence.DetectorKeyLiveness, ModelName: "example-model",
+		Enabled: true, EmbedVisible: true, IntervalSeconds: 3600,
+	}
+	candy := intelligence.DetectorConfigInput{
+		DetectorKey: intelligence.DetectorKeyCandy, ModelName: "example-model", Enabled: true, EmbedVisible: true,
+	}
+	save := func(inputs ...intelligence.DetectorConfigInput) {
+		t.Helper()
+		if _, err := intel.SaveTargetDetectors(target.ID, inputs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := func() *SiteSnapshot {
+		t.Helper()
+		snap, err := svc.BuildSiteSnapshot(site)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+	appendSample := func(sample storage.ProbeLivenessSample) {
+		t.Helper()
+		sample.TargetID = target.ID
+		if err := intel.Liveness.Append(&sample); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if snap := snapshot(); len(snap.Targets) != 0 || snap.LatestData != nil {
+		t.Fatalf("target without configured plugins was included: %+v", snap)
+	}
+	save(liveness, candy)
+	sampleless := snapshot().Targets[0]
+	if sampleless.Performance == nil || sampleless.LatestLiveness != nil || len(sampleless.Trend) != 60 {
+		t.Fatalf("unexpected public target without samples: %+v", sampleless)
+	}
+	appendSample(storage.ProbeLivenessSample{
+		ObservedAt: now.Add(-25 * time.Hour), Success: true,
+	})
+	old := snapshot().Targets[0]
+	if old.LatestLiveness != nil || old.Performance.SampleCount != 0 || old.TrendWindowMinutes != 3600 ||
+		old.LastUpdatedAt == nil || !old.LastUpdatedAt.Equal(now.Add(-25*time.Hour)) {
+		t.Fatalf("expected a trend sample outside latest-liveness and performance windows: %+v", old)
+	}
+	successAt := now.Add(-3 * time.Minute)
+	appendSample(storage.ProbeLivenessSample{
+		ObservedAt: successAt, Success: true, HTTPStatus: 200, FirstTokenMS: 200,
+		LatencyMS: 900, OutputTokens: 74, TPS: 105.7,
+	})
+	success := snapshot().Targets[0].LatestLiveness
+	if success == nil || !success.Success || success.LatencyMS != 900 ||
+		success.HTTPStatus != 200 || success.FirstTokenMS != 200 || success.OutputTokens != 74 ||
+		success.TPS != 105.7 || !success.ObservedAt.Equal(successAt) {
+		t.Fatalf("unexpected success sample: %+v", success)
+	}
+	failureAt := now.Add(-time.Minute)
+	appendSample(storage.ProbeLivenessSample{
+		ObservedAt: failureAt, HTTPStatus: 429, ErrorClass: "rate_limit", ErrorMessage: "private upstream response",
+	})
+	appendSample(storage.ProbeLivenessSample{ObservedAt: now.Add(-2 * time.Minute), Success: true})
+	failure := snapshot().Targets[0].LatestLiveness
+	if failure == nil || failure.Success || failure.ErrorClass != "rate_limit" || !failure.ObservedAt.Equal(failureAt) {
+		t.Fatalf("expected latest sample by observed time: %+v", failure)
+	}
+	appendSample(storage.ProbeLivenessSample{ObservedAt: now, ErrorClass: "private response text"})
+	if got := snapshot().Targets[0].LatestLiveness; got == nil || got.ErrorClass != "" {
+		t.Fatalf("non-public error class: %+v", got)
+	}
+
+	candyAt := now.Add(-time.Hour)
+	if err := intel.Runs.Append(&storage.ProbeIntelligenceRun{
+		TargetID: target.ID, DetectorKey: intelligence.DetectorKeyCandy, ObservedAt: candyAt,
+		Status: storage.IntelligenceStatusNormal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, visibility := range []struct{ enabled, published bool }{{false, true}, {true, false}} {
+		liveness.Enabled, liveness.EmbedVisible = visibility.enabled, visibility.published
+		save(liveness)
+		site.ShowIdentityColumn = false
+		if snap := snapshot(); len(snap.Targets) != 0 || snap.LatestData != nil {
+			t.Fatalf("identity-disabled site included hidden data: %+v", snap)
+		}
+		site.ShowIdentityColumn = true
+		snap := snapshot()
+		row := snap.Targets[0]
+		if row.Performance != nil || row.LatestLiveness != nil || row.Trend != nil ||
+			row.TrendWindowMinutes != 0 || row.Candy == nil || row.LastUpdatedAt == nil ||
+			!row.LastUpdatedAt.Equal(candyAt) || snap.LatestData == nil || !snap.LatestData.Equal(candyAt) {
+			t.Fatalf("hidden liveness leaked into snapshot: %+v", snap)
+		}
+	}
+	liveness.Enabled, liveness.EmbedVisible = true, true
+	save(liveness)
+	if got := snapshot().Targets[0].LatestLiveness; got == nil || !got.ObservedAt.Equal(now) {
+		t.Fatalf("restored plugin did not reuse liveness history: %+v", got)
 	}
 }
