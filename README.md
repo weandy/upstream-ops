@@ -285,12 +285,28 @@ Saving writes the configuration file. Applying settings hot-reloads authenticati
 
 Multi-arch images (`linux/amd64` and `linux/arm64`) are published at `ghcr.io/weandy/upstream-ops:latest`.
 
-### Option 1: One-Click Install Script (Recommended)
+### Option 1: One-Click Install & Update Script (Recommended)
 
-Run a single command on a fresh server without cloning the repository first. It downloads and validates the Compose files, generates a random `APP_SECRET` and an independent random `ADMIN_PASSWORD` into a `0600` `.env`, prepares `data/`, and starts the service (re-running upgrades cleanly without overwriting an existing `APP_SECRET` or database mode):
+Run a single command on a fresh server without cloning the repository first. It downloads and validates the Compose files, generates a random `APP_SECRET` and an independent random `ADMIN_PASSWORD` into a `0600` `.env`, prepares `data/`, and starts the service. **When run on a host that already has UpstreamOps installed, it automatically detects the existing installation directory, running version, and remote latest version, then guides you interactively into the update flow** (preserving existing `.env`, `data/`, and local `docker-compose.yml` edits):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash
+```
+
+On an existing server, you can also pass arguments for **non-interactive one-click updates or read-only version checks**:
+
+```bash
+# Non-interactive one-click update to the latest version (preserves .env and data/)
+curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- update
+
+# Update and pin/switch to a specific image tag (also works for rollbacks)
+curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- update --tag v0.5.2
+
+# Read-only check of local deployment status and remote latest version
+curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- check
+
+# Force re-pull and sync the latest Compose template (automatically backs up the old file)
+curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- update --force --sync-compose
 ```
 
 Read the generated initial admin password (username defaults to `admin`):

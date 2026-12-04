@@ -296,12 +296,28 @@ UpstreamOps 主要解决这些痛点：
 
 支持 `linux/amd64` 与 `linux/arm64` 双架构镜像（`ghcr.io/weandy/upstream-ops:latest`）。
 
-### 方式一：一键脚本部署（推荐，自动生成随机密钥与密码）
+### 方式一：一键脚本部署与更新（推荐，自动检测本地版本并生成随机密钥）
 
-无需提前克隆仓库，在服务器执行一条命令即可自动下载编排文件、生成随机 `APP_SECRET` 与独立随机 `ADMIN_PASSWORD`（写入权限 `0600` 的 `.env`）、创建 `data/` 持久化目录并拉起容器（重复执行可安全升级，自动沿用既有 `.env` 与数据库模式）：
+无需提前克隆仓库，在服务器执行一条命令即可完成全新部署：自动下载编排文件、生成随机 `APP_SECRET` 与独立随机 `ADMIN_PASSWORD`（写入权限 `0600` 的 `.env`）、创建 `data/` 持久化目录并拉起容器。**如果本机已安装 UpstreamOps，重复运行同一条命令会自动检测安装目录、运行版本与远程最新版本，并交互式引导进入更新流程**（自动保留既有 `.env`、`data/` 与自定义 `docker-compose.yml`）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash
+```
+
+已安装环境下，也可直接携带参数实现**非交互一键更新 / 版本检测**：
+
+```bash
+# 一键检测并更新到最新版本（沿用现有配置与数据，无需交互确认）
+curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- update
+
+# 一键更新并锁定/切换到指定版本标签（也用于版本回滚）
+curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- update --tag v0.5.2
+
+# 仅检查本机安装状态与远程最新版本（只读，不做任何修改）
+curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- check
+
+# 强制重新拉取镜像并同步最新 Compose 模板（会先自动备份旧模板）
+curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- update --force --sync-compose
 ```
 
 查看初次生成的随机管理员密码（用户名默认为 `admin`）：
