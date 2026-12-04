@@ -62,6 +62,9 @@ CURRENT_VERSION=""
 LATEST_VERSION=""
 VERSION_CMP="unknown"
 TARGET_TAG=""
+DISCOVERED_DIRS=()
+OTHER_COMPOSE_DIRS=()
+STANDALONE_CONTAINERS=()
 
 cleanup() {
   if [[ -n "${TMP_STAGE:-}" && -d "$TMP_STAGE" ]]; then
@@ -558,80 +561,148 @@ infer_db_mode() {
   printf 'sqlite'
 }
 
+is_upstream_ops_image() {
+  local img="${1:-}"
+  [[ -n "$img" ]] || return 1
+  # 去掉 @sha256:... 摘要
+  img="${img%%@*}"
+  # 仅去掉最后一个 / 之后的 :tag，避免误截 registry:5000 中的端口
+  local last_seg="${img##*/}"
+  if [[ "$last_seg" == *:* ]]; then
+    img="${img%:*}"
+  fi
+  local repo_lower slug_lower
+  repo_lower="$(printf '%s' "$img" | tr '[:upper:]' '[:lower:]')"
+  slug_lower="$(printf '%s' "$REPO_SLUG" | tr '[:upper:]' '[:lower:]')"
+  [[ "$repo_lower" == "ghcr.io/${slug_lower}" || "$repo_lower" == "${slug_lower}" || "$repo_lower" == */upstream-ops || "$repo_lower" == "upstream-ops" ]]
+}
+
+dir_compose_references_upstream_ops() {
+  local dir="$1"
+  [[ -f "$dir/docker-compose.yml" ]] && grep -qiE 'upstream-ops' "$dir/docker-compose.yml"
+}
+
+dir_is_unrelated_compose() {
+  local dir="$1"
+  [[ -f "$dir/docker-compose.yml" ]] && ! dir_compose_references_upstream_ops "$dir" && [[ ! -f "$dir/data/upstream-ops.db" ]]
+}
+
+# 用于自动发现目录的严格判定：必须有指向 upstream-ops 的 compose 文件或数据库文件
+dir_is_upstream_ops_dir() {
+  local dir="$1"
+  dir_compose_references_upstream_ops "$dir" || [[ -f "$dir/data/upstream-ops.db" ]]
+}
+
 dir_has_install() {
   local dir="$1"
+  if dir_is_unrelated_compose "$dir"; then
+    return 1
+  fi
   [[ -f "$dir/docker-compose.yml" || -f "$dir/.env" || -f "$dir/data/upstream-ops.db" || -f "$dir/data/config.yaml" ]]
 }
 
-# 查找与目录匹配的 app 容器（或自动发现已有容器）
-inspect_existing_container() {
+array_contains() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    [[ "$item" == "$needle" ]] && return 0
+  done
+  return 1
+}
+
+reset_container_state() {
+  CUR_CONTAINER_ID=""
+  CUR_CONTAINER_NAME=""
+  CUR_CONTAINER_STATE="not_found"
+  CUR_CONTAINER_HEALTH=""
+  CUR_CONTAINER_IMAGE=""
+  CUR_CONTAINER_IMAGE_ID=""
+  CUR_COMPOSE_CONFIG_FILES=""
+}
+
+# 扫描本机全部 UpstreamOps 容器（严格按 .Config.Image 镜像仓库名与 Compose 标签识别，不按容器名匹配）
+# - 匹配 target_dir 的 Compose 容器直接填充 CUR_CONTAINER_*
+# - 其他合法 UpstreamOps Compose 目录记录到 DISCOVERED_DIRS
+# - 非 Compose（docker run）运行的 UpstreamOps 容器记录到 STANDALONE_CONTAINERS
+scan_upstream_ops_containers() {
   local target_dir="$1"
-  local allow_any_dir="${2:-false}"
+  reset_container_state
+  DISCOVERED_DIRS=()
+  STANDALONE_CONTAINERS=()
 
-  local ids=""
-  ids="$(
-    {
-      docker ps -aq --filter "label=com.docker.compose.project=upstream-ops" 2>/dev/null || true
-      docker ps -a --format '{{.ID}} {{.Image}} {{.Names}}' 2>/dev/null \
-        | awk '$2 ~ /upstream-ops/ || $3 ~ /upstream-ops/ { print $1 }' || true
-    } | awk 'NF && !seen[$0]++'
-  )"
-  [[ -n "$ids" ]] || return 0
+  local raw_ids=""
+  raw_ids="$(docker ps -aq 2>/dev/null || true)"
+  [[ -n "$raw_ids" ]] || return 0
 
-  local cid meta c_name c_state c_health c_image c_image_id c_workdir c_service c_cfg
-  local fallback_cid="" fallback_name="" fallback_state="" fallback_health=""
-  local fallback_image="" fallback_image_id="" fallback_workdir="" fallback_cfg=""
+  local all_ids=() cid
+  while IFS= read -r cid; do
+    cid="${cid%$'\r'}"
+    [[ -n "$cid" ]] && all_ids+=("$cid")
+  done <<<"$raw_ids"
+  (( ${#all_ids[@]} > 0 )) || return 0
 
-  for cid in $ids; do
-    meta="$(docker inspect --format '{{.Name}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.Config.Image}}|{{.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$cid" 2>/dev/null || true)"
-    [[ -n "$meta" ]] || continue
-    IFS='|' read -r c_name c_state c_health c_image c_image_id c_workdir c_service c_cfg <<<"$meta"
+  local inspect_out=""
+  inspect_out="$(docker inspect --format '{{.Id}}|{{.Name}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.Config.Image}}|{{.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}' "${all_ids[@]}" 2>/dev/null || true)"
+  [[ -n "$inspect_out" ]] || return 0
+
+  local line c_id c_name c_state c_health c_image c_image_id c_workdir c_service c_cfg
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [[ -n "$line" ]] || continue
+    IFS='|' read -r c_id c_name c_state c_health c_image c_image_id c_workdir c_service c_cfg <<<"$line"
     c_name="${c_name#/}"
     while [[ "$c_workdir" != "/" && "$c_workdir" == */ ]]; do
       c_workdir="${c_workdir%/}"
     done
 
-    # 跳过同项目下的 mysql / postgres 等数据库容器
+    # 严格按容器实际镜像校验，排除 mysql / postgres 及其他同名不相关容器
+    if ! is_upstream_ops_image "$c_image"; then
+      continue
+    fi
     if [[ -n "$c_service" && "$c_service" != "app" ]]; then
       continue
     fi
-    if [[ "$c_image" != *upstream-ops* && "$c_service" != "app" ]]; then
+
+    # 非 Compose（docker run）独立容器
+    if [[ -z "$c_workdir" ]]; then
+      local standalone_desc="${c_name} (${c_state:-unknown}, ${c_image})"
+      if (( ${#STANDALONE_CONTAINERS[@]} == 0 )) || ! array_contains "$standalone_desc" "${STANDALONE_CONTAINERS[@]}"; then
+        STANDALONE_CONTAINERS+=("$standalone_desc")
+      fi
       continue
     fi
 
-    if [[ -n "$c_workdir" && "$c_workdir" == "$target_dir" ]]; then
-      CUR_CONTAINER_ID="$cid"
-      CUR_CONTAINER_NAME="$c_name"
-      CUR_CONTAINER_STATE="${c_state:-unknown}"
-      CUR_CONTAINER_HEALTH="$c_health"
-      CUR_CONTAINER_IMAGE="$c_image"
-      CUR_CONTAINER_IMAGE_ID="$c_image_id"
-      CUR_COMPOSE_CONFIG_FILES="$c_cfg"
-      return 0
+    if [[ "$c_workdir" == "$target_dir" ]]; then
+      if [[ -z "$CUR_CONTAINER_ID" || "$c_state" == "running" ]]; then
+        CUR_CONTAINER_ID="$c_id"
+        CUR_CONTAINER_NAME="$c_name"
+        CUR_CONTAINER_STATE="${c_state:-unknown}"
+        CUR_CONTAINER_HEALTH="$c_health"
+        CUR_CONTAINER_IMAGE="$c_image"
+        CUR_CONTAINER_IMAGE_ID="$c_image_id"
+        CUR_COMPOSE_CONFIG_FILES="$c_cfg"
+      fi
+      continue
     fi
 
-    if [[ "$allow_any_dir" == "true" && -n "$c_workdir" && -d "$c_workdir" && -z "$fallback_cid" ]]; then
-      fallback_cid="$cid"
-      fallback_name="$c_name"
-      fallback_state="${c_state:-unknown}"
-      fallback_health="$c_health"
-      fallback_image="$c_image"
-      fallback_image_id="$c_image_id"
-      fallback_workdir="$c_workdir"
-      fallback_cfg="$c_cfg"
+    if [[ -d "$c_workdir" ]] && dir_is_upstream_ops_dir "$c_workdir"; then
+      if (( ${#DISCOVERED_DIRS[@]} == 0 )) || ! array_contains "$c_workdir" "${DISCOVERED_DIRS[@]}"; then
+        DISCOVERED_DIRS+=("$c_workdir")
+      fi
     fi
-  done
+  done <<<"$inspect_out"
+}
 
-  if [[ -n "$fallback_cid" ]]; then
-    INSTALL_DIR="$fallback_workdir"
-    CUR_CONTAINER_ID="$fallback_cid"
-    CUR_CONTAINER_NAME="$fallback_name"
-    CUR_CONTAINER_STATE="$fallback_state"
-    CUR_CONTAINER_HEALTH="$fallback_health"
-    CUR_CONTAINER_IMAGE="$fallback_image"
-    CUR_CONTAINER_IMAGE_ID="$fallback_image_id"
-    CUR_COMPOSE_CONFIG_FILES="$fallback_cfg"
+extract_verified_version() {
+  local body="$1"
+  local app_name="" ver=""
+  app_name="$(extract_json_string "$body" "name" || true)"
+  if [[ -n "$app_name" && "$app_name" != "upstream-ops" ]]; then
+    return 0
   fi
+  ver="$(extract_json_string "$body" "version" || true)"
+  printf '%s' "$ver"
 }
 
 probe_running_version() {
@@ -643,34 +714,25 @@ probe_running_version() {
   host="$(probe_host_for_bind "$bind_ip")"
   url="http://${host}:${port}/api/version"
   if body="$(http_get_text "$url" 5)"; then
-    ver="$(extract_json_string "$body" "version" || true)"
+    ver="$(extract_verified_version "$body" || true)"
   fi
 
   if [[ -z "$ver" && -n "$cid" ]]; then
     if body="$(docker exec "$cid" wget -qO- -T 4 http://127.0.0.1:8418/api/version 2>/dev/null || true)"; then
-      ver="$(extract_json_string "$body" "version" || true)"
+      ver="$(extract_verified_version "$body" || true)"
     fi
   fi
 
   printf '%s' "$ver"
 }
 
-detect_existing_installation() {
-  if dir_has_install "$INSTALL_DIR"; then
-    EXISTING_INSTALLED="true"
-    inspect_existing_container "$INSTALL_DIR" "false"
-  elif [[ "$DIR_EXPLICIT" != "true" ]]; then
-    inspect_existing_container "$INSTALL_DIR" "true"
-    if [[ -n "$CUR_CONTAINER_ID" ]] && dir_has_install "$INSTALL_DIR"; then
-      EXISTING_INSTALLED="true"
-    fi
-  fi
-
-  if [[ "$EXISTING_INSTALLED" != "true" ]]; then
-    return 0
-  fi
-
+load_existing_dir_metadata() {
   CUR_DB_MODE="$(infer_db_mode "$INSTALL_DIR")"
+  CUR_TAG="latest"
+  CUR_BIND_IP="0.0.0.0"
+  CUR_PORT="8418"
+  CURRENT_VERSION=""
+
   if [[ -f "$INSTALL_DIR/.env" ]]; then
     local env_tag env_bind env_port
     env_tag="$(get_env_val "$INSTALL_DIR/.env" "IMAGE_TAG" || true)"
@@ -689,6 +751,98 @@ detect_existing_installation() {
     img_ver="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$CUR_CONTAINER_IMAGE_ID" 2>/dev/null || true)"
     if is_strict_semver "$img_ver"; then
       CURRENT_VERSION="$(strip_v_prefix "$img_ver")"
+    fi
+  fi
+}
+
+print_standalone_warning() {
+  if (( ${#STANDALONE_CONTAINERS[@]} == 0 )); then
+    return 0
+  fi
+  echo ""
+  warn "检测到非 Docker Compose（docker run）方式运行的 UpstreamOps 容器:"
+  local sc
+  for sc in "${STANDALONE_CONTAINERS[@]}"; do
+    echo "  - ${sc}" >&2
+  done
+}
+
+select_multi_instance_dir() {
+  echo ""
+  echo "============================================================"
+  echo "检测到本机存在多个 UpstreamOps 部署目录"
+  echo "============================================================"
+  local i=1 d
+  for d in "${DISCOVERED_DIRS[@]}"; do
+    echo "  [${i}] ${d}"
+    i=$((i + 1))
+  done
+  echo "  [0] 退出"
+  echo "============================================================"
+
+  if [[ "$ACTION" == "check" ]]; then
+    echo "请使用 --dir <路径> 指定要检查或更新的实例，例如:"
+    echo "  curl -fsSL ${SCRIPT_URL} | bash -s -- check --dir ${DISCOVERED_DIRS[0]}"
+    echo "  curl -fsSL ${SCRIPT_URL} | bash -s -- update --dir ${DISCOVERED_DIRS[0]}"
+    exit 0
+  fi
+
+  if [[ "$ACTION" == "update" ]] || ! can_prompt; then
+    echo "错误: 检测到多个 UpstreamOps 部署目录，为避免更新错实例，请显式传入 --dir <路径>。" >&2
+    for d in "${DISCOVERED_DIRS[@]}"; do
+      echo "  curl -fsSL ${SCRIPT_URL} | bash -s -- update --dir ${d}" >&2
+    done
+    exit 1
+  fi
+
+  local choice=""
+  prompt_read "请选择要操作的实例编号 [1]: " choice
+  choice="${choice:-1}"
+  if [[ "$choice" == "0" || "$choice" == "q" || "$choice" == "Q" ]]; then
+    log "已退出，未做任何修改。"
+    exit 0
+  fi
+  if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#DISCOVERED_DIRS[@]} )); then
+    die "无效选项: $choice"
+  fi
+
+  INSTALL_DIR="${DISCOVERED_DIRS[$((choice - 1))]}"
+  scan_upstream_ops_containers "$INSTALL_DIR"
+  OTHER_COMPOSE_DIRS=()
+  if (( ${#DISCOVERED_DIRS[@]} > 0 )); then
+    OTHER_COMPOSE_DIRS=("${DISCOVERED_DIRS[@]}")
+  fi
+  EXISTING_INSTALLED="true"
+  load_existing_dir_metadata
+}
+
+detect_existing_installation() {
+  if dir_is_unrelated_compose "$INSTALL_DIR"; then
+    die "目录 ${INSTALL_DIR} 已存在非 UpstreamOps 的 docker-compose.yml，已中止操作以避免覆盖其他项目；请使用 --dir 指定专用目录。"
+  fi
+
+  scan_upstream_ops_containers "$INSTALL_DIR"
+  OTHER_COMPOSE_DIRS=()
+
+  if dir_has_install "$INSTALL_DIR"; then
+    EXISTING_INSTALLED="true"
+    if (( ${#DISCOVERED_DIRS[@]} > 0 )); then
+      OTHER_COMPOSE_DIRS=("${DISCOVERED_DIRS[@]}")
+    fi
+    load_existing_dir_metadata
+    return 0
+  fi
+
+  if [[ "$DIR_EXPLICIT" != "true" ]]; then
+    if (( ${#DISCOVERED_DIRS[@]} == 1 )); then
+      INSTALL_DIR="${DISCOVERED_DIRS[0]}"
+      scan_upstream_ops_containers "$INSTALL_DIR"
+      EXISTING_INSTALLED="true"
+      load_existing_dir_metadata
+      return 0
+    elif (( ${#DISCOVERED_DIRS[@]} > 1 )); then
+      select_multi_instance_dir
+      return 0
     fi
   fi
 }
@@ -1477,18 +1631,32 @@ if [[ "$ACTION" == "check" ]]; then
     cat <<EOF
 
 ============================================================
-未检测到本地已安装的 UpstreamOps
+未检测到 Docker Compose 方式部署的 UpstreamOps
 ============================================================
 检查目录: ${INSTALL_DIR}
 远程最新版本: ${LATEST_VERSION:-获取失败}
+EOF
+    if (( ${#STANDALONE_CONTAINERS[@]} > 0 )); then
+      echo "发现非 Compose（docker run）容器:"
+      for _sc in "${STANDALONE_CONTAINERS[@]}"; do
+        echo "  - ${_sc}"
+      done
+      echo "说明: 该脚本仅自动管理 Docker Compose 部署；如需更新 docker run 容器，请先拉取新镜像后沿用原 data 挂载与 APP_SECRET 重建。"
+    else
+      cat <<EOF
 首次部署命令:
   curl -fsSL ${SCRIPT_URL} | bash
-============================================================
 EOF
+    fi
+    echo "============================================================"
     exit 0
   fi
 
   print_detection_summary
+  if (( ${#OTHER_COMPOSE_DIRS[@]} > 0 )); then
+    log "提示: 本机还在其他目录发现 UpstreamOps 实例: ${OTHER_COMPOSE_DIRS[*]}（如需操作请显式传 --dir）。"
+  fi
+  print_standalone_warning
   if [[ "$VERSION_CMP" == "lt" || "$CUR_CONTAINER_STATE" != "running" ]]; then
     echo "一键更新命令:"
     echo "  curl -fsSL ${SCRIPT_URL} | bash -s -- update --dir ${INSTALL_DIR}"
@@ -1498,9 +1666,17 @@ fi
 
 if [[ "$ACTION" == "update" ]]; then
   if [[ "$EXISTING_INSTALLED" != "true" ]]; then
+    if (( ${#STANDALONE_CONTAINERS[@]} > 0 )); then
+      print_standalone_warning
+      die "仅检测到非 Compose（docker run）运行的容器，无法自动执行 Compose 更新；请手动 docker pull 并沿用原 data 挂载与 APP_SECRET 重建，或先迁移为 Docker Compose 部署。"
+    fi
     die "未检测到已安装的 UpstreamOps（检查目录: ${INSTALL_DIR}）。如需首次安装，请去掉 update 参数直接运行脚本。"
   fi
   print_detection_summary
+  if (( ${#OTHER_COMPOSE_DIRS[@]} > 0 )); then
+    log "提示: 本机还在其他目录发现 UpstreamOps 实例: ${OTHER_COMPOSE_DIRS[*]}（本次仅更新 ${INSTALL_DIR}）。"
+  fi
+  print_standalone_warning
   run_update_flow
   exit 0
 fi
@@ -1508,6 +1684,10 @@ fi
 # auto / install 模式
 if [[ "$EXISTING_INSTALLED" == "true" ]]; then
   print_detection_summary
+  if (( ${#OTHER_COMPOSE_DIRS[@]} > 0 )); then
+    log "提示: 本机还在其他目录发现 UpstreamOps 实例: ${OTHER_COMPOSE_DIRS[*]}（本次仅操作 ${INSTALL_DIR}）。"
+  fi
+  print_standalone_warning
   if [[ "$AUTO_YES" == "true" ]] || has_explicit_update_overrides; then
     log "已进入一键更新流程..."
     run_update_flow
@@ -1521,6 +1701,25 @@ if [[ "$EXISTING_INSTALLED" == "true" ]]; then
   log "如需非交互一键更新，请携带 update 或 -y 参数运行:"
   log "  curl -fsSL ${SCRIPT_URL} | bash -s -- update --dir ${INSTALL_DIR}"
   exit 0
+fi
+
+if (( ${#STANDALONE_CONTAINERS[@]} > 0 )); then
+  print_standalone_warning
+  warn "直接执行新的 Docker Compose 部署可能与上述容器发生端口或数据冲突。"
+  if can_prompt; then
+    STANDALONE_CONFIRM=""
+    prompt_read "是否仍要在 ${INSTALL_DIR} 继续新建 Docker Compose 部署？[y/N]: " STANDALONE_CONFIRM
+    case "${STANDALONE_CONFIRM:-N}" in
+      y|Y|yes|YES)
+        ;;
+      *)
+        log "已取消新建部署。如需迁移，建议先备份数据并停止旧的 docker run 容器。"
+        exit 0
+        ;;
+    esac
+  elif [[ "$FORCE_UPDATE" != "true" ]]; then
+    die "检测到已有 docker run 方式运行的 UpstreamOps 容器，非交互模式下已中止新建部署；请先停止/迁移旧容器，或显式传入 --force（建议同时用 --port 指定不同端口）。"
+  fi
 fi
 
 run_fresh_install_flow
