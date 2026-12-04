@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react"
+import { AlertTriangle, Loader2, SlidersHorizontal } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -19,7 +20,8 @@ import type {
   SiteOpsAnalyticsReferencePriceView,
 } from "@/lib/site-ops-types"
 
-const selectClass = "h-9 rounded-md border bg-background px-2 text-sm"
+const selectClass =
+  "h-9 rounded-md border border-input bg-background px-2.5 text-sm shadow-xs outline-none transition-colors focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
 
 export type PriceTarget = { scope: SiteOpsAnalyticsPriceScope; id: number }
 export type PricingChange =
@@ -108,15 +110,15 @@ function ForecastRulesForm({
   }
 
   return (
-    <form className="space-y-3" onSubmit={submit}>
-      <fieldset className="space-y-2 rounded-md border p-3">
-        <legend className="px-1 text-xs font-medium">后台自动同步间隔</legend>
-        <div className="flex flex-wrap gap-1">
+    <form className="space-y-3.5" onSubmit={submit}>
+      <fieldset className="space-y-2.5 rounded-xl border bg-muted/15 p-3.5">
+        <legend className="px-1 text-xs font-semibold text-foreground">后台自动同步间隔</legend>
+        <div className="flex flex-wrap gap-1.5">
           {([["1 分钟", 60], ["3 分钟", 180], ["5 分钟", 300],
             ["15 分钟", 900], ["关闭", 0]] as const).map(([label, seconds]) => {
             const selected = parseAnalyticsSyncInterval(syncValue, syncUnit) === seconds
             return (
-              <Button key={seconds} type="button" size="sm" variant={selected ? "secondary" : "outline"}
+              <Button key={seconds} type="button" size="sm" className="h-7 rounded-full px-2.5 text-xs" variant={selected ? "secondary" : "outline"}
                 aria-pressed={selected} onClick={() => { setSyncUnit("seconds"); setSyncValue(String(seconds)) }}>
                 {label}
               </Button>
@@ -133,7 +135,7 @@ function ForecastRulesForm({
           </select>
         </div>
       </fieldset>
-      <div className="grid grid-cols-2 gap-3">
+      <div className="grid grid-cols-2 gap-3 rounded-xl border bg-muted/15 p-3.5">
         <label className="grid gap-1 text-xs">
           <span className="text-muted-foreground">接近用满门槛 %</span>
           <Input
@@ -183,15 +185,16 @@ function ForecastRulesForm({
           />
         </label>
       </div>
-      <p className="text-xs text-muted-foreground">
+      <p className="text-xs leading-relaxed text-muted-foreground">
         刚开通不足 2 天固定标待观察；已过周期满 30% 才会判定用量偏低。保存后立即按新门槛重算所有订阅预测标签。
       </p>
       {error && (
-        <p role="alert" className="text-xs text-destructive">
-          {error}
-        </p>
+        <div role="alert" className="flex items-start gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+          <span>{error}</span>
+        </div>
       )}
-      <div className="flex items-center justify-between gap-2 pt-1">
+      <div className="flex items-center justify-between gap-2 border-t pt-3">
         <Button type="button" variant="outline" size="sm" onClick={resetDefaults}>
           恢复默认
         </Button>
@@ -316,24 +319,41 @@ export function AnalyticsPricingDialog({
 
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !(busy && data)) onClose() }}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>同步与预测设置</DialogTitle>
-          <DialogDescription>
-            调整订阅周期消耗预测与并发高载判定门槛，也可按需维护分组参考月收款。
-          </DialogDescription>
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+        <DialogHeader className="border-b pb-3.5">
+          <div className="flex items-start gap-2.5">
+            <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border bg-primary/10 text-primary">
+              <SlidersHorizontal className="size-4" />
+            </div>
+            <div>
+              <DialogTitle>同步与预测设置</DialogTitle>
+              <DialogDescription className="mt-0.5 text-xs">
+                调整订阅周期消耗预测与并发高载判定门槛，也可按需维护分组参考月收款。
+              </DialogDescription>
+            </div>
+          </div>
         </DialogHeader>
-        {busy && <p role="status" className="text-sm">{data ? "正在保存…" : "正在读取配置…"}</p>}
-        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        {busy && (
+          <div role="status" className="flex items-center gap-2 rounded-xl border bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
+            <Loader2 className="size-3.5 animate-spin text-primary" />
+            <span>{data ? "正在保存…" : "正在读取配置…"}</span>
+          </div>
+        )}
+        {error && (
+          <div role="alert" className="flex items-start gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
         {data && (
           <fieldset
             disabled={busy || error === "站点配置已变更，请重新打开"}
             className="min-w-0 text-sm"
           >
             <Tabs defaultValue={initial ? "price" : "rules"}>
-              <TabsList className="w-full">
-                <TabsTrigger value="rules">同步与预测</TabsTrigger>
-                <TabsTrigger value="price">参考月收款</TabsTrigger>
+              <TabsList className="w-full rounded-xl bg-muted/50 p-1">
+                <TabsTrigger value="rules" className="rounded-lg text-xs">同步与预测</TabsTrigger>
+                <TabsTrigger value="price" className="rounded-lg text-xs">参考月收款</TabsTrigger>
               </TabsList>
               <TabsContent value="rules" className="pt-2">
                 <ForecastRulesForm config={data.config} onSave={onSave} />

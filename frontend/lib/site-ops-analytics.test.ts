@@ -5,6 +5,7 @@ import type {
   SiteOpsAccountsStatusResponse,
   SiteOpsAnalyticsMeta,
   SiteOpsOverviewResponse,
+  SiteOpsUsageAuditRecord,
 } from "./site-ops-types"
 
 const {
@@ -16,8 +17,85 @@ const {
   countAbnormalAccounts,
   isAbnormalAccountStatus,
   subscriptionCacheOnly,
+  buildUsageAuditRequest,
+  filterUsageAuditRecords,
+  newUsageAuditForm,
+  nextUsageAuditRequest,
+  usageAuditUserLabel,
 }: typeof import("./site-ops-analytics") =
   await import(new URL("./site-ops-analytics.ts", import.meta.url).href)
+
+test("调用排查按上海自然日生成站点、用户和 Key 的查询", () => {
+  const now = new Date("2026-11-30T16:30:00Z")
+  const scope = { generation: 3, cred_gen: 2 }
+  const site = buildUsageAuditRequest(scope, newUsageAuditForm(), now)
+  assert.ok("request" in site)
+  assert.equal(site.request.start_date, "2026-12-01")
+  assert.equal(site.request.end_date, "2026-12-01")
+  assert.equal(site.request.user_id, undefined)
+
+  const key = buildUsageAuditRequest(scope, {
+    ...newUsageAuditForm({ userId: 7, apiKeyId: 53 }),
+    model: " 模型 ",
+    groupId: "2",
+    billingType: "0",
+  }, now)
+  assert.ok("request" in key)
+  assert.equal(key.request.start_date, "2026-11-25")
+  assert.equal(key.request.end_date, "2026-12-01")
+  assert.equal(key.request.user_id, 7)
+  assert.equal(key.request.api_key_id, 53)
+  assert.equal(key.request.group_id, 2)
+  assert.equal(key.request.billing_type, 0)
+  assert.equal(key.request.model, "模型")
+
+  const overLimit = buildUsageAuditRequest(scope, {
+    ...newUsageAuditForm(),
+    preset: "custom",
+    startDate: "2026-12-01",
+    endDate: "2026-12-08",
+  }, now)
+  assert.ok("error" in overLimit)
+  const missingUser = buildUsageAuditRequest(scope, { ...newUsageAuditForm({ apiKeyId: 3 }), mode: "user" }, now)
+  assert.ok("error" in missingUser)
+})
+
+test("全站反查完整 UA 与续扫使用确定的匹配值和日期", () => {
+  const ua = "Codex_CLI/2.4 Bearer 测试 " + "长".repeat(800)
+  const site = newUsageAuditForm({ lookup: { kind: "ua", value: ua } })
+  const built = buildUsageAuditRequest({ generation: 1, cred_gen: 1 }, site, new Date("2026-12-02T16:01:00Z"))
+  assert.ok("request" in built)
+  assert.equal(built.request.ua_exact, ua)
+  assert.equal(built.request.ua, undefined)
+  assert.equal(built.request.user_id, undefined)
+  const sample = { start_date: "2026-12-03", end_date: "2026-12-03" }
+  assert.deepEqual(nextUsageAuditRequest(built.request, { ...sample, has_more: true, next_page: 4 }), {
+    ...built.request, ...sample, page: 4,
+  })
+  assert.equal(nextUsageAuditRequest(built.request, { ...sample, has_more: false, next_page: null }), undefined)
+  assert.equal(newUsageAuditForm({ lookup: { kind: "ip", value: "2001:db8::1" } }).ip, "2001:db8::1")
+})
+
+test("本地筛选只返回已展示明细中的精确匹配", () => {
+  const displayed = [
+    { id: 1, ip_address: "192.0.2.1, 192.0.2.2", user_agent: "Codex_CLI/2.0", client_family: "codex_cli" },
+    { id: 2, ip_address: "192.0.2.1", user_agent: "codex_cli/2.0", client_family: "codex_cli" },
+    { id: 3, ip_address: "192.0.2.2", user_agent: "curl/8.0", client_family: "curl" },
+  ] as SiteOpsUsageAuditRecord[]
+  assert.deepEqual(filterUsageAuditRecords(displayed, { kind: "ua", value: "Codex_CLI/2.0" }), [displayed[0]])
+  assert.deepEqual(filterUsageAuditRecords(displayed, { kind: "ip", value: "192.0.2.1" }), [displayed[1]])
+  assert.deepEqual(filterUsageAuditRecords(displayed, {
+    kind: "ip", value: "192.0.2.1, 192.0.2.2", ambiguous: true,
+  }), [displayed[0]])
+  assert.deepEqual(filterUsageAuditRecords(displayed, { kind: "client_family", value: "codex_cli" }), displayed.slice(0, 2))
+  assert.equal(filterUsageAuditRecords(displayed), displayed)
+})
+
+test("排查用户名优先使用已有完整邮箱", () => {
+  assert.equal(usageAuditUserLabel(10, { email: "customer@portal.example.com", email_masked: "c***r@portal.example.com" }), "customer@portal.example.com")
+  assert.equal(usageAuditUserLabel(10, { email: "", email_masked: "c***r@portal.example.com" }), "c***r@portal.example.com")
+  assert.equal(usageAuditUserLabel(10), "U#10")
+})
 
 test("snapshot timestamps use the actual upstream observation", () => {
   const server = Date.UTC(2025, 0, 1)

@@ -21,7 +21,7 @@ import type {
 } from "@/lib/site-ops-types"
 
 export const selectClass =
-  "h-8 rounded-md border border-input bg-background px-2.5 text-xs outline-none focus-visible:border-ring"
+  "h-8 rounded-md border border-input bg-background px-2.5 text-xs shadow-xs outline-none transition-colors focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
 
 export function PageControls<T>({
   page,
@@ -308,10 +308,10 @@ export function AnalyticsSubscriptionsTable({
   }
 
   return (
-    <section className="space-y-3">
+    <section className="space-y-3.5">
       {/* 共享筛选条 */}
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-card px-3 py-2">
-        <div className="flex flex-wrap gap-1">
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-3 shadow-xs">
+        <div className="inline-flex flex-wrap gap-0.5 rounded-lg border bg-muted/50 p-0.5">
           {(
             [
               ["active", "生效中"],
@@ -319,16 +319,19 @@ export function AnalyticsSubscriptionsTable({
               ["all", "全部"],
             ] as const
           ).map(([val, label]) => (
-            <Button
+            <button
               key={val}
-              size="sm"
-              variant={status === val ? "secondary" : "outline"}
-              className="h-7 rounded-full px-2.5 text-xs"
+              type="button"
               disabled={disabled}
               onClick={() => onStatus(val)}
+              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
+                status === val
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
             >
               {label}
-            </Button>
+            </button>
           ))}
         </div>
 
@@ -368,84 +371,86 @@ export function AnalyticsSubscriptionsTable({
       </div>
 
       {/* 上方图表：周期消耗与可用总量对比 */}
-      <div className="space-y-2.5 rounded-lg border bg-card p-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold">周期消耗与可用总量对比</h3>
+      <div className="overflow-hidden rounded-xl border bg-card shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/25 px-4 py-3">
+          <h3 className="text-sm font-semibold tracking-tight">周期消耗与可用总量对比</h3>
           <span className="text-xs text-muted-foreground">
             竖线表示当前已过时间比例，对比柱条看清用快还是用慢
           </span>
         </div>
-        {filtered.length === 0 ? (
-          <p className="rounded-md border border-dashed py-6 text-center text-xs text-muted-foreground">
-            当前筛选条件下无匹配订阅
-          </p>
-        ) : (
-          <div className="space-y-2">
-            {filtered.map((row) => (
-              <div
-                key={row.subscription_id}
-                onMouseEnter={() => setHoverSubId(row.subscription_id)}
-                onMouseLeave={() => setHoverSubId(null)}
-              >
-                <SubscriptionPaceBar
-                  row={row}
-                  highlighted={hoverSubId === row.subscription_id}
-                />
-              </div>
-            ))}
+        <div className="space-y-2.5 p-4">
+          {filtered.length === 0 ? (
+            <p className="rounded-lg border border-dashed bg-muted/15 py-8 text-center text-xs text-muted-foreground">
+              当前筛选条件下无匹配订阅
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {filtered.map((row) => (
+                <div
+                  key={row.subscription_id}
+                  onMouseEnter={() => setHoverSubId(row.subscription_id)}
+                  onMouseLeave={() => setHoverSubId(null)}
+                >
+                  <SubscriptionPaceBar
+                    row={row}
+                    highlighted={hoverSubId === row.subscription_id}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-4 border-t pt-2.5 text-[11px] text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="size-2 rounded-full bg-emerald-500" />
+              深色 本期已用
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="size-2 rounded-full bg-emerald-500/35" />
+              浅色 期末预计
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-2.5 w-0.5 rounded-full bg-foreground/75" />
+              当前时间进度
+            </span>
           </div>
-        )}
-        <div className="flex flex-wrap items-center gap-4 pt-1 text-[11px] text-muted-foreground">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="size-2 rounded-full bg-emerald-500" />
-            深色 本期已用
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="size-2 rounded-full bg-emerald-500/35" />
-            浅色 期末预计
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block h-2.5 w-0.5 rounded-full bg-foreground/75" />
-            当前时间进度
-          </span>
         </div>
       </div>
 
       {/* 下方常驻全量订阅周期明细表 */}
-      <div className="rounded-lg border bg-card">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2.5">
-          <h3 className="text-sm font-semibold">订阅周期明细</h3>
+      <div className="overflow-hidden rounded-xl border bg-card shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/25 px-4 py-3">
+          <h3 className="text-sm font-semibold tracking-tight">订阅周期明细</h3>
           <span className="text-xs text-muted-foreground">
             点列头可按剩余天数、已用比例或预计占比排序
           </span>
         </div>
         <Table>
           <TableHeader>
-            <TableRow>
-              <TableHead>订阅与客户</TableHead>
+            <TableRow className="bg-muted/30">
+              <TableHead className="text-[11px]">订阅与客户</TableHead>
               <TableHead
-                className="cursor-pointer text-right select-none"
+                className="cursor-pointer text-right text-[11px] select-none"
                 onClick={() => toggleSort("days_left")}
               >
                 周期进度
                 <SortIcon k="days_left" />
               </TableHead>
-              <TableHead className="text-right">日 / 周限额</TableHead>
+              <TableHead className="text-right text-[11px]">日 / 周限额</TableHead>
               <TableHead
-                className="cursor-pointer text-right select-none"
+                className="cursor-pointer text-right text-[11px] select-none"
                 onClick={() => toggleSort("used_pct")}
               >
                 本期已用 / 总量
                 <SortIcon k="used_pct" />
               </TableHead>
               <TableHead
-                className="cursor-pointer text-right select-none"
+                className="cursor-pointer text-right text-[11px] select-none"
                 onClick={() => toggleSort("proj_pct")}
               >
                 日均与期末预计
                 <SortIcon k="proj_pct" />
               </TableHead>
-              <TableHead>预测结论</TableHead>
+              <TableHead className="text-[11px]">预测结论</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>

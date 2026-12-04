@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
+  Activity,
   Check,
   Copy,
   Eye,
+  FileSearch,
   Hash,
+  KeyRound,
+  Loader2,
   RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   UserCheck,
 } from "lucide-react"
@@ -413,16 +418,19 @@ export function RiskControlPanel({
   return (
     <div className="space-y-4">
       {!instance.enabled && (
-        <div role="alert" className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-300">
+        <div role="alert" className="flex items-center gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
           <ShieldAlert className="size-4 shrink-0" />
           <span>当前站点实例已禁用，请先在上方实例栏编辑启用后再执行风控中心读写操作。</span>
         </div>
       )}
 
       {statusError && (
-        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-          <span>{statusError}</span>
-          <Button size="sm" variant="outline" onClick={() => { void loadStatus() }} disabled={statusLoading}>
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-destructive/35 bg-destructive/10 px-4 py-3 text-xs text-destructive dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-300">
+          <span className="inline-flex items-center gap-2">
+            <ShieldAlert className="size-4 shrink-0" />
+            {statusError}
+          </span>
+          <Button size="sm" variant="outline" className="h-7 bg-background/80 text-xs text-foreground" onClick={() => { void loadStatus() }} disabled={statusLoading}>
             重试
           </Button>
         </div>
@@ -430,21 +438,27 @@ export function RiskControlPanel({
 
       {/* 1. 运行态概览卡片 */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <Card>
-          <CardHeader className="pb-2 pt-4">
+        <Card className="gap-0 rounded-xl shadow-xs transition-colors hover:border-border/80">
+          <CardHeader className="px-4 pt-3.5 pb-1.5">
             <CardTitle className="flex items-center justify-between text-xs font-medium text-muted-foreground">
               <span>风控运行模式</span>
-              <ShieldCheck className="size-4 text-muted-foreground" />
+              <span className="flex size-7 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                <ShieldCheck className="size-3.5" />
+              </span>
             </CardTitle>
           </CardHeader>
-          <CardContent className="space-y-1.5 pb-4">
+          <CardContent className="space-y-1.5 px-4 pb-3.5">
             {statusData ? (
               <>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {modeBadge(statusData)}
-                  {statusData.engine && <Badge variant="outline">{statusData.engine}</Badge>}
+                  {statusData.engine && (
+                    <Badge variant="outline" className="font-mono text-[11px]">
+                      {statusData.engine}
+                    </Badge>
+                  )}
                 </div>
-                <p className="text-xs text-muted-foreground tabular-nums">
+                <p className="text-[11px] text-muted-foreground tabular-nums">
                   工作协程：{statusData.active_workers} 活跃 / {statusData.worker_count} 配额（上限 {statusData.max_workers}）
                 </p>
               </>
@@ -454,20 +468,45 @@ export function RiskControlPanel({
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader className="pb-2 pt-4">
-            <CardTitle className="text-xs font-medium text-muted-foreground">异步审计队列</CardTitle>
+        <Card className="gap-0 rounded-xl shadow-xs transition-colors hover:border-border/80">
+          <CardHeader className="px-4 pt-3.5 pb-1.5">
+            <CardTitle className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+              <span>异步审计队列</span>
+              <span
+                className={`flex size-7 items-center justify-center rounded-lg ${
+                  (statusData?.queue_usage_percent ?? 0) >= 80
+                    ? "bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                    : "bg-primary/10 text-primary"
+                }`}
+              >
+                <Activity className="size-3.5" />
+              </span>
+            </CardTitle>
           </CardHeader>
-          <CardContent className="space-y-1 pb-4">
+          <CardContent className="space-y-1.5 px-4 pb-3.5">
             {statusData ? (
               <>
-                <div className="text-lg font-semibold tabular-nums">
-                  {statusData.queue_length} / {statusData.queue_size}{" "}
+                <div className="text-xl font-semibold tracking-tight tabular-nums">
+                  {statusData.queue_length}{" "}
                   <span className="text-xs font-normal text-muted-foreground">
-                    ({decimal(statusData.queue_usage_percent, 1)}%)
+                    / {statusData.queue_size} ({decimal(statusData.queue_usage_percent, 1)}%)
                   </span>
                 </div>
-                <p className="text-xs text-muted-foreground tabular-nums">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      statusData.queue_usage_percent >= 85
+                        ? "bg-destructive"
+                        : statusData.queue_usage_percent >= 60
+                          ? "bg-amber-500"
+                          : "bg-primary"
+                    }`}
+                    style={{
+                      width: `${Math.min(100, Math.max(statusData.queue_usage_percent > 0 ? 3 : 0, statusData.queue_usage_percent))}%`,
+                    }}
+                  />
+                </div>
+                <p className="text-[11px] text-muted-foreground tabular-nums">
                   已处理 {statusData.processed} · 丢弃 {statusData.dropped} · 异常 {statusData.errors}
                 </p>
               </>
@@ -477,17 +516,25 @@ export function RiskControlPanel({
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader className="pb-2 pt-4">
-            <CardTitle className="text-xs font-medium text-muted-foreground">前置阻断与审计 Key 池</CardTitle>
+        <Card className="gap-0 rounded-xl shadow-xs transition-colors hover:border-border/80">
+          <CardHeader className="px-4 pt-3.5 pb-1.5">
+            <CardTitle className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+              <span>前置阻断与审计 Key 池</span>
+              <span className="flex size-7 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                <KeyRound className="size-3.5" />
+              </span>
+            </CardTitle>
           </CardHeader>
-          <CardContent className="space-y-1 pb-4">
+          <CardContent className="space-y-1.5 px-4 pb-3.5">
             {statusData ? (
               <>
-                <div className="text-lg font-semibold tabular-nums">
-                  拦截 {statusData.pre_block_blocked} / {statusData.pre_block_checked}
+                <div className="text-xl font-semibold tracking-tight tabular-nums">
+                  拦截 {statusData.pre_block_blocked}{" "}
+                  <span className="text-xs font-normal text-muted-foreground">
+                    / {statusData.pre_block_checked}
+                  </span>
                 </div>
-                <p className="text-xs text-muted-foreground tabular-nums">
+                <p className="text-[11px] text-muted-foreground tabular-nums">
                   均值 {formatDurationMS(statusData.pre_block_avg_latency_ms)} · 可用 Key {statusData.pre_block_api_key_available_count}
                 </p>
               </>
@@ -497,15 +544,28 @@ export function RiskControlPanel({
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader className="pb-2 pt-4">
-            <CardTitle className="text-xs font-medium text-muted-foreground">已标记拦截哈希库</CardTitle>
+        <Card className="gap-0 rounded-xl shadow-xs transition-colors hover:border-border/80">
+          <CardHeader className="px-4 pt-3.5 pb-1.5">
+            <CardTitle className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+              <span>已标记拦截哈希库</span>
+              <span
+                className={`flex size-7 items-center justify-center rounded-lg ${
+                  (statusData?.flagged_hash_count ?? 0) > 0
+                    ? "bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                    : "bg-muted text-muted-foreground"
+                }`}
+              >
+                <Hash className="size-3.5" />
+              </span>
+            </CardTitle>
           </CardHeader>
-          <CardContent className="space-y-1 pb-4">
+          <CardContent className="space-y-1.5 px-4 pb-3.5">
             {statusData ? (
               <>
-                <div className="text-lg font-semibold tabular-nums">{statusData.flagged_hash_count} 条</div>
-                <p className="text-xs text-muted-foreground">
+                <div className="text-xl font-semibold tracking-tight tabular-nums">
+                  {statusData.flagged_hash_count} 条
+                </div>
+                <p className="text-[11px] text-muted-foreground tabular-nums">
                   {statusData.last_cleanup_at
                     ? `上次清理：${fullDateTime(statusData.last_cleanup_at)}`
                     : `放行 ${statusData.pre_block_allowed} · 前置异常 ${statusData.pre_block_errors}`}
@@ -519,8 +579,8 @@ export function RiskControlPanel({
       </div>
 
       {/* 2. 在线快捷处置工具栏 */}
-      <Card>
-        <CardContent className="flex flex-wrap items-center gap-3 py-3">
+      <Card className="gap-0 rounded-xl shadow-xs">
+        <CardContent className="flex flex-wrap items-center gap-3 px-4 py-3">
           <div className="flex flex-wrap items-center gap-1.5">
             <Input
               className="h-8 w-36 text-xs"
@@ -532,7 +592,7 @@ export function RiskControlPanel({
             <Button
               size="sm"
               variant="outline"
-              className="h-8 text-xs"
+              className="h-8 gap-1.5 text-xs"
               disabled={!instance.enabled || acting || !parsedManualUser}
               onClick={() => {
                 if (parsedManualUser) void executeUnban(parsedManualUser)
@@ -554,7 +614,7 @@ export function RiskControlPanel({
             <Button
               size="sm"
               variant="outline"
-              className="h-8 text-xs"
+              className="h-8 gap-1.5 text-xs"
               disabled={!instance.enabled || acting || !manualHash.trim()}
               onClick={() => { void executeDeleteHash(manualHash) }}
             >
@@ -567,7 +627,7 @@ export function RiskControlPanel({
             <Button
               size="sm"
               variant="destructive"
-              className="h-8 text-xs"
+              className="h-8 gap-1.5 text-xs"
               disabled={!instance.enabled || acting}
               onClick={() => { void executeClearAllHashes() }}
             >
@@ -577,7 +637,7 @@ export function RiskControlPanel({
             <Button
               size="sm"
               variant="outline"
-              className="h-8 text-xs"
+              className="h-8 gap-1.5 text-xs"
               disabled={!instance.enabled || statusLoading || logsLoading}
               onClick={() => {
                 void loadStatus()
@@ -593,16 +653,22 @@ export function RiskControlPanel({
       </Card>
 
       {/* 3. 二级页签：审计日志与解封 / 策略配置与 Key 测试 */}
-      <Tabs value={subTab} onValueChange={(v) => switchSubTab(v as "logs" | "config")} className="space-y-3">
-        <TabsList>
-          <TabsTrigger value="logs">审计日志与在线解封</TabsTrigger>
-          <TabsTrigger value="config">策略配置与 Key 试测</TabsTrigger>
+      <Tabs value={subTab} onValueChange={(v) => switchSubTab(v as "logs" | "config")} className="space-y-3.5">
+        <TabsList className="h-auto w-fit flex-wrap justify-start gap-1 rounded-xl border bg-muted/40 p-1">
+          <TabsTrigger value="logs" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+            <FileSearch className="size-3.5" />
+            审计日志与在线解封
+          </TabsTrigger>
+          <TabsTrigger value="config" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+            <SlidersHorizontal className="size-3.5" />
+            策略配置与 Key 试测
+          </TabsTrigger>
         </TabsList>
 
-        <TabsContent value="logs" className="mt-0 space-y-3">
+        <TabsContent value="logs" className="mt-0 space-y-3.5">
           {/* 筛选栏 */}
-          <Card>
-            <CardContent className="flex flex-wrap items-end gap-2 py-3">
+          <Card className="gap-0 rounded-xl shadow-xs">
+            <CardContent className="flex flex-wrap items-end gap-2.5 px-4 py-3.5">
               <label className="grid gap-1 text-xs">
                 <span className="text-muted-foreground">结果</span>
                 <select
@@ -680,7 +746,7 @@ export function RiskControlPanel({
               </label>
 
               <div className="flex items-center gap-1.5">
-                <Button size="sm" className="h-9 text-xs" disabled={!instance.enabled || logsLoading} onClick={applySearch}>
+                <Button size="sm" className="h-9 gap-1.5 text-xs" disabled={!instance.enabled || logsLoading} onClick={applySearch}>
                   <Search className="size-3.5" />
                   查询
                 </Button>
@@ -691,38 +757,46 @@ export function RiskControlPanel({
             </CardContent>
           </Card>
 
-          {logsError && <p role="alert" className="text-sm text-destructive">{logsError}</p>}
+          {logsError && (
+            <div role="alert" className="flex items-center gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-300">
+              <ShieldAlert className="size-4 shrink-0" />
+              <span>{logsError}</span>
+            </div>
+          )}
 
-          <Card>
+          <Card className="gap-0 overflow-hidden rounded-xl shadow-xs">
             <CardContent className="p-0">
               <Table>
                 <TableHeader>
-                  <TableRow>
-                    <TableHead>时间</TableHead>
-                    <TableHead>用户与状态</TableHead>
-                    <TableHead>端点 / 模型 / 分组</TableHead>
-                    <TableHead>判定结论</TableHead>
-                    <TableHead>最高风险 / 关键词</TableHead>
-                    <TableHead>内容摘录</TableHead>
-                    <TableHead className="text-right">操作</TableHead>
+                  <TableRow className="bg-muted/30">
+                    <TableHead className="text-[11px]">时间</TableHead>
+                    <TableHead className="text-[11px]">用户与状态</TableHead>
+                    <TableHead className="text-[11px]">端点 / 模型 / 分组</TableHead>
+                    <TableHead className="text-[11px]">判定结论</TableHead>
+                    <TableHead className="text-[11px]">最高风险 / 关键词</TableHead>
+                    <TableHead className="text-[11px]">内容摘录</TableHead>
+                    <TableHead className="text-right text-[11px]">操作</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {logsLoading && !logsData ? (
                     <TableRow>
-                      <TableCell colSpan={7} className="h-24 text-center text-sm text-muted-foreground">
-                        正在加载风控审计日志…
+                      <TableCell colSpan={7} className="h-24 text-center text-xs text-muted-foreground">
+                        <span className="inline-flex items-center gap-2">
+                          <Loader2 className="size-4 animate-spin text-primary" />
+                          正在加载风控审计日志…
+                        </span>
                       </TableCell>
                     </TableRow>
                   ) : !logsData || logsData.items.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={7} className="h-24 text-center text-sm text-muted-foreground">
+                      <TableCell colSpan={7} className="h-24 text-center text-xs text-muted-foreground">
                         当前筛选条件下暂无风控审计日志。
                       </TableCell>
                     </TableRow>
                   ) : (
                     logsData.items.map((row) => (
-                      <TableRow key={row.id}>
+                      <TableRow key={row.id} className="hover:bg-muted/35">
                         <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
                           {fullDateTime(row.created_at)}
                         </TableCell>
@@ -885,25 +959,32 @@ export function RiskControlPanel({
       {/* 日志详情 Dialog */}
       <Dialog open={detailRow !== null} onOpenChange={(open) => { if (!open) setDetailRow(null) }}>
         <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>审计日志详情 #{detailRow?.id}</DialogTitle>
-            <DialogDescription>
-              请求 ID：{detailRow?.request_id || "—"} · {fullDateTime(detailRow?.created_at)}
-            </DialogDescription>
+          <DialogHeader className="border-b pb-3.5">
+            <div className="flex items-start gap-2.5">
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border bg-primary/10 text-primary">
+                <FileSearch className="size-4" />
+              </div>
+              <div>
+                <DialogTitle>审计日志详情 #{detailRow?.id}</DialogTitle>
+                <DialogDescription className="mt-0.5 font-mono text-xs">
+                  请求 ID：{detailRow?.request_id || "—"} · {fullDateTime(detailRow?.created_at)}
+                </DialogDescription>
+              </div>
+            </div>
           </DialogHeader>
           {detailRow && (
             <div className="space-y-4 text-xs">
-              <div className="grid gap-2 rounded-md border bg-muted/20 p-3 sm:grid-cols-2">
-                <div>用户：{detailRow.user_email || "—"} {detailRow.user_id ? `(#${detailRow.user_id})` : ""}</div>
-                <div>API Key：{detailRow.api_key_name || (detailRow.api_key_id ? `#${detailRow.api_key_id}` : "—")}</div>
-                <div>分组：{detailRow.group_name || (detailRow.group_id ? `#${detailRow.group_id}` : "—")}</div>
-                <div>端点 / 模型：{detailRow.endpoint || "—"} · {detailRow.model || "—"}</div>
-                <div>上游延迟：{formatDurationMS(detailRow.upstream_latency_ms)} · 队列延迟：{formatDurationMS(detailRow.queue_delay_ms)}</div>
-                <div>违规次数：{detailRow.violation_count} · 邮件告警：{detailRow.email_sent ? "已发送" : "未发送"}</div>
+              <div className="grid gap-2 rounded-xl border bg-muted/20 p-3.5 sm:grid-cols-2">
+                <div><span className="text-muted-foreground">用户：</span>{detailRow.user_email || "—"} {detailRow.user_id ? `(#${detailRow.user_id})` : ""}</div>
+                <div><span className="text-muted-foreground">API Key：</span>{detailRow.api_key_name || (detailRow.api_key_id ? `#${detailRow.api_key_id}` : "—")}</div>
+                <div><span className="text-muted-foreground">分组：</span>{detailRow.group_name || (detailRow.group_id ? `#${detailRow.group_id}` : "—")}</div>
+                <div><span className="text-muted-foreground">端点 / 模型：</span><span className="font-mono">{detailRow.endpoint || "—"}</span> · {detailRow.model || "—"}</div>
+                <div><span className="text-muted-foreground">上游延迟：</span>{formatDurationMS(detailRow.upstream_latency_ms)} · 队列延迟：{formatDurationMS(detailRow.queue_delay_ms)}</div>
+                <div><span className="text-muted-foreground">违规次数：</span>{detailRow.violation_count} · 邮件告警：{detailRow.email_sent ? "已发送" : "未发送"}</div>
               </div>
 
               {detailRow.input_hash && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card p-3">
                   <div className="min-w-0 flex-1">
                     <span className="text-muted-foreground">输入哈希：</span>
                     <code className="break-all font-mono">{detailRow.input_hash}</code>
@@ -927,8 +1008,8 @@ export function RiskControlPanel({
               )}
 
               <div>
-                <p className="mb-1 font-medium text-muted-foreground">输入摘录</p>
-                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-3 font-mono text-xs">
+                <p className="mb-1.5 font-medium text-muted-foreground">输入摘录</p>
+                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-xl border bg-muted/25 p-3.5 font-mono text-xs leading-relaxed">
                   {detailRow.input_excerpt || "（无内容摘录）"}
                 </pre>
               </div>
@@ -936,7 +1017,7 @@ export function RiskControlPanel({
               {detailRow.error && (
                 <div>
                   <p className="mb-1 font-medium text-destructive">上游审计错误</p>
-                  <p className="break-all rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-destructive">
+                  <p className="break-all rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-destructive">
                     {detailRow.error}
                   </p>
                 </div>
@@ -952,7 +1033,7 @@ export function RiskControlPanel({
                         const th = detailRow.threshold_snapshot?.[cat]
                         const hit = th !== undefined && score >= th
                         return (
-                          <div key={cat} className={`rounded border px-2 py-1 tabular-nums ${hit ? "border-destructive/50 bg-destructive/10 text-destructive" : "text-muted-foreground"}`}>
+                          <div key={cat} className={`rounded-lg border px-2.5 py-1.5 tabular-nums ${hit ? "border-destructive/50 bg-destructive/10 text-destructive" : "bg-muted/20 text-muted-foreground"}`}>
                             <div className="truncate font-medium">{cat}</div>
                             <div>{decimal(score, 4)} {th !== undefined ? `/ 阈值 ${decimal(th, 2)}` : ""}</div>
                           </div>
@@ -963,7 +1044,7 @@ export function RiskControlPanel({
               )}
 
               {canUnbanLogRow(detailRow) && detailRow.user_id && (
-                <div className="flex justify-end">
+                <div className="flex justify-end border-t pt-3">
                   <Button
                     size="sm"
                     disabled={!instance.enabled || acting || unbanningUserId === detailRow.user_id}

@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
-import { Clock3, RefreshCw, SlidersHorizontal } from "lucide-react"
+import {
+  AlertTriangle,
+  BarChart3,
+  CalendarClock,
+  Clock3,
+  Loader2,
+  Radar,
+  RefreshCw,
+  SlidersHorizontal,
+  Users,
+} from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -9,7 +19,9 @@ import {
   analyticsSyncIntervalLabel,
   defaultAnalyticsSyncSeconds,
   subscriptionCacheOnly,
+  usageAuditUserLabel,
   type AnalyticsReadMode as ReadMode,
+  type UsageAuditSeed,
 } from "@/lib/site-ops-analytics"
 import type { ApiError } from "@/lib/api"
 import {
@@ -37,6 +49,7 @@ import type {
   SiteOpsAnalyticsSubscriptionDetailResponse,
   SiteOpsAnalyticsSubscriptionsResponse,
   SiteOpsAnalyticsSubscriptionStatus,
+  SiteOpsAnalyticsUserRow,
   SiteOpsAnalyticsUsersResponse,
   SiteOpsAnalyticsUserDetailResponse,
   SiteOpsInstanceView,
@@ -50,10 +63,12 @@ import {
   type PricingChange,
 } from "./analytics-pricing-dialog"
 import { AnalyticsSubscriptionsTable } from "./analytics-subscriptions-table"
+import { AnalyticsUsageAudit } from "./analytics-usage-audit"
 import { AnalyticsUsersTable } from "./analytics-users-table"
 import { FieldQualityBadge } from "./quality-badge"
 
-type View = "users" | "subscriptions" | "market"
+type View = "users" | "subscriptions" | "market" | "usage"
+type UsageEntry = { serial: number; seed: UsageAuditSeed; queue?: number[] }
 type DetailTarget = { kind: "user" | "subscription"; id: number; page: number }
 type Result = SiteOpsAnalyticsMeta | SiteOpsAnalyticsPricingResponse
 type Entry<T> = { data?: T; busy?: boolean; error?: string }
@@ -174,22 +189,32 @@ function ReadState({
   retry: () => void
   disabled: boolean
 }) {
-  if (entry?.busy && !entry.data) return <p role="status" className="text-xs text-muted-foreground">正在读取…</p>
+  if (entry?.busy && !entry.data) {
+    return (
+      <div role="status" className="flex items-center gap-2 rounded-xl border bg-card px-3.5 py-2.5 text-xs text-muted-foreground shadow-xs">
+        <Loader2 className="size-3.5 animate-spin text-primary" />
+        <span>正在读取…</span>
+      </div>
+    )
+  }
   if (entry?.error) {
     return (
-      <p role="status" className="flex items-center gap-2 text-xs text-destructive">
-        {entry.error}
-        <Button size="sm" variant="outline" className="h-7 text-xs" disabled={disabled} onClick={retry}>
+      <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
+        <span className="inline-flex items-center gap-1.5">
+          <AlertTriangle className="size-3.5 shrink-0" />
+          {entry.error}
+        </span>
+        <Button size="sm" variant="outline" className="h-7 bg-background/80 text-xs" disabled={disabled} onClick={retry}>
           重新读取
         </Button>
-      </p>
+      </div>
     )
   }
   const degraded = Object.entries(entry?.data?.domains ?? {}).filter(
     ([, m]) => m.quality !== "trusted",
   )
   return degraded.length ? (
-    <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3.5 py-2 text-xs text-muted-foreground">
       {degraded.map(([key, m]) => (
         <span key={key} className="inline-flex items-center gap-1">
           {domainLabels[key] ?? key}
@@ -211,9 +236,15 @@ export function AnalyticsPanel(props: Props) {
   const [scopeError, setScopeError] = useState("")
   if (scopeError) {
     return (
-      <div role="alert" className="flex items-center gap-3 rounded-lg border p-4 text-sm">
-        {scopeError}
-        <Button size="sm" variant="outline" onClick={() => setScopeError("")}>
+      <div
+        role="alert"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/35 bg-destructive/10 px-4 py-3 text-xs text-destructive dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-300"
+      >
+        <span className="inline-flex items-center gap-2 font-medium">
+          <AlertTriangle className="size-4 shrink-0" />
+          {scopeError}
+        </span>
+        <Button size="sm" variant="outline" className="h-8 bg-background/80 text-xs text-foreground" onClick={() => setScopeError("")}>
           重新打开
         </Button>
       </div>
@@ -240,6 +271,7 @@ function AnalyticsSession({
   const [range, setRange] = useState<SiteOpsAnalyticsRange>("30d")
   const [dialog, setDialog] = useState<{ target?: PriceTarget }>()
   const [detailTarget, setDetailTarget] = useState<DetailTarget>()
+  const [usageEntry, setUsageEntry] = useState<UsageEntry>()
   const [latestConfig, setLatestConfig] = useState<SiteOpsAnalyticsConfig>()
   const [observedBackoff, setObservedBackoff] = useState(0)
   const [now, setNow] = useState(Date.now)
@@ -309,6 +341,20 @@ function AnalyticsSession({
   const price = pricing.entries.pricing
   const detail = detailTarget && details.entries[`${detailTarget.kind}:${detailTarget.id}`]
   const repricing = useRef(new Set<string>())
+
+  const auditUsers = new Map<number, SiteOpsAnalyticsUserRow>()
+  if (view === "usage" || detailTarget?.kind === "user") {
+    for (const entry of Object.values(users.entries)) {
+      for (const user of entry.data?.users.items ?? []) {
+        if (user.email || !auditUsers.has(user.user_id)) auditUsers.set(user.user_id, user)
+      }
+    }
+    if (detail?.data && "user" in detail.data) {
+      const user = detail.data.user
+      if (user.email || !auditUsers.has(user.user_id)) auditUsers.set(user.user_id, user)
+    }
+  }
+  const auditUserLabel = (id: number) => usageAuditUserLabel(id, auditUsers.get(id))
 
   function readUsers(q = userQuery, mode: ReadMode = "select") {
     if (mode !== "snapshot") setUserQuery(q)
@@ -399,10 +445,22 @@ function AnalyticsSession({
     if (view === "users") users.stop()
     if (view === "subscriptions") subscriptions.stop()
     if (view === "market") market.stop()
+    if (view === "usage") setUsageEntry(undefined)
     setView(next)
     if (next === "users") readUsers(userQuery, "select")
     if (next === "subscriptions") readSubscriptions(subQuery, "select")
     if (next === "market") readMarket(range, "select")
+  }
+
+  function openUsage(seed: UsageAuditSeed, queue?: number[]) {
+    setUsageEntry((previous) => ({ serial: (previous?.serial ?? 0) + 1, seed, queue }))
+    closeDetail()
+    switchView("usage")
+  }
+
+  function closeDetail() {
+    details.stop(true)
+    setDetailTarget(undefined)
   }
 
   function refreshView() {
@@ -457,7 +515,7 @@ function AnalyticsSession({
     if (view === "market" && (m?.data || m?.busy)) readMarket(range, "reprice")
   }
 
-  const visible = view === "users" ? u : view === "subscriptions" ? s : m
+  const visible = view === "users" ? u : view === "subscriptions" ? s : view === "market" ? m : undefined
   const activeConfig = latestConfig ?? visible?.data?.analytics_config ??
     u?.data?.analytics_config ?? s?.data?.analytics_config ?? m?.data?.analytics_config
   const syncSeconds = activeConfig?.sync_interval_seconds ?? defaultAnalyticsSyncSeconds
@@ -524,36 +582,73 @@ function AnalyticsSession({
   const usersAt = analyticsObservedAt(u?.data, ["users", "users_usage"])
   const subsAt = analyticsObservedAt(s?.data ?? u?.data ?? m?.data, ["subscriptions"])
   const marketAt = analyticsObservedAt(m?.data, ["models", "model_mismatches", "market_groups"])
-  const latest = Math.max(riskAt ?? -Infinity, backupAt ?? -Infinity,
-    (view === "users" ? usersAt : view === "subscriptions" ? subsAt : marketAt) ?? -Infinity)
+  const visibleAt = view === "users" ? usersAt : view === "subscriptions" ? subsAt : view === "market" ? marketAt : undefined
+  const latest = Math.max(riskAt ?? -Infinity, backupAt ?? -Infinity, visibleAt ?? -Infinity)
   const latestTime = Number.isFinite(latest) ? new Date(latest).toISOString() : undefined
 
   return (
-    <div className="min-w-0 space-y-3">
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <div tabIndex={0} className="flex w-fit flex-wrap items-center gap-x-2 gap-y-1 rounded-md border bg-muted/40 px-3 py-2 text-sm">
-            <Clock3 className="size-4 text-muted-foreground" aria-hidden />
-            <span>上次同步：{latestTime
-              ? <time dateTime={latestTime}>{analyticsTime(latestTime)}（{analyticsElapsed(latest, now)}）</time>
-              : "暂无快照"}</span>
-            <span className="text-muted-foreground">· 自动同步：{analyticsSyncIntervalLabel(syncSeconds)}</span>
-          </div>
-        </TooltipTrigger>
-        <TooltipContent>
-          <ul className="space-y-1">
-            {([["风控", riskAt], ["备份", backupAt], ["客户", usersAt],
-              ["订阅", subsAt], ["大盘", marketAt]] as const).map(([label, at]) => (
-              <li key={label}>{label}：{analyticsTime(at === undefined ? undefined : new Date(at).toISOString())}</li>
-            ))}
-          </ul>
-        </TooltipContent>
-      </Tooltip>
+    <div className="min-w-0 space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <div tabIndex={0} className="inline-flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border bg-card px-3.5 py-2 text-xs shadow-xs transition-colors hover:border-border/80">
+              <Clock3 className="size-3.5 text-primary" aria-hidden />
+              <span className="font-medium text-foreground">
+                上次同步：
+                {latestTime ? (
+                  <time dateTime={latestTime} className="tabular-nums">
+                    {analyticsTime(latestTime)}（{analyticsElapsed(latest, now)}）
+                  </time>
+                ) : (
+                  "暂无快照"
+                )}
+              </span>
+              <span className="text-muted-foreground">
+                · 自动同步：{analyticsSyncIntervalLabel(syncSeconds)}
+              </span>
+            </div>
+          </TooltipTrigger>
+          <TooltipContent>
+            <ul className="space-y-1 text-xs tabular-nums">
+              {([["风控", riskAt], ["备份", backupAt], ["客户", usersAt],
+                ["订阅", subsAt], ["大盘", marketAt]] as const).map(([label, at]) => (
+                <li key={label}>{label}：{analyticsTime(at === undefined ? undefined : new Date(at).toISOString())}</li>
+              ))}
+            </ul>
+          </TooltipContent>
+        </Tooltip>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 gap-1.5 text-xs"
+            onClick={() => openPricing()}
+          >
+            <SlidersHorizontal className="size-3.5" />
+            同步与预测设置
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 gap-1.5 text-xs"
+            disabled={backingOff || lights.entries.lights?.busy || visible?.busy}
+            onClick={refreshView}
+          >
+            <RefreshCw className={`size-3.5 ${visible?.busy ? "animate-spin" : ""}`} />
+            {view === "usage" ? "刷新站点灯" : "刷新数据"}
+          </Button>
+        </div>
+      </div>
+
       {backingOff && (
-        <p role="status" className="rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs">
-          上游触发限流退避至 {analyticsTime(new Date(backoff).toISOString())} · 剩余{" "}
-          {Math.ceil((backoff - now) / 1000)} 秒
-        </p>
+        <div role="status" className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 tabular-nums dark:text-amber-200">
+          <AlertTriangle className="size-3.5 shrink-0" />
+          <span>
+            上游触发限流退避至 {analyticsTime(new Date(backoff).toISOString())} · 剩余{" "}
+            {Math.ceil((backoff - now) / 1000)} 秒
+          </span>
+        </div>
       )}
 
       <AnalyticsLightsBar
@@ -569,35 +664,25 @@ function AnalyticsSession({
       <ReadState entry={lights.entries.lights} retry={readLights} disabled={backingOff} />
       <ReadState entry={channel.entries.channel} retry={checkChannel} disabled={backingOff} />
 
-      <Tabs value={view} onValueChange={(value) => switchView(value as View)} className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <TabsList className="h-auto max-w-full flex-wrap">
-            <TabsTrigger value="users">客户与订阅总览</TabsTrigger>
-            <TabsTrigger value="subscriptions">订阅周期预测</TabsTrigger>
-            <TabsTrigger value="market">模型与分组</TabsTrigger>
-          </TabsList>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-8 text-xs"
-              onClick={() => openPricing()}
-            >
-              <SlidersHorizontal className="size-3.5" />
-              同步与预测设置
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-8 text-xs"
-              disabled={backingOff || lights.entries.lights?.busy || visible?.busy}
-              onClick={refreshView}
-            >
-              <RefreshCw className={`size-3.5 ${visible?.busy ? "animate-spin" : ""}`} />
-              刷新数据
-            </Button>
-          </div>
-        </div>
+      <Tabs value={view} onValueChange={(value) => switchView(value as View)} className="space-y-3.5">
+        <TabsList className="h-auto w-fit max-w-full flex-wrap justify-start gap-1 rounded-xl border bg-muted/40 p-1">
+          <TabsTrigger value="users" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+            <Users className="size-3.5" />
+            客户与订阅总览
+          </TabsTrigger>
+          <TabsTrigger value="subscriptions" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+            <CalendarClock className="size-3.5" />
+            订阅周期预测
+          </TabsTrigger>
+          <TabsTrigger value="market" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+            <BarChart3 className="size-3.5" />
+            模型与分组
+          </TabsTrigger>
+          <TabsTrigger value="usage" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+            <Radar className="size-3.5" />
+            调用排查
+          </TabsTrigger>
+        </TabsList>
 
         <ReadState
           entry={visible}
@@ -614,6 +699,7 @@ function AnalyticsSession({
             <AnalyticsUsersTable
               data={u.data}
               onComposeMail={onComposeMail}
+              onUsageAudit={(queue) => openUsage({ userId: queue[0] }, queue)}
               disabled={backingOff}
               onPage={(page) => readUsers({ ...userQuery, page })}
               onTop={(top_n) => readUsers({ ...userQuery, top_n })}
@@ -646,10 +732,23 @@ function AnalyticsSession({
             onPrice={(gid) => openPricing({ scope: "group", id: gid })}
           />
         </TabsContent>
+        <TabsContent value="usage" className="mt-0">
+          {view === "usage" && <AnalyticsUsageAudit
+            key={usageEntry?.serial ?? 0}
+            instance={instance}
+            seed={usageEntry?.seed}
+            queue={usageEntry?.queue}
+            autoRun={!!usageEntry}
+            userLabel={auditUserLabel}
+            onSiteLookup={(lookup) => openUsage({ lookup })}
+            onError={readFailed}
+          />}
+        </TabsContent>
       </Tabs>
 
       {detailTarget && (
         <AnalyticsDetailSheet
+          key={detailTarget.kind + ":" + detailTarget.id}
           id={detailTarget.id}
           kind={detailTarget.kind}
           data={detail?.data}
@@ -660,10 +759,11 @@ function AnalyticsSession({
             const data = detail?.data
             readDetail(detailTarget, data && "api_keys" in data ? data.api_keys.page : 1, true)
           }}
-          onClose={() => {
-            details.stop(true)
-            setDetailTarget(undefined)
-          }}
+          onClose={closeDetail}
+          auditInstance={instance}
+          auditUserLabel={auditUserLabel}
+          onAuditSiteLookup={(lookup) => openUsage({ lookup })}
+          onAuditError={readFailed}
         />
       )}
 

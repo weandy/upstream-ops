@@ -121,6 +121,7 @@ func registerSiteOpsAnalytics(sg *gin.RouterGroup, d *Deps) {
 	svc := d.SiteOps
 	g := sg.Group("/instances/:id/analytics")
 	g.Use(func(c *gin.Context) { c.Header("Cache-Control", "no-store"); c.Next() })
+	registerUsageAudit(g, d)
 	register := func(method, path, query string, handler func(*gin.Context, analyticsParams) (any, error)) {
 		g.Handle(method, path, func(c *gin.Context) {
 			p, ok := parseAnalytics(c, strings.Fields(query))

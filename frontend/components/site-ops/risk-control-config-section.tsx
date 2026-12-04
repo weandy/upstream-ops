@@ -1,5 +1,18 @@
 import { useState, type FormEvent } from "react"
-import { CheckCircle2, FlaskConical, RefreshCw, Save, ShieldAlert, Trash2 } from "lucide-react"
+import {
+  Ban,
+  CheckCircle2,
+  Filter,
+  FlaskConical,
+  Gauge,
+  KeyRound,
+  Loader2,
+  RefreshCw,
+  Save,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react"
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -382,35 +395,42 @@ function RiskControlConfigForm({
   return (
     <form className="space-y-4" onSubmit={handleSave}>
       {formError && (
-        <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <div role="alert" className="flex items-start gap-2.5 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive">
           <ShieldAlert className="mt-0.5 size-4 shrink-0" />
           <span>{formError}</span>
         </div>
       )}
 
       {/* 1. 基础策略 */}
-      <Card>
-        <CardHeader className="py-4">
-          <CardTitle className="text-sm">基础策略与审计引擎</CardTitle>
-          <CardDescription className="text-xs">直接读取并在线更新上游 Sub2API 站点的风控审核策略</CardDescription>
+      <Card className="gap-0 overflow-hidden rounded-xl shadow-xs">
+        <CardHeader className="border-b bg-muted/25 px-4 py-3.5 [.border-b]:pb-3.5">
+          <div className="flex items-center gap-2.5">
+            <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <ShieldCheck className="size-3.5" />
+            </div>
+            <div>
+              <CardTitle className="text-sm">基础策略与审计引擎</CardTitle>
+              <CardDescription className="text-xs">直接读取并在线更新上游 Sub2API 站点的风控审核策略</CardDescription>
+            </div>
+          </div>
         </CardHeader>
-        <CardContent className="space-y-4 pb-5">
-          <div className="flex flex-wrap items-center gap-6">
-            <div className="flex items-center gap-2">
+        <CardContent className="space-y-4 py-4">
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2">
+              <Label htmlFor="rc-enabled" className="text-xs font-medium">启用风控模块</Label>
               <Switch id="rc-enabled" checked={enabled} onCheckedChange={setEnabled} disabled={disabled} checkedChildren="开启" unCheckedChildren="关闭" />
-              <Label htmlFor="rc-enabled" className="text-sm">启用风控模块</Label>
             </div>
-            <div className="flex items-center gap-2">
-              <Switch id="rc-record-non-hits" checked={recordNonHits} onCheckedChange={setRecordNonHits} disabled={disabled} />
+            <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2">
               <Label htmlFor="rc-record-non-hits" className="text-xs">记录未命中放行日志</Label>
+              <Switch id="rc-record-non-hits" checked={recordNonHits} onCheckedChange={setRecordNonHits} disabled={disabled} />
             </div>
-            <div className="flex items-center gap-2">
-              <Switch id="rc-pre-hash" checked={preHashCheckEnabled} onCheckedChange={setPreHashCheckEnabled} disabled={disabled} />
+            <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2">
               <Label htmlFor="rc-pre-hash" className="text-xs">前置高危哈希缓存拦截</Label>
+              <Switch id="rc-pre-hash" checked={preHashCheckEnabled} onCheckedChange={setPreHashCheckEnabled} disabled={disabled} />
             </div>
-            <div className="flex items-center gap-2">
-              <Switch id="rc-email-hit" checked={emailOnHit} onCheckedChange={setEmailOnHit} disabled={disabled} />
+            <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2">
               <Label htmlFor="rc-email-hit" className="text-xs">违规命中时邮件告警</Label>
+              <Switch id="rc-email-hit" checked={emailOnHit} onCheckedChange={setEmailOnHit} disabled={disabled} />
             </div>
           </div>
 
@@ -457,7 +477,7 @@ function RiskControlConfigForm({
             </div>
           </div>
 
-          <div className="space-y-2 rounded-md border bg-muted/20 p-3">
+          <div className="space-y-2 rounded-xl border bg-muted/20 p-3">
             <div className="flex items-center gap-2">
               <Switch id="rc-all-groups" checked={allGroups} onCheckedChange={setAllGroups} disabled={disabled} />
               <Label htmlFor="rc-all-groups" className="text-xs font-medium">对全部分组生效</Label>
@@ -473,19 +493,24 @@ function RiskControlConfigForm({
       </Card>
 
       {/* 2. 自动封号与拦截响应 */}
-      <Card>
-        <CardHeader className="py-4">
-          <CardTitle className="text-sm">自动封号与阻断响应</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-4 pb-5">
-          <div className="flex flex-wrap items-center gap-6">
-            <div className="flex items-center gap-2">
-              <Switch id="rc-auto-ban" checked={autoBanEnabled} onCheckedChange={setAutoBanEnabled} disabled={disabled} checkedChildren="启用" unCheckedChildren="关闭" />
-              <Label htmlFor="rc-auto-ban" className="text-sm">命中累计自动封号</Label>
+      <Card className="gap-0 overflow-hidden rounded-xl shadow-xs">
+        <CardHeader className="border-b bg-muted/25 px-4 py-3.5 [.border-b]:pb-3.5">
+          <div className="flex items-center gap-2.5">
+            <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-destructive/10 text-destructive">
+              <Ban className="size-3.5" />
             </div>
-            <div className="flex items-center gap-2">
-              <Switch id="rc-cyber-excl" checked={cyberPolicyExclude} onCheckedChange={setCyberPolicyExclude} disabled={disabled} />
+            <CardTitle className="text-sm">自动封号与阻断响应</CardTitle>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4 py-4">
+          <div className="grid gap-2 sm:grid-cols-2">
+            <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2">
+              <Label htmlFor="rc-auto-ban" className="text-xs font-medium">命中累计自动封号</Label>
+              <Switch id="rc-auto-ban" checked={autoBanEnabled} onCheckedChange={setAutoBanEnabled} disabled={disabled} checkedChildren="启用" unCheckedChildren="关闭" />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2">
               <Label htmlFor="rc-cyber-excl" className="text-xs">排除 cyber_policy 命中出封号计数</Label>
+              <Switch id="rc-cyber-excl" checked={cyberPolicyExclude} onCheckedChange={setCyberPolicyExclude} disabled={disabled} />
             </div>
           </div>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -510,11 +535,16 @@ function RiskControlConfigForm({
       </Card>
 
       {/* 3. 关键词、模型过滤与队列留存 */}
-      <Card>
-        <CardHeader className="py-4">
-          <CardTitle className="text-sm">关键词规则、模型范围与队列留存</CardTitle>
+      <Card className="gap-0 overflow-hidden rounded-xl shadow-xs">
+        <CardHeader className="border-b bg-muted/25 px-4 py-3.5 [.border-b]:pb-3.5">
+          <div className="flex items-center gap-2.5">
+            <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <Filter className="size-3.5" />
+            </div>
+            <CardTitle className="text-sm">关键词规则、模型范围与队列留存</CardTitle>
+          </div>
         </CardHeader>
-        <CardContent className="space-y-4 pb-5">
+        <CardContent className="space-y-4 py-4">
           <div className="grid gap-4 lg:grid-cols-2">
             <div className="space-y-2">
               <label className="grid gap-1 text-xs">
@@ -571,12 +601,19 @@ function RiskControlConfigForm({
 
       {/* 4. 风险分类阈值 */}
       {sortedThresholdKeys.length > 0 && (
-        <Card>
-          <CardHeader className="py-4">
-            <CardTitle className="text-sm">分类风险阈值 (0 ~ 1)</CardTitle>
-            <CardDescription className="text-xs">得分大于或等于对应类别阈值时判定为命中</CardDescription>
+        <Card className="gap-0 overflow-hidden rounded-xl shadow-xs">
+          <CardHeader className="border-b bg-muted/25 px-4 py-3.5 [.border-b]:pb-3.5">
+            <div className="flex items-center gap-2.5">
+              <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400">
+                <Gauge className="size-3.5" />
+              </div>
+              <div>
+                <CardTitle className="text-sm">分类风险阈值 (0 ~ 1)</CardTitle>
+                <CardDescription className="text-xs">得分大于或等于对应类别阈值时判定为命中</CardDescription>
+              </div>
+            </div>
           </CardHeader>
-          <CardContent className="pb-5">
+          <CardContent className="py-4">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               {sortedThresholdKeys.map((cat) => (
                 <label key={cat} className="grid gap-1 text-xs">
@@ -600,14 +637,19 @@ function RiskControlConfigForm({
       )}
 
       {/* 5. 审计 API Keys 与在线试测 */}
-      <Card>
-        <CardHeader className="py-4">
+      <Card className="gap-0 overflow-hidden rounded-xl shadow-xs">
+        <CardHeader className="border-b bg-muted/25 px-4 py-3.5 [.border-b]:pb-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <CardTitle className="text-sm">审计 API Keys 与在线连通性 / Prompt 试测</CardTitle>
-              <CardDescription className="text-xs">
-                当前已配置 {config.api_key_count} 个 Key（主掩码：{config.api_key_masked || "未配置"}）；新录入 Key 提交后不会回显明文
-              </CardDescription>
+            <div className="flex items-center gap-2.5">
+              <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                <KeyRound className="size-3.5" />
+              </div>
+              <div>
+                <CardTitle className="text-sm">审计 API Keys 与在线连通性 / Prompt 试测</CardTitle>
+                <CardDescription className="text-xs">
+                  当前已配置 {config.api_key_count} 个 Key（主掩码：{config.api_key_masked || "未配置"}）；新录入 Key 提交后不会回显明文
+                </CardDescription>
+              </div>
             </div>
             <div className="flex items-center gap-2">
               <Checkbox id="rc-clear-keys" checked={clearAPIKey} onCheckedChange={(v) => setClearAPIKey(v === true)} disabled={disabled} />
@@ -615,15 +657,15 @@ function RiskControlConfigForm({
             </div>
           </div>
         </CardHeader>
-        <CardContent className="space-y-4 pb-5">
+        <CardContent className="space-y-4 py-4">
           {displayedKeyStatuses.length > 0 && (
-            <div className="space-y-2 rounded-md border p-3">
+            <div className="space-y-2 rounded-xl border bg-muted/15 p-3.5">
               <p className="text-xs font-medium text-muted-foreground">已保存 Key 状态</p>
               <div className="divide-y text-xs">
                 {displayedKeyStatuses.map((item) => {
                   const markedDelete = pendingDeleteHashes.includes(item.key_hash)
                   return (
-                    <div key={`${item.index}-${item.key_hash}`} className="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-0 last:pb-0">
+                    <div key={`${item.index}-${item.key_hash}`} className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono font-medium">#{item.index + 1} {item.masked || item.key_hash}</span>
                         {keyStatusBadge(item.status)}
@@ -684,13 +726,14 @@ function RiskControlConfigForm({
             </div>
           )}
 
-          <div className="space-y-3 rounded-md border bg-muted/20 p-3">
+          <div className="space-y-3 rounded-xl border bg-muted/20 p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-medium">在线测试 Key / Prompt 试审</span>
+              <span className="text-xs font-semibold">在线测试 Key / Prompt 试审</span>
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
+                className="h-8 gap-1.5 text-xs"
                 disabled={disabled || testingKeys}
                 onClick={() => { void handleTestKeys() }}
               >
@@ -706,9 +749,9 @@ function RiskControlConfigForm({
               disabled={disabled || testingKeys}
             />
             {testResult?.audit_result && (
-              <div className="space-y-2 rounded-md border bg-background p-3 text-xs">
+              <div className="space-y-2.5 rounded-xl border bg-background p-3.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium">试审结果：</span>
                     {testResult.audit_result.flagged ? (
                       <Badge variant="destructive">命中风险规则</Badge>
@@ -723,7 +766,7 @@ function RiskControlConfigForm({
                     </span>
                   </div>
                   {testResult.audit_result.engine_meta && (
-                    <span className="text-muted-foreground">
+                    <span className="font-mono text-[11px] text-muted-foreground">
                       {testResult.audit_result.engine_meta.engine} · {testResult.audit_result.engine_meta.model}
                     </span>
                   )}
@@ -736,7 +779,7 @@ function RiskControlConfigForm({
                         const th = testResult.audit_result?.thresholds?.[cat]
                         const hit = th !== undefined && score >= th
                         return (
-                          <div key={cat} className={`rounded border px-2 py-1 tabular-nums ${hit ? "border-destructive/50 bg-destructive/10 text-destructive" : "text-muted-foreground"}`}>
+                          <div key={cat} className={`rounded-lg border px-2.5 py-1.5 tabular-nums ${hit ? "border-destructive/50 bg-destructive/10 text-destructive" : "bg-muted/20 text-muted-foreground"}`}>
                             <div className="truncate font-medium">{cat}</div>
                             <div>{decimal(score, 4)} {th !== undefined ? `/ 阈值 ${decimal(th, 2)}` : ""}</div>
                           </div>
@@ -750,11 +793,11 @@ function RiskControlConfigForm({
         </CardContent>
       </Card>
 
-      <div className="flex flex-wrap items-center justify-end gap-2">
-        <Button type="button" variant="outline" size="sm" disabled={saving} onClick={onReset}>
+      <div className="flex flex-wrap items-center justify-end gap-2 rounded-xl border bg-card p-3 shadow-xs">
+        <Button type="button" variant="outline" size="sm" className="h-8 text-xs" disabled={saving} onClick={onReset}>
           放弃未保存修改
         </Button>
-        <Button type="submit" size="sm" disabled={disabled || saving}>
+        <Button type="submit" size="sm" className="h-8 gap-1.5 text-xs" disabled={disabled || saving}>
           <Save className="size-3.5" />
           {saving ? "保存中…" : "保存风控配置"}
         </Button>
@@ -792,17 +835,22 @@ export function RiskControlConfigSection({
   }
 
   if (loading && !config) {
-    return <p role="status" className="text-sm text-muted-foreground">正在从上游站点读取风控配置…</p>
+    return (
+      <div role="status" className="flex items-center gap-2 rounded-xl border bg-card px-4 py-6 text-xs text-muted-foreground shadow-xs">
+        <Loader2 className="size-4 animate-spin text-primary" />
+        <span>正在从上游站点读取风控配置…</span>
+      </div>
+    )
   }
 
   if (!config) {
     return (
-      <Card>
+      <Card className="rounded-xl shadow-xs">
         <CardContent className="flex flex-wrap items-center justify-between gap-3 py-5">
-          <p role={error ? "alert" : "status"} className={error ? "text-sm text-destructive" : "text-sm text-muted-foreground"}>
+          <p role={error ? "alert" : "status"} className={error ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
             {error || "暂未获取到风控配置。"}
           </p>
-          <Button size="sm" variant="outline" onClick={onReload} disabled={loading}>
+          <Button size="sm" variant="outline" className="h-8 gap-1.5 text-xs" onClick={onReload} disabled={loading}>
             <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
             重新读取配置
           </Button>
@@ -812,10 +860,15 @@ export function RiskControlConfigSection({
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        {error ? <p role="alert" className="text-xs text-destructive">{error}</p> : <span />}
-        <Button size="sm" variant="outline" onClick={onReload} disabled={loading}>
+        {error ? (
+          <div role="alert" className="flex items-center gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            <ShieldAlert className="size-3.5 shrink-0" />
+            <span>{error}</span>
+          </div>
+        ) : <span />}
+        <Button size="sm" variant="outline" className="h-8 gap-1.5 text-xs" onClick={onReload} disabled={loading}>
           <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
           从上游重载配置
         </Button>

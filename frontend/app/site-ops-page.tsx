@@ -1,5 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { Plus, RefreshCw, ShieldAlert } from "lucide-react"
+import {
+  Activity,
+  AlertTriangle,
+  Bell,
+  CheckCircle2,
+  Coins,
+  Loader2,
+  Mail,
+  Plus,
+  RefreshCw,
+  Server,
+  ServerCog,
+  ShieldAlert,
+  ShieldCheck,
+  Users,
+} from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -94,10 +109,35 @@ type Action = "refresh" | "probe"
 type DetailSection = "overview" | "forecast" | "accounts" | "events" | "risk-control" | "analytics" | "mail"
 
 function ReadState({ error, loading, empty }: { error?: string; loading: boolean; empty: string }) {
+  if (error) {
+    return (
+      <div
+        role="alert"
+        className="flex items-center gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+      >
+        <AlertTriangle className="size-4 shrink-0" />
+        <span>{error}</span>
+      </div>
+    )
+  }
+  if (loading) {
+    return (
+      <div
+        role="status"
+        className="flex items-center gap-2 rounded-xl border bg-card px-4 py-3 text-xs text-muted-foreground shadow-xs"
+      >
+        <Loader2 className="size-3.5 animate-spin text-primary" />
+        <span>正在加载…</span>
+      </div>
+    )
+  }
   return (
-    <p role={error ? "alert" : "status"} className={error ? "text-sm text-destructive" : "text-sm text-muted-foreground"}>
-      {error ?? (loading ? "正在加载…" : empty)}
-    </p>
+    <div
+      role="status"
+      className="rounded-xl border border-dashed bg-muted/15 px-4 py-6 text-center text-xs text-muted-foreground"
+    >
+      {empty}
+    </div>
   )
 }
 
@@ -484,38 +524,73 @@ export default function SiteOpsPage() {
   }
 
   return (
-    <div className="space-y-5 pb-6">
-      <header className="space-y-1">
-        <h1 className="text-lg font-semibold tracking-tight sm:text-xl">自有站点运维</h1>
-        <p className="text-xs text-muted-foreground sm:text-sm">统一查看客户消耗、订阅预测、站点监控、上游账号与号池成本。</p>
+    <div className="space-y-5 pb-8">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="flex size-10 shrink-0 items-center justify-center rounded-xl border bg-primary/10 text-primary shadow-xs">
+            <ServerCog className="size-5" />
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-lg font-semibold tracking-tight sm:text-xl">自有站点运维</h1>
+              {catalog && catalog.instances.length > 0 && (
+                <Badge variant="outline" className="border-border bg-muted/40 text-[11px] font-medium text-muted-foreground tabular-nums">
+                  {catalog.instances.length} 个站点
+                </Badge>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground sm:text-sm">
+              统一查看客户消耗、订阅预测、站点监控、上游账号与号池成本。
+            </p>
+          </div>
+        </div>
       </header>
 
       {blocked ? (
-        <Card>
-          <CardContent role="status" className="flex items-start gap-3 py-5">
-            <ShieldAlert className="mt-0.5 size-5 shrink-0 text-amber-600" />
+        <Card className="rounded-xl border-amber-500/35 bg-amber-500/5 shadow-xs">
+          <CardContent role="status" className="flex items-start gap-3.5 py-5">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-600 dark:text-amber-300">
+              <ShieldAlert className="size-4.5" />
+            </div>
             <div className="space-y-2">
-              <h2 className="font-semibold">当前操作需要开启管理鉴权</h2>
-              <p className="text-sm text-muted-foreground">
-                请在部署配置中设置 <code>auth.enabled: true</code> 并登录后重试。
+              <h2 className="text-sm font-semibold">当前操作需要开启管理鉴权</h2>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                请在部署配置中设置 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">auth.enabled: true</code> 并登录后重试。
               </p>
-              <Button size="sm" variant="outline" onClick={() => setReload((current) => current + 1)}>重新检查</Button>
+              <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => setReload((current) => current + 1)}>
+                重新检查
+              </Button>
             </div>
           </CardContent>
         </Card>
       ) : !catalog ? (
         <div className="flex flex-wrap items-center gap-3">
           <ReadState error={catalogError || undefined} loading={!catalogError} empty="" />
-          {catalogError && <Button size="sm" variant="outline" onClick={() => setReload((current) => current + 1)}><RefreshCw />重试</Button>}
+          {catalogError && (
+            <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => setReload((current) => current + 1)}>
+              <RefreshCw className="size-3.5" />
+              重试
+            </Button>
+          )}
         </div>
       ) : (
         <>
           {!selected ? (
-            <Card className="border-dashed">
-              <CardContent className="space-y-3 py-5">
-                <h2 className="font-semibold">还没有自有站点</h2>
-                <p className="text-sm text-muted-foreground">添加自有 Sub2API 站点的公网地址与 Admin API Key，开始采集运行指标与号池容量。</p>
-                <Button size="sm" disabled={readOnly} onClick={() => setForm({ instance: null })}><Plus />添加自有站点</Button>
+            <Card className="rounded-xl border-dashed bg-muted/10 shadow-none">
+              <CardContent className="flex flex-col items-center space-y-3 py-10 text-center">
+                <div className="flex size-11 items-center justify-center rounded-xl border bg-background text-primary shadow-xs">
+                  <Server className="size-5" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="text-base font-semibold">还没有自有站点</h2>
+                  <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
+                    添加自有 Sub2API 站点的公网地址与 Admin API Key，开始采集运行指标、客户分析与号池容量。
+                  </p>
+                </div>
+                <Button size="sm" className="gap-1.5" disabled={readOnly} onClick={() => setForm({ instance: null })}>
+                  <Plus className="size-4" />
+                  添加自有站点
+                </Button>
               </CardContent>
             </Card>
           ) : (
@@ -537,12 +612,34 @@ export default function SiteOpsPage() {
               />
               <TabsContent
                 value={String(selected.id)}
-                className="space-y-5"
+                className="space-y-4"
                 {...(catalog.instances.length === 1 ? { role: "region", "aria-labelledby": "site-ops-selected-name" } : {})}
               >
-                {activeAction?.id === selected.id && activeAction.action === "refresh" && <p role="status" className="text-sm text-muted-foreground">正在刷新站点数据…</p>}
-                {currentNotice?.action === "refresh" && <p role={currentNotice.error ? "alert" : "status"} className={currentNotice.error ? "text-sm text-destructive" : "text-sm text-muted-foreground"}>{currentNotice.message}</p>}
-                {currentNotice?.action === "delete" && <p role="alert" className="text-sm text-destructive">{currentNotice.message}</p>}
+                {activeAction?.id === selected.id && activeAction.action === "refresh" && (
+                  <div role="status" className="flex items-center gap-2 rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-2.5 text-xs text-foreground">
+                    <Loader2 className="size-3.5 animate-spin text-primary" />
+                    <span>正在刷新站点数据…</span>
+                  </div>
+                )}
+                {currentNotice?.action === "refresh" && (
+                  <div
+                    role={currentNotice.error ? "alert" : "status"}
+                    className={
+                      currentNotice.error
+                        ? "flex items-center gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+                        : "flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200"
+                    }
+                  >
+                    {currentNotice.error ? <AlertTriangle className="size-3.5 shrink-0" /> : <CheckCircle2 className="size-3.5 shrink-0" />}
+                    <span>{currentNotice.message}</span>
+                  </div>
+                )}
+                {currentNotice?.action === "delete" && (
+                  <div role="alert" className="flex items-center gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
+                    <AlertTriangle className="size-3.5 shrink-0" />
+                    <span>{currentNotice.message}</span>
+                  </div>
+                )}
                 <Tabs
                   value={activeSection}
                   onValueChange={(value) => {
@@ -550,45 +647,63 @@ export default function SiteOpsPage() {
                   }}
                   className="gap-4"
                 >
-                  <TabsList className="h-auto max-w-full flex-wrap justify-start">
-                    <TabsTrigger value="analytics">客户与订阅</TabsTrigger>
-                    <TabsTrigger value="overview">站点监控</TabsTrigger>
-                    <TabsTrigger value="accounts">
+                  <TabsList className="h-auto w-fit max-w-full flex-wrap justify-start gap-1 rounded-xl border bg-muted/40 p-1">
+                    <TabsTrigger value="analytics" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                      <Users className="size-3.5" />
+                      客户与订阅
+                    </TabsTrigger>
+                    <TabsTrigger value="overview" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                      <Activity className="size-3.5" />
+                      站点监控
+                    </TabsTrigger>
+                    <TabsTrigger value="accounts" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                      <Server className="size-3.5" />
                       上游账号
                       {abnormalAccountsCount > 0 ? (
                         <Badge
                           variant="outline"
-                          className="ml-1 h-4.5 border-amber-500/40 bg-amber-500/10 px-1.5 text-[11px] text-amber-700 tabular-nums dark:text-amber-300"
+                          className="ml-0.5 h-4.5 border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] text-amber-700 tabular-nums dark:text-amber-300"
                         >
                           {abnormalAccountsCount}
                         </Badge>
                       ) : null}
                     </TabsTrigger>
-                    <TabsTrigger value="forecast">
+                    <TabsTrigger value="forecast" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                      <Coins className="size-3.5" />
                       号池成本
                       {forecastRiskCount > 0 ? (
                         <Badge
                           variant="destructive"
-                          className="ml-1 h-4.5 px-1.5 text-[11px] tabular-nums"
+                          className="ml-0.5 h-4.5 px-1.5 text-[10px] tabular-nums"
                         >
                           {forecastRiskCount}
                         </Badge>
                       ) : null}
                     </TabsTrigger>
-                    <TabsTrigger value="events">
+                    <TabsTrigger value="events" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                      <Bell className="size-3.5" />
                       告警日报
                       {firingEventsCount > 0 ? (
                         <Badge
                           variant="destructive"
-                          className="ml-1 h-4.5 px-1.5 text-[11px] tabular-nums"
+                          className="ml-0.5 h-4.5 px-1.5 text-[10px] tabular-nums"
                         >
                           {firingEventsCount}
                         </Badge>
                       ) : null}
                     </TabsTrigger>
-                    <TabsTrigger value="risk-control">风控中心</TabsTrigger>
-                    <TabsTrigger value="mail">营销邮件
-                      {activeSection === "mail" && mailBadge?.scope === mailScopeKey && <Badge variant="secondary">活跃 #{mailBadge.id}</Badge>}
+                    <TabsTrigger value="risk-control" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                      <ShieldCheck className="size-3.5" />
+                      风控中心
+                    </TabsTrigger>
+                    <TabsTrigger value="mail" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                      <Mail className="size-3.5" />
+                      营销邮件
+                      {activeSection === "mail" && mailBadge?.scope === mailScopeKey && (
+                        <Badge variant="secondary" className="ml-0.5 h-4.5 px-1.5 text-[10px] tabular-nums">
+                          活跃 #{mailBadge.id}
+                        </Badge>
+                      )}
                     </TabsTrigger>
                   </TabsList>
 

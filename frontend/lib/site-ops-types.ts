@@ -1010,6 +1010,111 @@ export interface SiteOpsAnalyticsGroupOption {
   reference_price: SiteOpsAnalyticsReferencePriceView | null
 }
 
+export type SiteOpsUsageAuditClientFamily =
+  | "claude_code" | "codex_cli" | "cursor" | "cherry_studio" | "cline" | "roo_code"
+  | "opencode" | "aider" | "lobechat" | "chatbox" | "nextchat" | "anthropic_sdk"
+  | "openai_sdk" | "curl" | "python_http" | "go_http" | "node_http" | "browser"
+  | "other" | "missing"
+
+export interface SiteOpsUsageAuditRequest {
+  generation: number
+  cred_gen: number
+  user_id?: number
+  api_key_id?: number
+  group_id?: number
+  model?: string
+  billing_type?: 0 | 1
+  start_date?: string
+  end_date?: string
+  ip?: string
+  ua?: string
+  ua_exact?: string
+  client_family?: SiteOpsUsageAuditClientFamily
+  page?: number
+  page_size?: number
+  scan_pages?: number
+  limit?: number
+}
+
+export interface SiteOpsUsageAuditCounts {
+  requests: number
+  total_tokens: number
+  actual_cost: number
+}
+
+export interface SiteOpsUsageAuditRecord {
+  id: number
+  user_id: number
+  api_key_id: number
+  account_id: number
+  group_id: number | null
+  created_at: string
+  model: string
+  upstream_model: string
+  inbound_endpoint: string
+  billing_type: number
+  ip_address: string
+  ip_ambiguous: boolean
+  user_agent: string
+  client_family: SiteOpsUsageAuditClientFamily
+  client_version: string
+  input_tokens: number
+  output_tokens: number
+  cache_creation_tokens: number
+  cache_read_tokens: number
+  total_tokens: number
+  actual_cost: number
+}
+
+export type SiteOpsUsageAuditStopReason = "exhausted" | "page_limit" | "scan_limit" | "rate_limited" | "timeout"
+
+export interface SiteOpsUsageAuditClue {
+  kind: "multi_ip_key" | "multi_client_family_key" | "shared_ip_users" | "missing_telemetry"
+  api_key_id?: number
+  ip_addresses?: string[]
+  client_families?: SiteOpsUsageAuditClientFamily[]
+  user_ids?: number[]
+  requests: number
+}
+
+export interface SiteOpsUsageAuditResponse {
+  instance_id: number
+  generation: number
+  cred_gen: number
+  start_date: string
+  end_date: string
+  page: number
+  page_size: number
+  scanned_pages: number
+  scanned_records: number
+  matched_records: number
+  covered_from: string | null
+  covered_to: string | null
+  upstream_total: number | null
+  upstream_total_exact: boolean
+  has_more: boolean
+  next_page: number | null
+  scan_truncated: boolean
+  stop_reason: SiteOpsUsageAuditStopReason
+  backoff_until: string | null
+  records_truncated: boolean
+  summary: SiteOpsUsageAuditCounts & {
+    unique_ips: number
+    unique_user_agents: number
+    unique_client_families: number
+    unique_users: number
+    missing_ip_records: number
+    missing_ua_records: number
+    ambiguous_ip_records: number
+  }
+  ip_buckets: (SiteOpsUsageAuditCounts & { ip_address: string })[]
+  ua_buckets: (SiteOpsUsageAuditCounts & Pick<SiteOpsUsageAuditRecord, "user_agent" | "client_family" | "client_version">)[]
+  client_buckets: (SiteOpsUsageAuditCounts & { client_family: SiteOpsUsageAuditClientFamily })[]
+  user_buckets: (SiteOpsUsageAuditCounts & { user_id: number })[]
+  clues: SiteOpsUsageAuditClue[]
+  records: SiteOpsUsageAuditRecord[]
+}
+
 // ---------- 风控中心（/api/v1/admin/risk-control/*） ----------
 
 export type SiteOpsRiskControlMode = "off" | "observe" | "pre_block" | string

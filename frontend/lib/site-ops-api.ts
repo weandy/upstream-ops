@@ -45,6 +45,8 @@ import type {
   SiteOpsTrendsResponse,
   SiteOpsUpdateAccountCostInput,
   SiteOpsUpdateInstanceInput,
+  SiteOpsUsageAuditRequest,
+  SiteOpsUsageAuditResponse,
 } from "@/lib/site-ops-types"
 
 export const SITE_OPS_AUTH_REQUIRED_CODE = "SITE_OPS_AUTH_REQUIRED"
@@ -61,6 +63,19 @@ export function isSiteOpsAuthRequiredError(err: unknown): boolean {
 
 export function fetchSiteOpsSummary(): Promise<SiteOpsSummaryResponse> {
   return apiFetch<SiteOpsSummaryResponse>("/site-ops/summary")
+}
+
+export function fetchSiteOpsUsageAudit(
+  id: number,
+  input: SiteOpsUsageAuditRequest,
+  signal?: AbortSignal,
+): Promise<SiteOpsUsageAuditResponse> {
+  return apiFetch<SiteOpsUsageAuditResponse>("/site-ops/instances/" + id + "/analytics/usage-audit", {
+    method: "POST",
+    body: JSON.stringify(input),
+    signal,
+    cache: "no-store",
+  })
 }
 
 export function fetchSiteOpsInstances(): Promise<SiteOpsInstanceView[]> {

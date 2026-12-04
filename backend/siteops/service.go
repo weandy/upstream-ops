@@ -46,6 +46,7 @@ type Service struct {
 	mailWorker    *mailWorker
 	analytics     *AnalyticsCache
 	analyticsSync map[uint]analyticsSyncWorker
+	usageAudit    usageAuditState
 	deps          ServiceDeps
 	poller        *Poller
 	mu            sync.Mutex
@@ -97,7 +98,11 @@ func NewService(deps ServiceDeps) *Service {
 		deps.Validator.UpdatePolicy(cfg.AllowLoopback, cfg.AllowedOrigins, cfg.AllowedCIDRs)
 	}
 	poller.SetPollingAllowed(IsPollingAllowed(deps.AuthActive, cfg))
-	return &Service{analytics: cache, analyticsSync: make(map[uint]analyticsSyncWorker), deps: deps, poller: poller, cfg: cfg, auth: deps.AuthActive, statsCache: make(map[uint]cachedAccountStats)}
+	return &Service{
+		analytics: cache, analyticsSync: make(map[uint]analyticsSyncWorker), deps: deps, poller: poller,
+		cfg: cfg, auth: deps.AuthActive, statsCache: make(map[uint]cachedAccountStats),
+		usageAudit: usageAuditState{batchSeconds: cfg.BatchTimeoutSeconds, authActive: deps.AuthActive},
+	}
 }
 
 // SetNotifier 注入专用直投通知器（零广播、不碰旧 fanout 与 notification_cooldowns）。
@@ -142,6 +147,7 @@ func (s *Service) Start() error {
 	}
 	s.poller.Start()
 	s.active = true
+	s.usageAudit.setStopped(false)
 	for _, inst := range instances {
 		s.reconcileAnalyticsSync(inst)
 	}
@@ -153,6 +159,7 @@ func (s *Service) Stop() {
 	defer s.lifecycle.Unlock()
 	s.mu.Lock()
 	s.active = false
+	s.usageAudit.setStopped(true)
 	s.stopAnalyticsSync(0)
 	w := s.mailWorker
 	s.mailWorker = nil
@@ -169,9 +176,11 @@ func (s *Service) ApplyRuntimeConfig(authActive bool, siteCfg config.SiteOpsConf
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	siteCfg = copySiteOpsConfig(siteCfg)
+	s.usageAudit.changePolicy(siteCfg.BatchTimeoutSeconds, authActive, true)
 	s.poller.applyRuntimeConfig(IsPollingAllowed(authActive, siteCfg), siteCfg, proxyCfg, upstreamCfg)
 	s.invalidateAnalytics(0, "policy")
 	s.cfg, s.auth = siteCfg, authActive
+	s.usageAudit.changePolicy(siteCfg.BatchTimeoutSeconds, authActive, false)
 	s.stopAnalyticsSync(0)
 	if s.active && IsPollingAllowed(authActive, siteCfg) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(siteCfg.BatchTimeoutSeconds)*time.Second)
@@ -284,6 +293,7 @@ func (s *Service) UpdateInstance(ctx context.Context, id uint, input UpdateInsta
 	if err := s.deps.Store.UpdateInstance(ctx, &inst); err != nil {
 		return nil, err
 	}
+	s.usageAudit.invalidate(id)
 	if s.mailWorker != nil {
 		s.mailWorker.interrupt(id, 0, false)
 	}
@@ -424,6 +434,7 @@ func (s *Service) DeleteInstance(ctx context.Context, id uint) error {
 	if err != nil {
 		return err
 	}
+	s.usageAudit.invalidate(id)
 	s.stopAnalyticsSync(id)
 	s.invalidateAnalytics(id, "delete")
 	s.poller.RemoveInstance(id)
@@ -434,6 +445,7 @@ func (s *Service) DeleteInstance(ctx context.Context, id uint) error {
 		}
 		return err
 	}
+	s.usageAudit.invalidate(id)
 	if s.mailWorker != nil {
 		s.mailWorker.interrupt(id, 0, false)
 	}
@@ -495,7 +507,7 @@ func (s *Service) GetSummary(ctx context.Context) (*SummaryResponse, error) {
 			LastReachability: inst.LastReachability, LastStatus: inst.LastStatus, HealthScore: inst.LastHealthScore,
 			ConcTrustState: QualityUnavailable, LastVersion: inst.LastVersion, LastObservedAt: inst.LastObservedAt,
 			LastVerifiedAt: inst.LastVerifiedAt,
-			LastErrorCode: inst.LastErrorCode, LastErrorSummary: inst.LastErrorSummary}
+			LastErrorCode:  inst.LastErrorCode, LastErrorSummary: inst.LastErrorSummary}
 		if snap, exists := latest[inst.ID]; exists && inst.LastObservedAt != nil {
 			item.SLAPercent1h, item.QPSCurrent = snap.SLAPercent1h, snap.QPSCurrent
 			item.ConcUsed, item.ConcMax, item.ConcTrustState = snap.ConcUsed, snap.ConcMax, FieldQualityState(snap.ConcTrustState)

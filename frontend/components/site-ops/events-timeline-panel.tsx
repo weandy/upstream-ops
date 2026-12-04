@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from "react"
 import {
+  AlertTriangle,
+  Bell,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
   FileText,
+  Loader2,
   RefreshCw,
   Send,
 } from "lucide-react"
@@ -100,9 +103,9 @@ function EventStateBadge({ state }: { state: string }) {
     return (
       <Badge
         variant="outline"
-        className="border-destructive/40 bg-destructive/10 text-destructive"
+        className="border-destructive/40 bg-destructive/10 text-destructive dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-300"
       >
-        <span aria-hidden="true" className="size-1.5 rounded-full bg-destructive" />
+        <span aria-hidden="true" className="size-1.5 rounded-full bg-destructive dark:bg-red-400" />
         告警中
       </Badge>
     )
@@ -214,14 +217,23 @@ function EventCard({ event }: { event: SiteOpsEventItem }) {
   const deliveries = event.deliveries ?? []
   const [expanded, setExpanded] = useState(deliveries.length > 0 && deliveries.length <= 3)
 
+  const accentBorder =
+    event.state === "firing" && event.severity === "critical"
+      ? "border-l-destructive dark:border-l-red-500"
+      : event.state === "firing"
+        ? "border-l-amber-500"
+        : event.state === "resolved"
+          ? "border-l-emerald-500"
+          : "border-l-border"
+
   return (
-    <article className="space-y-2.5 rounded-lg border bg-card p-3.5">
+    <article className={`space-y-2.5 rounded-xl border border-l-[3px] bg-card p-4 shadow-xs transition-colors hover:border-border/80 ${accentBorder}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <SeverityBadge severity={event.severity} />
           <EventStateBadge state={event.state} />
           {event.resource_key ? (
-            <span className="rounded border px-1.5 py-0.5 text-xs text-muted-foreground">
+            <span className="rounded-md border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
               {event.resource_key}
             </span>
           ) : null}
@@ -240,7 +252,7 @@ function EventCard({ event }: { event: SiteOpsEventItem }) {
       </div>
 
       <div className="space-y-1">
-        <h3 className="text-sm font-medium">{event.title}</h3>
+        <h3 className="text-sm font-semibold tracking-tight">{event.title}</h3>
         {event.summary ? (
           <p className="text-xs leading-relaxed text-muted-foreground">{event.summary}</p>
         ) : null}
@@ -257,7 +269,7 @@ function EventCard({ event }: { event: SiteOpsEventItem }) {
         </div>
       ) : null}
 
-      <div className="border-t pt-2">
+      <div className="border-t pt-2.5">
         {deliveries.length === 0 ? (
           <p className="text-xs text-muted-foreground">
             无渠道投递记录（未命中已启用自有站点运维订阅的通知渠道）
@@ -267,7 +279,7 @@ function EventCard({ event }: { event: SiteOpsEventItem }) {
             <button
               type="button"
               onClick={() => setExpanded((prev) => !prev)}
-              className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+              className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
             >
               {expanded ? (
                 <ChevronDown className="size-3.5" />
@@ -388,9 +400,12 @@ export function EventsTimelinePanel({
   const metrics = reportPreview?.metrics
 
   return (
-    <section className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-card px-3 py-2">
+    <section className="space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border bg-card p-3 shadow-xs">
         <div className="flex flex-wrap items-center gap-2">
+          <div className="flex size-7 items-center justify-center rounded-lg bg-primary/10 text-primary">
+            <Bell className="size-3.5" />
+          </div>
           <div className="flex flex-wrap gap-1">
             {(
               [
@@ -415,7 +430,7 @@ export function EventsTimelinePanel({
             value={severityFilter}
             onValueChange={(value) => setSeverityFilter(value as SeverityFilter)}
           >
-            <SelectTrigger className="h-8 w-28 text-xs" aria-label="按告警级别筛选">
+            <SelectTrigger size="sm" className="w-28 text-xs" aria-label="按告警级别筛选">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -428,12 +443,12 @@ export function EventsTimelinePanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="outline" className="h-8 text-xs" onClick={onReload} disabled={loading}>
+          <Button size="sm" variant="outline" className="h-8 gap-1.5 text-xs" onClick={onReload} disabled={loading}>
             <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
             刷新
           </Button>
 
-          <Button size="sm" className="h-8 text-xs" onClick={() => { void handleOpenReportPreview() }}>
+          <Button size="sm" className="h-8 gap-1.5 text-xs" onClick={() => { void handleOpenReportPreview() }}>
             <FileText className="size-3.5" />
             预览昨日日报
           </Button>
@@ -441,23 +456,25 @@ export function EventsTimelinePanel({
       </div>
 
       {error && (
-        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-3">
-          <p role="alert" className="text-sm text-destructive">
-            {error}
-          </p>
-          <Button size="sm" variant="outline" onClick={onReload} disabled={loading}>
-            <RefreshCw className={loading ? "animate-spin" : undefined} />
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/35 bg-destructive/10 p-3.5">
+          <div role="alert" className="flex items-center gap-2 text-xs text-destructive">
+            <AlertTriangle className="size-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <Button size="sm" variant="outline" className="h-8 text-xs" onClick={onReload} disabled={loading}>
+            <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
             重试
           </Button>
         </div>
       )}
 
       {!data && loading ? (
-        <p role="status" className="text-sm text-muted-foreground">
-          正在加载事件时间轴…
-        </p>
+        <div role="status" className="flex items-center gap-2 rounded-xl border bg-card px-4 py-6 text-xs text-muted-foreground shadow-xs">
+          <Loader2 className="size-4 animate-spin text-primary" />
+          <span>正在加载事件时间轴…</span>
+        </div>
       ) : filteredItems.length === 0 ? (
-        <div className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+        <div className="rounded-xl border border-dashed bg-muted/15 px-4 py-10 text-center text-xs text-muted-foreground">
           {items.length === 0
             ? "当前站点暂无状态跃迁或告警事件。"
             : "没有符合当前筛选条件的事件。"}
@@ -472,53 +489,62 @@ export function EventsTimelinePanel({
 
       {/* 运维日报预览与推送弹窗 */}
       <Dialog open={reportOpen} onOpenChange={setReportOpen}>
-        <DialogContent className="sm:max-w-3xl">
-          <DialogHeader>
-            <DialogTitle>
-              运维日报预览 · {reportPreview?.instance_name || instanceName}
-            </DialogTitle>
-            <DialogDescription>
-              {reportPreview
-                ? `统计日（UTC+8）：${reportPreview.date_utc8} · 生成于 ${formatUTC8DateTime(reportPreview.generated_at)}`
-                : "正在生成昨日 24 小时同窗聚合运维简报…"}
-            </DialogDescription>
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-3xl">
+          <DialogHeader className="border-b pb-3.5">
+            <div className="flex items-start gap-2.5">
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border bg-primary/10 text-primary">
+                <FileText className="size-4" />
+              </div>
+              <div>
+                <DialogTitle>
+                  运维日报预览 · {reportPreview?.instance_name || instanceName}
+                </DialogTitle>
+                <DialogDescription className="mt-0.5 text-xs">
+                  {reportPreview
+                    ? `统计日（UTC+8）：${reportPreview.date_utc8} · 生成于 ${formatUTC8DateTime(reportPreview.generated_at)}`
+                    : "正在生成昨日 24 小时同窗聚合运维简报…"}
+                </DialogDescription>
+              </div>
+            </div>
           </DialogHeader>
 
           {reportLoading ? (
-            <p role="status" className="py-6 text-center text-sm text-muted-foreground">
-              正在汇总昨日 24h 指标并生成日报…
-            </p>
+            <div role="status" className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
+              <Loader2 className="size-4 animate-spin text-primary" />
+              <span>正在汇总昨日 24h 指标并生成日报…</span>
+            </div>
           ) : reportError ? (
-            <div className="space-y-3 rounded-md border border-destructive/30 bg-destructive/5 p-4">
-              <p role="alert" className="text-sm text-destructive">
+            <div className="space-y-3 rounded-xl border border-destructive/35 bg-destructive/10 p-4">
+              <p role="alert" className="text-xs text-destructive">
                 {reportError}
               </p>
               <Button
                 size="sm"
                 variant="outline"
+                className="h-8 text-xs"
                 onClick={() => { void handleOpenReportPreview() }}
               >
-                <RefreshCw />
+                <RefreshCw className="size-3.5" />
                 重新生成预览
               </Button>
             </div>
           ) : reportPreview && metrics ? (
             <div className="space-y-4">
               {/* 昨日 24h 指标卡片 */}
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
                   <span>
                     统计窗口（UTC+8）：{formatUTC8DateTime(metrics.window_start_utc8)} ~{" "}
                     {formatUTC8DateTime(metrics.window_end_utc8)}
                   </span>
-                  <span className="tabular-nums">
+                  <span>
                     可达样本 {metrics.reachable_sample_count} / {metrics.sample_count}
                   </span>
                 </div>
 
                 <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                  <div className="space-y-1 rounded-md border bg-card p-3">
-                    <p className="text-xs text-muted-foreground">24h 加权 SLA</p>
+                  <div className="space-y-1 rounded-xl border bg-muted/20 p-3">
+                    <p className="text-[11px] font-medium text-muted-foreground">24h 加权 SLA</p>
                     <p className="text-base font-semibold tabular-nums">
                       {metrics.sla_percent_24h != null && Number.isFinite(metrics.sla_percent_24h) ? (
                         `${decimal(metrics.sla_percent_24h)}%`
@@ -536,8 +562,8 @@ export function EventsTimelinePanel({
                     ) : null}
                   </div>
 
-                  <div className="space-y-1 rounded-md border bg-card p-3">
-                    <p className="text-xs text-muted-foreground">24h P95 延迟</p>
+                  <div className="space-y-1 rounded-xl border bg-muted/20 p-3">
+                    <p className="text-[11px] font-medium text-muted-foreground">24h P95 延迟</p>
                     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm font-semibold tabular-nums">
                       <span>
                         TTFT{" "}
@@ -561,8 +587,8 @@ export function EventsTimelinePanel({
                     </p>
                   </div>
 
-                  <div className="space-y-1 rounded-md border bg-card p-3">
-                    <p className="text-xs text-muted-foreground">峰值并发</p>
+                  <div className="space-y-1 rounded-xl border bg-muted/20 p-3">
+                    <p className="text-[11px] font-medium text-muted-foreground">峰值并发</p>
                     <p className="text-base font-semibold tabular-nums">
                       {metrics.peak_conc_used != null || metrics.peak_conc_max != null ? (
                         <>
@@ -580,8 +606,8 @@ export function EventsTimelinePanel({
                     </p>
                   </div>
 
-                  <div className="space-y-1 rounded-md border bg-card p-3">
-                    <p className="text-xs text-muted-foreground">切号统计</p>
+                  <div className="space-y-1 rounded-xl border bg-muted/20 p-3">
+                    <p className="text-[11px] font-medium text-muted-foreground">切号统计</p>
                     <p className="text-base font-semibold tabular-nums">
                       累计 {metrics.total_switches_1m} 次
                     </p>
@@ -590,8 +616,8 @@ export function EventsTimelinePanel({
                     </p>
                   </div>
 
-                  <div className="space-y-1 rounded-md border bg-card p-3">
-                    <p className="text-xs text-muted-foreground">当前活跃告警</p>
+                  <div className="space-y-1 rounded-xl border bg-muted/20 p-3">
+                    <p className="text-[11px] font-medium text-muted-foreground">当前活跃告警</p>
                     <p
                       className={
                         metrics.active_firing_alerts > 0
@@ -609,8 +635,8 @@ export function EventsTimelinePanel({
               </div>
 
               {/* Markdown 正文 */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
+              <div className="overflow-hidden rounded-xl border bg-card">
+                <div className="flex items-center justify-between gap-2 border-b bg-muted/25 px-3.5 py-2">
                   <p className="text-xs font-medium text-muted-foreground">
                     日报主题与 Markdown 正文
                   </p>
@@ -618,7 +644,7 @@ export function EventsTimelinePanel({
                     type="button"
                     size="sm"
                     variant="outline"
-                    className="h-7 text-xs"
+                    className="h-7 gap-1 text-xs"
                     onClick={() => { void handleCopyMarkdown() }}
                   >
                     {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
@@ -626,11 +652,11 @@ export function EventsTimelinePanel({
                   </Button>
                 </div>
                 {reportPreview.subject ? (
-                  <div className="rounded-md border bg-muted/40 px-3 py-2 text-xs font-medium">
+                  <div className="border-b bg-muted/15 px-3.5 py-2 text-xs font-medium">
                     {reportPreview.subject}
                   </div>
                 ) : null}
-                <pre className="max-h-72 overflow-y-auto rounded-md border bg-muted/20 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words">
+                <pre className="max-h-72 overflow-y-auto p-3.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words">
                   {reportPreview.body}
                 </pre>
               </div>
@@ -643,9 +669,9 @@ export function EventsTimelinePanel({
               ) : null}
 
               {sendResult ? (
-                <div className="space-y-2 rounded-md border bg-muted/20 p-3">
+                <div className="space-y-2 rounded-xl border bg-muted/20 p-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-medium">推送结果</span>
+                    <span className="font-semibold">推送结果</span>
                     <span className="text-muted-foreground tabular-nums">
                       命中订阅渠道 {sendResult.matched_targets} 个
                     </span>
@@ -666,7 +692,7 @@ export function EventsTimelinePanel({
             </div>
           ) : null}
 
-          <DialogFooter>
+          <DialogFooter className="border-t pt-3.5">
             <Button
               type="button"
               variant="outline"
@@ -678,6 +704,7 @@ export function EventsTimelinePanel({
             {reportPreview && (
               <Button
                 type="button"
+                className="gap-1.5"
                 onClick={() => { void handleSendReport() }}
                 disabled={sendingReport || reportLoading}
               >

@@ -1,5 +1,16 @@
 import { useMemo, useState, type FormEvent } from "react"
-import { ArrowDown, ArrowUp, ArrowUpDown, Pencil, RefreshCw, Search } from "lucide-react"
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  BarChart3,
+  Coins,
+  Loader2,
+  Pencil,
+  RefreshCw,
+  Search,
+} from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -109,16 +120,23 @@ function CostEditDialog({
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !saving) onClose() }}>
       <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>设置本地参考月租</DialogTitle>
-          <DialogDescription>
-            账号 {item.name || `#${item.account_id}`} · {item.platform}。仅保存在本地，用于对比 30 日产出与月租成本。
-          </DialogDescription>
+        <DialogHeader className="border-b pb-3.5">
+          <div className="flex items-start gap-2.5">
+            <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border bg-primary/10 text-primary">
+              <Coins className="size-4" />
+            </div>
+            <div>
+              <DialogTitle>设置本地参考月租</DialogTitle>
+              <DialogDescription className="mt-0.5 text-xs">
+                账号 {item.name || `#${item.account_id}`} · {item.platform}。仅保存在本地，用于对比 30 日产出与月租成本。
+              </DialogDescription>
+            </div>
+          </div>
         </DialogHeader>
         <form onSubmit={handleSubmit} className="space-y-4">
           <fieldset disabled={saving} className="space-y-3">
             <div className="space-y-1.5">
-              <Label htmlFor="site-ops-monthly-cost">参考月租 USD</Label>
+              <Label htmlFor="site-ops-monthly-cost" className="text-xs">参考月租 USD</Label>
               <Input
                 id="site-ops-monthly-cost"
                 type="number"
@@ -131,7 +149,7 @@ function CostEditDialog({
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="site-ops-monthly-note">备注</Label>
+              <Label htmlFor="site-ops-monthly-note" className="text-xs">备注</Label>
               <Input
                 id="site-ops-monthly-note"
                 value={note}
@@ -142,11 +160,12 @@ function CostEditDialog({
             </div>
           </fieldset>
           {submitError && (
-            <p role="alert" className="text-xs text-destructive">
-              {submitError}
-            </p>
+            <div role="alert" className="flex items-start gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+              <span>{submitError}</span>
+            </div>
           )}
-          <DialogFooter>
+          <DialogFooter className="border-t pt-3.5">
             <Button type="button" variant="outline" disabled={saving} onClick={onClose}>
               取消
             </Button>
@@ -242,13 +261,14 @@ export function AccountEfficiencyPanel({
 
   if (error && !data) {
     return (
-      <div className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-4">
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/35 bg-destructive/10 p-4">
+        <div role="alert" className="flex items-center gap-2 text-xs text-destructive">
+          <AlertTriangle className="size-4 shrink-0" />
+          <span>{error}</span>
+        </div>
         {onReload && (
-          <Button size="sm" variant="outline" onClick={onReload} disabled={loading}>
-            <RefreshCw className={loading ? "animate-spin" : undefined} />
+          <Button size="sm" variant="outline" className="h-8 text-xs" onClick={onReload} disabled={loading}>
+            <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
             重试
           </Button>
         )}
@@ -258,17 +278,18 @@ export function AccountEfficiencyPanel({
 
   if (!data && loading) {
     return (
-      <p role="status" className="text-sm text-muted-foreground">
-        正在加载单号成本数据…
-      </p>
+      <div role="status" className="flex items-center gap-2 rounded-xl border bg-card px-4 py-6 text-xs text-muted-foreground shadow-xs">
+        <Loader2 className="size-4 animate-spin text-primary" />
+        <span>正在加载单号成本数据…</span>
+      </div>
     )
   }
 
   if (!data) {
     return (
-      <p role="status" className="rounded-lg border border-dashed p-5 text-sm text-muted-foreground">
+      <div role="status" className="rounded-xl border border-dashed bg-muted/15 px-4 py-8 text-center text-xs text-muted-foreground">
         暂无单号成本数据。
-      </p>
+      </div>
     )
   }
 
@@ -285,9 +306,9 @@ export function AccountEfficiencyPanel({
   )
 
   return (
-    <section className="space-y-3">
+    <section className="space-y-3.5">
       {/* 共享筛选栏：同时驱动上方排行条和下方全表 */}
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-card px-3 py-2">
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-3 shadow-xs">
         <div className="flex flex-wrap gap-1">
           <Button
             size="sm"
@@ -322,15 +343,15 @@ export function AccountEfficiencyPanel({
         </div>
 
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          <div className="inline-flex gap-0.5 rounded-md bg-muted p-0.5">
+          <div className="inline-flex gap-0.5 rounded-lg border bg-muted/50 p-0.5">
             {(["d30", "today", "perConc"] as const).map((k) => (
               <button
                 key={k}
                 type="button"
                 onClick={() => handleMetric(k)}
-                className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
                   metric === k
-                    ? "bg-card text-foreground shadow-xs"
+                    ? "bg-background text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground"
                 }`}
               >
@@ -339,8 +360,8 @@ export function AccountEfficiencyPanel({
             ))}
           </div>
           {onReload && (
-            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={onReload} disabled={loading}>
-              <RefreshCw className={`size-3 ${loading ? "animate-spin" : ""}`} />
+            <Button size="sm" variant="outline" className="h-8 gap-1.5 text-xs" onClick={onReload} disabled={loading}>
+              <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
               刷新
             </Button>
           )}
@@ -348,108 +369,113 @@ export function AccountEfficiencyPanel({
       </div>
 
       {/* 上方图表：单号产出排行（随筛选和口径实时重画） */}
-      <div className="space-y-2 rounded-lg border bg-card p-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="overflow-hidden rounded-xl border bg-card shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/25 px-4 py-3">
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold">单号产出排行</h2>
+            <div className="flex size-7 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <BarChart3 className="size-3.5" />
+            </div>
+            <h2 className="text-sm font-semibold tracking-tight">单号产出排行</h2>
             <FieldQualityBadge quality={trustState} />
           </div>
-          <span className="text-xs text-muted-foreground">
+          <span className="text-xs text-muted-foreground tabular-nums">
             按{metricLabels[metric]}
             {sortDir === "desc" ? "降序" : "升序"} · 观测 {formatUTC8DateTime(data.observed_at)}
           </span>
         </div>
 
-        {filteredItems.length === 0 ? (
-          <p className="rounded-md border border-dashed py-6 text-center text-xs text-muted-foreground">
-            没有符合当前筛选条件的账号
-          </p>
-        ) : (
-          <div className="space-y-1.5">
-            {filteredItems.map((item) => {
-              const val =
-                metric === "today"
-                  ? item.today_user_cost
-                  : metric === "perConc"
-                    ? (item.output_per_concurrency_usd ?? 0)
-                    : item.user_cost_30d
-              const w = val > 0 ? Math.max(3, Math.round((val / maxVal) * 100)) : 0
-              const hi = hoverId === item.account_id
-              return (
-                <div
-                  key={item.account_id}
-                  onMouseEnter={() => setHoverId(item.account_id)}
-                  onMouseLeave={() => setHoverId(null)}
-                  className={`space-y-1 rounded-md border px-2 py-1 transition-colors ${
-                    hi
-                      ? "border-primary/40 bg-primary/5"
-                      : "border-transparent hover:bg-muted/40"
-                  }`}
-                >
-                  <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
-                    <span className="font-medium">
-                      {item.name || `账号 #${item.account_id}`}{" "}
-                      <span className="text-[11px] font-normal text-muted-foreground">
-                        {item.platform} · {item.current_concurrency} 并发
+        <div className="p-4">
+          {filteredItems.length === 0 ? (
+            <p className="rounded-lg border border-dashed bg-muted/15 py-8 text-center text-xs text-muted-foreground">
+              没有符合当前筛选条件的账号
+            </p>
+          ) : (
+            <div className="space-y-1.5">
+              {filteredItems.map((item) => {
+                const val =
+                  metric === "today"
+                    ? item.today_user_cost
+                    : metric === "perConc"
+                      ? (item.output_per_concurrency_usd ?? 0)
+                      : item.user_cost_30d
+                const w = val > 0 ? Math.max(3, Math.round((val / maxVal) * 100)) : 0
+                const hi = hoverId === item.account_id
+                return (
+                  <div
+                    key={item.account_id}
+                    onMouseEnter={() => setHoverId(item.account_id)}
+                    onMouseLeave={() => setHoverId(null)}
+                    className={`space-y-1.5 rounded-lg border px-2.5 py-2 transition-colors ${
+                      hi
+                        ? "border-primary/40 bg-primary/5"
+                        : "border-transparent hover:bg-muted/40"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                      <span className="font-medium">
+                        {item.name || `账号 #${item.account_id}`}{" "}
+                        <span className="text-[11px] font-normal text-muted-foreground">
+                          {item.platform} · {item.current_concurrency} 并发
+                        </span>
                       </span>
-                    </span>
-                    <span className="text-[11px] font-semibold tabular-nums">
-                      {metric === "perConc"
-                        ? item.output_per_concurrency_usd != null
-                          ? `${money(item.output_per_concurrency_usd)} / 并发`
-                          : "—"
-                        : money(val)}
-                    </span>
+                      <span className="text-[11px] font-semibold tabular-nums">
+                        {metric === "perConc"
+                          ? item.output_per_concurrency_usd != null
+                            ? `${money(item.output_per_concurrency_usd)} / 并发`
+                            : "—"
+                          : money(val)}
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                      <div
+                        className="h-full rounded-full bg-primary transition-all"
+                        style={{ width: `${w}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
-                    <div
-                      className="h-full rounded-full bg-primary"
-                      style={{ width: `${w}%` }}
-                    />
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        )}
+                )
+              })}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* 下方常驻全量账号成本与月租明细 */}
-      <div className="rounded-lg border bg-card">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2.5">
-          <h3 className="text-sm font-semibold">账号成本与月租明细</h3>
+      <div className="overflow-hidden rounded-xl border bg-card shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/25 px-4 py-3">
+          <h3 className="text-sm font-semibold tracking-tight">账号成本与月租明细</h3>
           <span className="text-xs text-muted-foreground tabular-nums">
             显示 {filteredItems.length} / {items.length} 个账号
           </span>
         </div>
         <Table>
           <TableHeader>
-            <TableRow>
-              <TableHead>账号</TableHead>
-              <TableHead className="text-right">并发</TableHead>
+            <TableRow className="bg-muted/30">
+              <TableHead className="text-[11px]">账号</TableHead>
+              <TableHead className="text-right text-[11px]">并发</TableHead>
               <TableHead
-                className="cursor-pointer text-right select-none"
+                className="cursor-pointer text-right text-[11px] select-none"
                 onClick={() => handleMetric("today")}
               >
                 今日消耗
                 <SortIcon k="today" />
               </TableHead>
               <TableHead
-                className="cursor-pointer text-right select-none"
+                className="cursor-pointer text-right text-[11px] select-none"
                 onClick={() => handleMetric("d30")}
               >
                 30日消耗
                 <SortIcon k="d30" />
               </TableHead>
               <TableHead
-                className="cursor-pointer text-right select-none"
+                className="cursor-pointer text-right text-[11px] select-none"
                 onClick={() => handleMetric("perConc")}
               >
                 单并发日产
                 <SortIcon k="perConc" />
               </TableHead>
-              <TableHead className="text-right">本地参考月租</TableHead>
-              <TableHead className="text-right">操作</TableHead>
+              <TableHead className="text-right text-[11px]">本地参考月租</TableHead>
+              <TableHead className="text-right text-[11px]">操作</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>

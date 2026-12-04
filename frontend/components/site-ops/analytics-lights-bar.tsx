@@ -27,7 +27,7 @@ export function analyticsTime(iso?: string | null) {
 const levels = {
   green: [CircleCheck, "正常", "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"],
   amber: [TriangleAlert, "预警", "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"],
-  red: [CircleX, "异常", "border-destructive/40 bg-destructive/10 text-destructive"],
+  red: [CircleX, "异常", "border-destructive/40 bg-destructive/10 text-destructive dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-300"],
   unknown: [CircleHelp, "待确认", "text-muted-foreground"],
 } as const
 
@@ -160,7 +160,7 @@ export function AnalyticsLightsBar({
   return (
     <section
       aria-label="站点运行状态与预测规则"
-      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-card px-3 py-2 text-xs"
+      className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border bg-card px-3.5 py-2.5 text-xs shadow-xs"
     >
       <div className="flex flex-wrap items-center gap-2">
         <StatusPill
@@ -179,9 +179,9 @@ export function AnalyticsLightsBar({
           tooltip={backupTooltip}
         />
         <Button
-          variant="ghost"
+          variant="outline"
           size="sm"
-          className="h-7 px-2 text-xs text-muted-foreground"
+          className="h-7 rounded-full border-dashed px-2.5 text-xs text-muted-foreground hover:text-foreground"
           onClick={onCheck}
           disabled={busy || disabled}
         >
@@ -194,7 +194,7 @@ export function AnalyticsLightsBar({
                 : "检查通道监控"}
         </Button>
       </div>
-      <span className="text-xs text-muted-foreground tabular-nums">
+      <span className="rounded-md bg-muted/45 px-2.5 py-1 text-[11px] text-muted-foreground tabular-nums">
         接近用满 ≥{nearPct}% · 偏低 &lt;{lowPct}% · 峰值并发每分钟采样
       </span>
     </section>

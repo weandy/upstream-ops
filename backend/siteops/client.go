@@ -207,6 +207,21 @@ func (c *Client) cancelPrivateLocked(id uint) {
 	}
 }
 
+func (c *Client) trackPrivateLocked(id uint, cancel context.CancelFunc) *privateRequest {
+	request := &privateRequest{instanceID: id, cancel: cancel}
+	if c.privateRequests == nil {
+		c.privateRequests = make(map[*privateRequest]struct{})
+	}
+	c.privateRequests[request] = struct{}{}
+	return request
+}
+
+func (c *Client) untrackPrivate(request *privateRequest) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.privateRequests, request)
+}
+
 func (c *Client) signalSlots() {
 	close(c.changed)
 	c.changed = make(chan struct{})
@@ -324,6 +339,10 @@ func (c *Client) fetchShared(ctx context.Context, inst TargetEndpoint, spec requ
 		return failedFetch(meta, err)
 	}
 	c.mu.Lock()
+	if spec.endpoint == EndpointUsageLogs && !c.usageAuditScopeValidLocked(ctx) {
+		c.mu.Unlock()
+		return failedFetch(meta, ErrGenerationMismatch)
+	}
 	baseURL, err := c.guard.ValidateBaseURL(inst.BaseURL)
 	if err != nil {
 		c.mu.Unlock()
@@ -353,13 +372,10 @@ func (c *Client) fetchShared(ctx context.Context, inst TargetEndpoint, spec requ
 	if spec.bypassFlight {
 		runtime := c.runtime
 		privateCtx, cancel := context.WithCancel(ctx)
-		request := &privateRequest{instanceID: inst.InstanceID, cancel: cancel}
-		if c.privateRequests == nil {
-			c.privateRequests = make(map[*privateRequest]struct{})
-		}
-		c.privateRequests[request] = struct{}{}
+		request := c.trackPrivateLocked(inst.InstanceID, cancel)
 		c.mu.Unlock()
-		defer func() { cancel(); c.mu.Lock(); delete(c.privateRequests, request); c.mu.Unlock() }()
+		defer cancel()
+		defer c.untrackPrivate(request)
 		start := time.Now()
 		result := c.execute(privateCtx, runtime, key, inst, observation{}, spec.body, project)
 		result.meta.ETag = ""
@@ -696,7 +712,7 @@ func readAdminResponse(ctx context.Context, resp *http.Response, meta UpstreamFe
 		return failedFetch(meta, ErrRedirectBlocked)
 	}
 	if project == nil || (resp.StatusCode != http.StatusNotFound && (resp.StatusCode < 200 || resp.StatusCode >= 300)) {
-		if project != nil && resp.Body != nil {
+		if project != nil && resp.Body != nil && meta.Endpoint != EndpointUsageLogs {
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			if msg := extractUpstreamErrorSummary(snippet, key); msg != "" {
 				res := failedFetch(meta, errUpstreamStatus)
@@ -726,7 +742,7 @@ func readAdminResponse(ctx context.Context, resp *http.Response, meta UpstreamFe
 		}
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		if routeNotFound(body) {
+		if meta.Endpoint == EndpointUsageLogs || routeNotFound(body) {
 			return failedFetch(meta, ErrUnsupportedRoute)
 		}
 		res := failedFetch(meta, errUpstreamStatus)
@@ -742,7 +758,7 @@ func readAdminResponse(ctx context.Context, resp *http.Response, meta UpstreamFe
 	if err := ctx.Err(); err != nil {
 		return failedFetch(meta, err)
 	}
-	if tag := resp.Header.Get("ETag"); len(tag) <= 200 && etagFormat.MatchString(tag) &&
+	if tag := resp.Header.Get("ETag"); meta.Endpoint != EndpointUsageLogs && len(tag) <= 200 && etagFormat.MatchString(tag) &&
 		!strings.Contains(tag, key) && SanitizeErrorText(tag, 200) == tag {
 		meta.ETag = tag
 	}

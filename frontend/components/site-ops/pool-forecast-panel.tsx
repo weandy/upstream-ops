@@ -1,9 +1,11 @@
 import { Fragment, useMemo, useState } from "react"
 import {
   AlertTriangle,
+  CalendarClock,
   ChevronDown,
   ChevronRight,
   Info,
+  Loader2,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -454,13 +456,14 @@ export function PoolForecastPanel({
 
   if (error && !data) {
     return (
-      <div className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-4">
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/35 bg-destructive/10 p-4">
+        <div role="alert" className="flex items-center gap-2 text-xs text-destructive">
+          <AlertTriangle className="size-4 shrink-0" />
+          <span>{error}</span>
+        </div>
         {onReload && (
-          <Button size="sm" variant="outline" onClick={onReload} disabled={loading}>
-            <RefreshCw className={loading ? "animate-spin" : undefined} />
+          <Button size="sm" variant="outline" className="h-8 text-xs" onClick={onReload} disabled={loading}>
+            <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
             重试
           </Button>
         )}
@@ -470,20 +473,21 @@ export function PoolForecastPanel({
 
   if (!data && loading) {
     return (
-      <p role="status" className="text-sm text-muted-foreground">
-        正在加载号池重置周期预测…
-      </p>
+      <div role="status" className="flex items-center gap-2 rounded-xl border bg-card px-4 py-6 text-xs text-muted-foreground shadow-xs">
+        <Loader2 className="size-4 animate-spin text-primary" />
+        <span>正在加载号池重置周期预测…</span>
+      </div>
     )
   }
 
   if (!data) {
     return (
-      <p
+      <div
         role="status"
-        className="rounded-lg border border-dashed p-5 text-sm text-muted-foreground"
+        className="rounded-xl border border-dashed bg-muted/15 px-4 py-8 text-center text-xs text-muted-foreground"
       >
         暂无号池周期预测数据。
-      </p>
+      </div>
     )
   }
 
@@ -496,16 +500,16 @@ export function PoolForecastPanel({
     return (
       <div
         role="status"
-        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-900 dark:text-sky-200"
+        className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-sky-500/35 bg-sky-500/10 px-4 py-3 text-xs text-sky-900 dark:text-sky-200"
       >
-        <div className="flex items-start gap-2">
+        <div className="flex items-start gap-2.5">
           <Info className="mt-0.5 size-4 shrink-0 text-sky-600 dark:text-sky-300" />
-          <span>
+          <span className="leading-relaxed">
             当前站点 {data.unverified_count} 个订阅号未开启上游额度自动拉取，{data.excluded_payg_count} 个为按量账号；此处直接展示实际消耗与单并发产出。
           </span>
         </div>
         {onReload && (
-          <Button size="sm" variant="outline" className="h-7 text-xs" onClick={onReload} disabled={loading}>
+          <Button size="sm" variant="outline" className="h-7 gap-1.5 bg-background/70 text-xs" onClick={onReload} disabled={loading}>
             <RefreshCw className={`size-3 ${loading ? "animate-spin" : ""}`} />
             刷新
           </Button>
@@ -515,35 +519,39 @@ export function PoolForecastPanel({
   }
 
   return (
-    <section className="space-y-3">
-      <header className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-          <h2 className="text-sm font-semibold">上游号池额度预测</h2>
+    <section className="space-y-3.5">
+      <header className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex size-7 items-center justify-center rounded-lg bg-primary/10 text-primary">
+            <CalendarClock className="size-3.5" />
+          </div>
+          <h2 className="text-sm font-semibold tracking-tight">上游号池额度预测</h2>
           <FieldQualityBadge quality={trustState} />
           <MetricNote label="窗口重置说明">{resetNote}</MetricNote>
-          <span className="text-xs text-muted-foreground">
+          <span className="text-xs text-muted-foreground tabular-nums">
             观测 {formatUTC8DateTime(data.observed_at)}
           </span>
         </div>
         {onReload && (
-          <Button size="sm" variant="outline" className="h-7 text-xs" onClick={onReload} disabled={loading}>
-            <RefreshCw className={`size-3 ${loading ? "animate-spin" : ""}`} />
+          <Button size="sm" variant="outline" className="h-8 gap-1.5 text-xs" onClick={onReload} disabled={loading}>
+            <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
             刷新
           </Button>
         )}
       </header>
 
       {error && (
-        <p role="alert" className="text-xs text-destructive">
-          {error}
-        </p>
+        <div role="alert" className="flex items-center gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
+          <AlertTriangle className="size-4 shrink-0" />
+          <span>{error}</span>
+        </div>
       )}
 
       {/* 顶部断档预警横幅 */}
       {riskGroups.length > 0 && (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-md border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+          className="flex items-start gap-2.5 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs text-destructive"
         >
           <ShieldAlert className="mt-0.5 size-4 shrink-0" />
           <div className="space-y-1">
@@ -569,7 +577,7 @@ export function PoolForecastPanel({
       {data.proven_count === 0 ? (
         <div
           role="status"
-          className="flex items-start gap-2.5 rounded-md border border-sky-500/35 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-900 dark:text-sky-200"
+          className="flex items-start gap-2.5 rounded-xl border border-sky-500/35 bg-sky-500/10 px-4 py-3 text-xs text-sky-900 dark:text-sky-200"
         >
           <Info className="mt-0.5 size-4 shrink-0 text-sky-600 dark:text-sky-300" />
           <div className="space-y-1">
@@ -577,14 +585,14 @@ export function PoolForecastPanel({
             <p className="leading-relaxed text-sky-900/90 dark:text-sky-200/90">
               {passiveNote}
             </p>
-            <p className="text-[11px] text-sky-800/80 dark:text-sky-300/80 tabular-nums">
+            <p className="text-[11px] text-sky-800/80 tabular-nums dark:text-sky-300/80">
               准入矩阵分布：被动证实 {data.proven_count} · 未证实被动 {data.unverified_count} ·
               按量排除 {data.excluded_payg_count}
             </p>
           </div>
         </div>
       ) : (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border bg-muted/25 px-3.5 py-2 text-xs text-muted-foreground">
           <span className="tabular-nums">
             被动矩阵准入：被动证实 <strong className="text-foreground">{data.proven_count}</strong>{" "}
             · 未证实被动 <strong className="text-foreground">{data.unverified_count}</strong> ·
@@ -597,159 +605,164 @@ export function PoolForecastPanel({
         </div>
       )}
 
-      {/* 顶部紧凑风险状态统计卡片 */}
-      <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6">
-        <div className="flex items-center justify-between rounded-md border bg-card px-3 py-2 text-xs">
-          <span className="text-muted-foreground">已耗尽</span>
-          <span
-            className={
-              data.exhausted_count > 0
-                ? "text-sm font-semibold text-destructive tabular-nums"
-                : "text-sm font-semibold tabular-nums"
-            }
-          >
-            {data.exhausted_count}
-          </span>
-        </div>
-        <div className="flex items-center justify-between rounded-md border bg-card px-3 py-2 text-xs">
-          <span className="text-muted-foreground">高危耗尽</span>
-          <span
-            className={
-              data.will_exhaust_high_count > 0
-                ? "text-sm font-semibold text-destructive tabular-nums"
-                : "text-sm font-semibold tabular-nums"
-            }
-          >
-            {data.will_exhaust_high_count}
-          </span>
-        </div>
-        <div className="flex items-center justify-between rounded-md border bg-card px-3 py-2 text-xs">
-          <span className="text-muted-foreground">预计耗尽</span>
-          <span
-            className={
-              data.will_exhaust_count > 0
-                ? "text-sm font-semibold text-orange-700 tabular-nums dark:text-orange-300"
-                : "text-sm font-semibold tabular-nums"
-            }
-          >
-            {data.will_exhaust_count}
-          </span>
-        </div>
-        <div className="flex items-center justify-between rounded-md border bg-card px-3 py-2 text-xs">
-          <span className="text-muted-foreground">偏紧</span>
-          <span
-            className={
-              data.tight_count > 0
-                ? "text-sm font-semibold text-amber-700 tabular-nums dark:text-amber-300"
-                : "text-sm font-semibold tabular-nums"
-            }
-          >
-            {data.tight_count}
-          </span>
-        </div>
-        <div className="flex items-center justify-between rounded-md border bg-card px-3 py-2 text-xs">
-          <span className="text-muted-foreground">安全 / 闲置</span>
-          <span className="text-sm font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
-            {data.safe_or_idle_count}
-          </span>
-        </div>
-        <div className="flex items-center justify-between rounded-md border bg-card px-3 py-2 text-xs">
-          <span className="text-muted-foreground">数据不足</span>
-          <span className="text-sm font-semibold text-muted-foreground tabular-nums">
-            {data.insufficient_count}
-          </span>
-        </div>
+      {/* 顶部风险状态统计卡片（可点击快速筛选） */}
+      <div className="grid gap-2.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6">
+        {(
+          [
+            {
+              key: "exhausted" as const,
+              label: "已耗尽",
+              value: data.exhausted_count,
+              activeTone: data.exhausted_count > 0 ? "text-destructive" : "text-foreground",
+              borderTone: data.exhausted_count > 0 ? "border-destructive/35 bg-destructive/5" : "bg-card",
+            },
+            {
+              key: "will_exhaust_high" as const,
+              label: "高危耗尽",
+              value: data.will_exhaust_high_count,
+              activeTone: data.will_exhaust_high_count > 0 ? "text-destructive" : "text-foreground",
+              borderTone: data.will_exhaust_high_count > 0 ? "border-destructive/35 bg-destructive/5" : "bg-card",
+            },
+            {
+              key: "will_exhaust" as const,
+              label: "预计耗尽",
+              value: data.will_exhaust_count,
+              activeTone: data.will_exhaust_count > 0 ? "text-orange-700 dark:text-orange-300" : "text-foreground",
+              borderTone: data.will_exhaust_count > 0 ? "border-orange-500/35 bg-orange-500/5" : "bg-card",
+            },
+            {
+              key: "tight" as const,
+              label: "偏紧",
+              value: data.tight_count,
+              activeTone: data.tight_count > 0 ? "text-amber-700 dark:text-amber-300" : "text-foreground",
+              borderTone: data.tight_count > 0 ? "border-amber-500/35 bg-amber-500/5" : "bg-card",
+            },
+            {
+              key: "safe_idle" as const,
+              label: "安全 / 闲置",
+              value: data.safe_or_idle_count,
+              activeTone: "text-emerald-700 dark:text-emerald-300",
+              borderTone: "bg-card",
+            },
+            {
+              key: "insufficient_data" as const,
+              label: "数据不足",
+              value: data.insufficient_count,
+              activeTone: "text-muted-foreground",
+              borderTone: "bg-card",
+            },
+          ]
+        ).map((card) => {
+          const selected = riskFilter === card.key
+          return (
+            <button
+              key={card.key}
+              type="button"
+              aria-pressed={selected}
+              onClick={() => setRiskFilter((cur) => (cur === card.key ? "all" : card.key))}
+              className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-xs shadow-xs transition-all hover:border-primary/40 ${
+                selected ? "border-primary ring-1 ring-primary/25" : card.borderTone
+              }`}
+            >
+              <span className="text-muted-foreground">{card.label}</span>
+              <span className={`text-base font-semibold tabular-nums ${card.activeTone}`}>
+                {card.value}
+              </span>
+            </button>
+          )
+        })}
       </div>
 
       {/* 分组断档风险概览（仅在有分组时显示） */}
       {groups.length > 0 && (
-        <div className="space-y-2">
-          <h3 className="text-xs font-medium text-muted-foreground">分组断档风险概览</h3>
-          <div className="rounded-lg border bg-card">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>分组</TableHead>
-                  <TableHead>平台</TableHead>
-                  <TableHead>被动证实号</TableHead>
-                  <TableHead>未证实 / 按量排除</TableHead>
-                  <TableHead>耗尽 / 高危 / 预计 / 偏紧</TableHead>
-                  <TableHead>安全 / 不足</TableHead>
-                  <TableHead>高危占比</TableHead>
-                  <TableHead>断档评估</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {groups.map((group) => (
-                  <TableRow key={group.group_id}>
-                    <TableCell className="font-medium">{group.group_name}</TableCell>
-                    <TableCell>{group.platform || "—"}</TableCell>
-                    <TableCell className="tabular-nums">{group.proven_accounts}</TableCell>
-                    <TableCell className="text-xs text-muted-foreground tabular-nums">
-                      {group.unverified_accounts} / {group.excluded_payg_accounts}
-                    </TableCell>
-                    <TableCell className="text-xs tabular-nums">
-                      <span className={group.exhausted_count > 0 ? "font-semibold text-destructive" : undefined}>
-                        {group.exhausted_count}
-                      </span>
-                      {" / "}
-                      <span className={group.will_exhaust_high_count > 0 ? "font-semibold text-destructive" : undefined}>
-                        {group.will_exhaust_high_count}
-                      </span>
-                      {" / "}
-                      <span className={group.will_exhaust_count > 0 ? "font-medium text-orange-700 dark:text-orange-300" : undefined}>
-                        {group.will_exhaust_count}
-                      </span>
-                      {" / "}
-                      <span className={group.tight_count > 0 ? "text-amber-700 dark:text-amber-300" : undefined}>
-                        {group.tight_count}
-                      </span>
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground tabular-nums">
-                      {group.safe_or_idle_count} / {group.insufficient_data_count}
-                    </TableCell>
-                    <TableCell className="tabular-nums">
-                      {group.high_risk_ratio_pct != null && Number.isFinite(group.high_risk_ratio_pct)
-                        ? `${decimal(group.high_risk_ratio_pct, 1)}%`
-                        : "—"}
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex flex-col gap-0.5">
-                        {group.cannot_sustain_risk ? (
-                          <Badge variant="destructive" className="w-fit">
-                            <AlertTriangle className="size-3" />
-                            可能断档
-                          </Badge>
-                        ) : (
-                          <Badge
-                            variant="outline"
-                            className="w-fit border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                          >
-                            可稳撑
-                          </Badge>
-                        )}
-                        {group.risk_note ? (
-                          <span className="max-w-52 text-[11px] text-muted-foreground">
-                            {group.risk_note}
-                          </span>
-                        ) : null}
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
+        <div className="overflow-hidden rounded-xl border bg-card shadow-xs">
+          <div className="flex items-center justify-between border-b bg-muted/25 px-4 py-2.5">
+            <h3 className="text-xs font-semibold text-foreground">分组断档风险概览</h3>
+            <span className="text-[11px] text-muted-foreground tabular-nums">共 {groups.length} 个分组</span>
           </div>
+          <Table>
+            <TableHeader>
+              <TableRow className="bg-muted/30">
+                <TableHead className="text-[11px]">分组</TableHead>
+                <TableHead className="text-[11px]">平台</TableHead>
+                <TableHead className="text-[11px]">被动证实号</TableHead>
+                <TableHead className="text-[11px]">未证实 / 按量排除</TableHead>
+                <TableHead className="text-[11px]">耗尽 / 高危 / 预计 / 偏紧</TableHead>
+                <TableHead className="text-[11px]">安全 / 不足</TableHead>
+                <TableHead className="text-[11px]">高危占比</TableHead>
+                <TableHead className="text-[11px]">断档评估</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {groups.map((group) => (
+                <TableRow key={group.group_id} className="hover:bg-muted/35">
+                  <TableCell className="text-xs font-medium">{group.group_name}</TableCell>
+                  <TableCell className="text-xs text-muted-foreground">{group.platform || "—"}</TableCell>
+                  <TableCell className="text-xs tabular-nums">{group.proven_accounts}</TableCell>
+                  <TableCell className="text-xs text-muted-foreground tabular-nums">
+                    {group.unverified_accounts} / {group.excluded_payg_accounts}
+                  </TableCell>
+                  <TableCell className="text-xs tabular-nums">
+                    <span className={group.exhausted_count > 0 ? "font-semibold text-destructive" : undefined}>
+                      {group.exhausted_count}
+                    </span>
+                    {" / "}
+                    <span className={group.will_exhaust_high_count > 0 ? "font-semibold text-destructive" : undefined}>
+                      {group.will_exhaust_high_count}
+                    </span>
+                    {" / "}
+                    <span className={group.will_exhaust_count > 0 ? "font-medium text-orange-700 dark:text-orange-300" : undefined}>
+                      {group.will_exhaust_count}
+                    </span>
+                    {" / "}
+                    <span className={group.tight_count > 0 ? "text-amber-700 dark:text-amber-300" : undefined}>
+                      {group.tight_count}
+                    </span>
+                  </TableCell>
+                  <TableCell className="text-xs text-muted-foreground tabular-nums">
+                    {group.safe_or_idle_count} / {group.insufficient_data_count}
+                  </TableCell>
+                  <TableCell className="text-xs tabular-nums">
+                    {group.high_risk_ratio_pct != null && Number.isFinite(group.high_risk_ratio_pct)
+                      ? `${decimal(group.high_risk_ratio_pct, 1)}%`
+                      : "—"}
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex flex-col gap-0.5">
+                      {group.cannot_sustain_risk ? (
+                        <Badge variant="destructive" className="w-fit gap-1">
+                          <AlertTriangle className="size-3" />
+                          可能断档
+                        </Badge>
+                      ) : (
+                        <Badge
+                          variant="outline"
+                          className="w-fit border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        >
+                          可稳撑
+                        </Badge>
+                      )}
+                      {group.risk_note ? (
+                        <span className="max-w-52 text-[11px] text-muted-foreground">
+                          {group.risk_note}
+                        </span>
+                      ) : null}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
         </div>
       )}
 
       {/* 账号窗口周期预测筛选条 */}
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-3 shadow-xs">
         <Select
           value={passiveFilter}
           onValueChange={(value) => setPassiveFilter(value as PassiveFilter)}
         >
-          <SelectTrigger className="h-8 w-40 text-xs" aria-label="按被动准入态筛选">
+          <SelectTrigger size="sm" className="w-40 text-xs" aria-label="按被动准入态筛选">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -764,7 +777,7 @@ export function PoolForecastPanel({
           value={riskFilter}
           onValueChange={(value) => setRiskFilter(value as RiskFilter)}
         >
-          <SelectTrigger className="h-8 w-40 text-xs" aria-label="按预测风险态筛选">
+          <SelectTrigger size="sm" className="w-40 text-xs" aria-label="按预测风险态筛选">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -796,19 +809,19 @@ export function PoolForecastPanel({
       </div>
 
       {/* 账号窗口周期预测明细表 */}
-      <div className="rounded-lg border bg-card">
+      <div className="overflow-hidden rounded-xl border bg-card shadow-xs">
         <Table>
           <TableHeader>
-            <TableRow>
+            <TableRow className="bg-muted/30">
               <TableHead className="w-8" />
-              <TableHead>账号 / ID</TableHead>
-              <TableHead>平台 / 类型</TableHead>
-              <TableHead>被动准入态</TableHead>
-              <TableHead>综合预测 / 置信度</TableHead>
-              <TableHead>最早阻塞窗</TableHead>
-              <TableHead>距耗尽 ETA / 距重置余量</TableHead>
-              <TableHead>窗口利用率概览</TableHead>
-              <TableHead>
+              <TableHead className="text-[11px]">账号 / ID</TableHead>
+              <TableHead className="text-[11px]">平台 / 类型</TableHead>
+              <TableHead className="text-[11px]">被动准入态</TableHead>
+              <TableHead className="text-[11px]">综合预测 / 置信度</TableHead>
+              <TableHead className="text-[11px]">最早阻塞窗</TableHead>
+              <TableHead className="text-[11px]">距耗尽 ETA / 距重置余量</TableHead>
+              <TableHead className="text-[11px]">窗口利用率概览</TableHead>
+              <TableHead className="text-[11px]">
                 <span className="inline-flex items-center gap-1">
                   账号到期（UTC+8）
                   <MetricNote label="账号到期与窗口重置口径分离">

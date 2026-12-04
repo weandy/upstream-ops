@@ -18,29 +18,75 @@ const qualityLabels: Record<SiteOpsFieldQualityState, [string, string]> = {
   unavailable: ["无数据", "暂无可用样本"],
 }
 
-const statusLabels: Record<SiteOpsInstanceStatus, [string, string]> = {
-  online: ["在线", "bg-emerald-500"],
-  degraded: ["降级", "bg-amber-500"],
-  offline: ["离线", "bg-red-500"],
-  auth_error: ["鉴权异常", "bg-red-500"],
-  paused_no_auth: ["已暂停", "bg-muted-foreground"],
-  pending: ["待观测", "bg-muted-foreground"],
+const statusLabels: Record<SiteOpsInstanceStatus, [string, string, string]> = {
+  online: [
+    "在线",
+    "bg-emerald-500",
+    "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  ],
+  degraded: [
+    "降级",
+    "bg-amber-500",
+    "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  ],
+  offline: [
+    "离线",
+    "bg-destructive dark:bg-red-400",
+    "border-destructive/40 bg-destructive/10 text-destructive dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-300",
+  ],
+  auth_error: [
+    "鉴权异常",
+    "bg-destructive dark:bg-red-400",
+    "border-destructive/40 bg-destructive/10 text-destructive dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-300",
+  ],
+  paused_no_auth: [
+    "已暂停",
+    "bg-muted-foreground",
+    "border-border bg-muted/60 text-muted-foreground",
+  ],
+  pending: [
+    "待观测",
+    "bg-muted-foreground",
+    "border-border bg-muted/50 text-muted-foreground",
+  ],
 }
 
-const capabilityLabels: Record<SiteOpsCapabilityState, string> = {
-  supported: "支持",
-  forbidden: "未授权",
-  ops_disabled: "Ops 已关闭",
-  unsupported: "不支持",
-  error: "探测异常",
-  unknown: "待探测",
+const capabilityMeta: Record<SiteOpsCapabilityState, [string, string]> = {
+  supported: [
+    "支持",
+    "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  ],
+  forbidden: [
+    "未授权",
+    "border-destructive/40 bg-destructive/10 text-destructive dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-300",
+  ],
+  ops_disabled: [
+    "Ops 已关闭",
+    "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  ],
+  unsupported: [
+    "不支持",
+    "border-border bg-muted/60 text-muted-foreground",
+  ],
+  error: [
+    "探测异常",
+    "border-destructive/40 bg-destructive/10 text-destructive dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-300",
+  ],
+  unknown: [
+    "待探测",
+    "border-border bg-muted/50 text-muted-foreground",
+  ],
 }
 
 export function MetricNote({ label, children }: { label: string; children: ReactNode }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <button type="button" aria-label={label} className="inline-flex text-muted-foreground">
+        <button
+          type="button"
+          aria-label={label}
+          className="inline-flex items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
           <Info className="size-3.5" />
         </button>
       </TooltipTrigger>
@@ -57,14 +103,18 @@ export function FieldQualityBadge({
   reason?: string
 }) {
   const [label, description] = qualityLabels[quality] ?? qualityLabels.unavailable
+  const toneClass =
+    quality === "trusted"
+      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+      : quality === "unverified_zero" || quality === "stale"
+        ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+        : quality === "unauthorized"
+          ? "border-destructive/40 bg-destructive/10 text-destructive dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-300"
+          : "border-border bg-muted/50 text-muted-foreground"
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Badge tabIndex={0} variant="outline" className={
-          quality === "unverified_zero" || quality === "stale"
-            ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-            : "text-muted-foreground"
-        }>
+        <Badge tabIndex={0} variant="outline" className={`font-medium ${toneClass}`}>
           {label}
         </Badge>
       </TooltipTrigger>
@@ -74,17 +124,22 @@ export function FieldQualityBadge({
 }
 
 export function InstanceStatusBadge({ status }: { status: SiteOpsInstanceStatus }) {
-  const [label, color] = statusLabels[status] ?? statusLabels.pending
+  const [label, dotColor, badgeClass] = statusLabels[status] ?? statusLabels.pending
   return (
-    <Badge variant="outline">
-      <span aria-hidden="true" className={`size-1.5 rounded-full ${color}`} />
+    <Badge variant="outline" className={`gap-1.5 font-medium ${badgeClass}`}>
+      <span aria-hidden="true" className={`size-1.5 rounded-full ${dotColor}`} />
       {label}
     </Badge>
   )
 }
 
 export function CapabilityStateBadge({ state }: { state: SiteOpsCapabilityState }) {
-  return <Badge variant="outline">{capabilityLabels[state] ?? capabilityLabels.unknown}</Badge>
+  const [label, badgeClass] = capabilityMeta[state] ?? capabilityMeta.unknown
+  return (
+    <Badge variant="outline" className={`font-medium ${badgeClass}`}>
+      {label}
+    </Badge>
+  )
 }
 
 export function MetricValue({
