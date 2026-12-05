@@ -1010,30 +1010,125 @@ export interface SiteOpsAnalyticsGroupOption {
   reference_price: SiteOpsAnalyticsReferencePriceView | null
 }
 
+export type SiteOpsUsageAuditID = string
+export type SiteOpsUsageAuditIDInput = string | number
+
 export type SiteOpsUsageAuditClientFamily =
   | "claude_code" | "codex_cli" | "cursor" | "cherry_studio" | "cline" | "roo_code"
   | "opencode" | "aider" | "lobechat" | "chatbox" | "nextchat" | "anthropic_sdk"
   | "openai_sdk" | "curl" | "python_http" | "go_http" | "node_http" | "browser"
   | "other" | "missing"
 
-export interface SiteOpsUsageAuditRequest {
+export interface SiteOpsUsageAuditEpoch {
   generation: number
   cred_gen: number
-  user_id?: number
-  api_key_id?: number
-  group_id?: number
-  model?: string
-  billing_type?: 0 | 1
-  start_date?: string
-  end_date?: string
-  ip?: string
-  ua?: string
-  ua_exact?: string
-  client_family?: SiteOpsUsageAuditClientFamily
+}
+
+export interface SiteOpsUsageAuditWindow {
+  from: string
+  to: string
+}
+
+export interface SiteOpsUsageAuditPagination {
   page?: number
   page_size?: number
-  scan_pages?: number
-  limit?: number
+}
+
+export interface SiteOpsUsageAuditPage<T> {
+  items: T[]
+  page: number
+  page_size: number
+  total: number
+  total_pages: number
+}
+
+export type SiteOpsUsageAuditDimension = "ip" | "ua" | "client" | "user" | "clues"
+
+export interface SiteOpsUsageAuditFilters {
+  user_ids?: SiteOpsUsageAuditIDInput[]
+  api_key_id?: SiteOpsUsageAuditIDInput | null
+  group_id?: SiteOpsUsageAuditIDInput | null
+  model?: string
+  billing_type?: 0 | 1 | null
+  ip?: string
+  ip_raw_exact?: string | null
+  ua?: string | null
+  ua_exact?: string | null
+  client_family?: SiteOpsUsageAuditClientFamily
+}
+
+export interface SiteOpsUsageAuditCoverage {
+  complete: boolean
+  covered_ranges: SiteOpsUsageAuditWindow[]
+  missing_ranges: SiteOpsUsageAuditWindow[]
+  expired_ranges: SiteOpsUsageAuditWindow[]
+}
+
+export interface SiteOpsUsageAuditDirectoryStatus {
+  state: "pending" | "syncing" | "ready" | "retry_wait" | "paused"
+  pending_users: number
+  last_success_at: string | null
+  reason_code: string
+}
+
+export type SiteOpsUsageAuditSyncState =
+  | "queued"
+  | "running"
+  | "backoff"
+  | "retry_wait"
+  | "idle"
+  | "blocked"
+  | "paused"
+
+export interface SiteOpsUsageAuditStatusRequest extends SiteOpsUsageAuditEpoch {
+  window: SiteOpsUsageAuditWindow
+}
+
+export interface SiteOpsUsageAuditEnsureRequest extends SiteOpsUsageAuditStatusRequest {
+  recheck?: boolean
+}
+
+export interface SiteOpsUsageAuditStatusResponse extends SiteOpsUsageAuditEpoch, SiteOpsUsageAuditCoverage {
+  instance_id: SiteOpsUsageAuditID
+  window: SiteOpsUsageAuditWindow
+  status: SiteOpsUsageAuditSyncState
+  data_revision: string
+  last_success_at: string | null
+  backoff_until: string | null
+  reason_code: string
+  progress: {
+    verified_days: number
+    committed_pages: number
+    current_date?: string
+    total_pages?: number
+  }
+  directory: SiteOpsUsageAuditDirectoryStatus
+}
+
+export interface SiteOpsUsageAuditUser {
+  user_id: SiteOpsUsageAuditID
+  email: string
+  state: "active" | "deleted" | "missing" | "pending"
+}
+
+export interface SiteOpsUsageAuditUsersSearchRequest extends SiteOpsUsageAuditEpoch, SiteOpsUsageAuditPagination {
+  q?: string
+  user_ids?: SiteOpsUsageAuditIDInput[]
+}
+
+export interface SiteOpsUsageAuditUsersSearchResponse extends SiteOpsUsageAuditPage<SiteOpsUsageAuditUser> {
+  directory: SiteOpsUsageAuditDirectoryStatus
+}
+
+export interface SiteOpsUsageAuditQueryRequest extends SiteOpsUsageAuditEpoch, SiteOpsUsageAuditPagination {
+  window: SiteOpsUsageAuditWindow
+  filters?: SiteOpsUsageAuditFilters
+  snapshot?: string
+}
+
+export interface SiteOpsUsageAuditBreakdownRequest extends SiteOpsUsageAuditEpoch, SiteOpsUsageAuditPagination {
+  snapshot: string
+  dimension: SiteOpsUsageAuditDimension
 }
 
 export interface SiteOpsUsageAuditCounts {
@@ -1042,20 +1137,21 @@ export interface SiteOpsUsageAuditCounts {
   actual_cost: number
 }
 
-export interface SiteOpsUsageAuditRecord {
-  id: number
-  user_id: number
-  api_key_id: number
-  account_id: number
-  group_id: number | null
+export interface SiteOpsUsageAuditItem {
+  id: SiteOpsUsageAuditID
+  user_id: SiteOpsUsageAuditID
+  api_key_id: SiteOpsUsageAuditID
+  account_id: SiteOpsUsageAuditID
+  group_id: SiteOpsUsageAuditID | null
   created_at: string
   model: string
   upstream_model: string
   inbound_endpoint: string
   billing_type: number
-  ip_address: string
+  ip_raw: string
   ip_ambiguous: boolean
-  user_agent: string
+  ip_family: 0 | 4 | 6
+  ua_raw: string
   client_family: SiteOpsUsageAuditClientFamily
   client_version: string
   input_tokens: number
@@ -1066,53 +1162,261 @@ export interface SiteOpsUsageAuditRecord {
   actual_cost: number
 }
 
-export type SiteOpsUsageAuditStopReason = "exhausted" | "page_limit" | "scan_limit" | "rate_limited" | "timeout"
-
-export interface SiteOpsUsageAuditClue {
-  kind: "multi_ip_key" | "multi_client_family_key" | "shared_ip_users" | "missing_telemetry"
-  api_key_id?: number
-  ip_addresses?: string[]
-  client_families?: SiteOpsUsageAuditClientFamily[]
-  user_ids?: number[]
-  requests: number
+export interface SiteOpsUsageAuditSummary extends SiteOpsUsageAuditCounts {
+  unique_ips: number
+  unique_user_agents: number
+  unique_client_families: number
+  unique_users: number
+  missing_ip_records: number
+  missing_ua_records: number
+  missing_telemetry_records: number
+  ambiguous_ip_records: number
 }
 
-export interface SiteOpsUsageAuditResponse {
-  instance_id: number
+export interface SiteOpsUsageAuditIPBucket extends SiteOpsUsageAuditCounts {
+  ip: string
+  ip_raw: string
+}
+
+export interface SiteOpsUsageAuditUABucket extends SiteOpsUsageAuditCounts {
+  ua_raw: string
+  client_family: SiteOpsUsageAuditClientFamily
+  client_version: string
+}
+
+export interface SiteOpsUsageAuditClientBucket extends SiteOpsUsageAuditCounts {
+  client_family: SiteOpsUsageAuditClientFamily
+}
+
+export interface SiteOpsUsageAuditUserBucket extends SiteOpsUsageAuditCounts, SiteOpsUsageAuditUser {}
+
+export type SiteOpsUsageAuditClue = { requests: number } & (
+  | { kind: "multi_ip_key"; api_key_id: SiteOpsUsageAuditID; ip_addresses: string[]; users?: SiteOpsUsageAuditUser[] }
+  | {
+      kind: "multi_client_family_key"
+      api_key_id: SiteOpsUsageAuditID
+      client_families: SiteOpsUsageAuditClientFamily[]
+      users?: SiteOpsUsageAuditUser[]
+    }
+  | { kind: "shared_ip_users"; ip_addresses: string[]; users: SiteOpsUsageAuditUser[] }
+  | { kind: "missing_telemetry" }
+)
+
+export interface SiteOpsUsageAuditQueryResponse
+  extends SiteOpsUsageAuditEpoch,
+    SiteOpsUsageAuditPage<SiteOpsUsageAuditItem> {
+  instance_id: SiteOpsUsageAuditID
+  window: SiteOpsUsageAuditWindow
+  data_revision: string
+  snapshot: string
+  coverage: SiteOpsUsageAuditCoverage
+  summary: SiteOpsUsageAuditSummary
+  ip_buckets: SiteOpsUsageAuditPage<SiteOpsUsageAuditIPBucket>
+  ua_buckets: SiteOpsUsageAuditPage<SiteOpsUsageAuditUABucket>
+  client_buckets: SiteOpsUsageAuditPage<SiteOpsUsageAuditClientBucket>
+  user_buckets: SiteOpsUsageAuditPage<SiteOpsUsageAuditUserBucket>
+  clues: SiteOpsUsageAuditPage<SiteOpsUsageAuditClue>
+}
+
+export type SiteOpsUsageAuditAnomalyPreset = "relaxed" | "standard" | "strict"
+export type SiteOpsUsageAuditAnomalyPresetOrCustom = SiteOpsUsageAuditAnomalyPreset | "custom"
+export type SiteOpsUsageAuditAnomalySeverity = "high" | "medium" | "low"
+export type SiteOpsUsageAuditAnomalyBillingType = 0 | 1
+
+export type SiteOpsUsageAuditAnomalyRuleKind =
+  | "concurrent_ip_subnets"
+  | "wide_ip_dispersion"
+  | "multi_client_key"
+  | "multi_ua_key"
+  | "shared_ip_users"
+  | "always_on_activity"
+  | "high_frequency_burst"
+  | "script_or_ambiguous_traffic"
+
+export interface SiteOpsUsageAuditAnomalyThresholds {
+  min_user_requests: number
+  concurrent_ip_subnets: number
+  concurrent_windows: number
+  wide_ip_subnets: number
+  multi_client_families: number
+  multi_ua_count: number
+  shared_ip_users: number
+  active_hours_24h: number
+  peak_10m_requests: number
+  script_or_ambiguous_pct: number
+  script_min_requests: number
+  subscription_boost: number
+}
+
+export type SiteOpsUsageAuditAnomalyConfigInput =
+  | { preset: SiteOpsUsageAuditAnomalyPreset; thresholds?: SiteOpsUsageAuditAnomalyThresholds }
+  | { preset: "custom"; thresholds: SiteOpsUsageAuditAnomalyThresholds }
+
+export type SiteOpsUsageAuditAnomalyConfigUpdate = {
   generation: number
-  cred_gen: number
-  start_date: string
-  end_date: string
-  page: number
-  page_size: number
-  scanned_pages: number
-  scanned_records: number
-  matched_records: number
-  covered_from: string | null
-  covered_to: string | null
-  upstream_total: number | null
-  upstream_total_exact: boolean
-  has_more: boolean
-  next_page: number | null
-  scan_truncated: boolean
-  stop_reason: SiteOpsUsageAuditStopReason
-  backoff_until: string | null
-  records_truncated: boolean
-  summary: SiteOpsUsageAuditCounts & {
-    unique_ips: number
-    unique_user_agents: number
-    unique_client_families: number
-    unique_users: number
-    missing_ip_records: number
-    missing_ua_records: number
-    ambiguous_ip_records: number
-  }
-  ip_buckets: (SiteOpsUsageAuditCounts & { ip_address: string })[]
-  ua_buckets: (SiteOpsUsageAuditCounts & Pick<SiteOpsUsageAuditRecord, "user_agent" | "client_family" | "client_version">)[]
-  client_buckets: (SiteOpsUsageAuditCounts & { client_family: SiteOpsUsageAuditClientFamily })[]
-  user_buckets: (SiteOpsUsageAuditCounts & { user_id: number })[]
-  clues: SiteOpsUsageAuditClue[]
-  records: SiteOpsUsageAuditRecord[]
+} & SiteOpsUsageAuditAnomalyConfigInput
+
+export interface SiteOpsUsageAuditAnomalyEffectiveConfig {
+  preset: SiteOpsUsageAuditAnomalyPresetOrCustom
+  thresholds: SiteOpsUsageAuditAnomalyThresholds
+}
+
+export interface SiteOpsUsageAuditAnomalyConfigResult
+  extends SiteOpsUsageAuditEpoch,
+    SiteOpsUsageAuditAnomalyEffectiveConfig {
+  instance_id: SiteOpsUsageAuditID
+  updated_at: string | null
+  presets: Record<SiteOpsUsageAuditAnomalyPreset, SiteOpsUsageAuditAnomalyThresholds>
+}
+
+export interface SiteOpsUsageAuditAnomalyRequest extends SiteOpsUsageAuditEpoch {
+  window: SiteOpsUsageAuditWindow
+  config_override?: SiteOpsUsageAuditAnomalyConfigInput
+  snapshot?: string
+}
+
+export interface SiteOpsUsageAuditAnomalyFilters {
+  billing_type?: SiteOpsUsageAuditAnomalyBillingType
+  severities?: SiteOpsUsageAuditAnomalySeverity[]
+  rule_kinds?: SiteOpsUsageAuditAnomalyRuleKind[]
+  q?: string
+}
+
+export interface SiteOpsUsageAuditAnomalyAnalyzeRequest
+  extends SiteOpsUsageAuditAnomalyRequest,
+    SiteOpsUsageAuditPagination {
+  filters?: SiteOpsUsageAuditAnomalyFilters
+}
+
+export interface SiteOpsUsageAuditAnomalyDetailRequest extends SiteOpsUsageAuditAnomalyRequest {
+  user_id: SiteOpsUsageAuditIDInput
+}
+
+export interface SiteOpsUsageAuditAnomalyResultMeta extends SiteOpsUsageAuditEpoch {
+  instance_id: SiteOpsUsageAuditID
+  window: SiteOpsUsageAuditWindow
+  data_revision: string
+  snapshot: string
+  coverage: SiteOpsUsageAuditCoverage
+  effective_config: SiteOpsUsageAuditAnomalyEffectiveConfig
+}
+
+export interface SiteOpsUsageAuditAnomalyReason {
+  kind: SiteOpsUsageAuditAnomalyRuleKind
+  severity: SiteOpsUsageAuditAnomalySeverity
+  score: number
+  title: string
+  summary: string
+  metrics: Record<string, unknown>
+}
+
+export interface SiteOpsUsageAuditAnomalyUser
+  extends SiteOpsUsageAuditUser,
+    SiteOpsUsageAuditCounts {
+  severity: SiteOpsUsageAuditAnomalySeverity
+  risk_score: number
+  billing_types: SiteOpsUsageAuditAnomalyBillingType[]
+  unique_ips: number
+  unique_subnets: number
+  unique_uas: number
+  unique_client_families: number
+  unique_keys: number
+  max_active_hours_24h: number
+  max_consecutive_hours: number
+  peak_10m_requests: number
+  first_seen_at: string
+  last_seen_at: string
+  reasons: SiteOpsUsageAuditAnomalyReason[]
+}
+
+export interface SiteOpsUsageAuditAnomalySummary {
+  analyzed_users: number
+  flagged_users: number
+  high_count: number
+  medium_count: number
+  low_count: number
+  total_requests: number
+  total_actual_cost: number
+  rule_counts: Record<SiteOpsUsageAuditAnomalyRuleKind, number>
+}
+
+export interface SiteOpsUsageAuditAnomalyAnalyzeResult
+  extends SiteOpsUsageAuditAnomalyResultMeta,
+    SiteOpsUsageAuditPage<SiteOpsUsageAuditAnomalyUser> {
+  summary: SiteOpsUsageAuditAnomalySummary
+}
+
+export interface SiteOpsUsageAuditAnomalyCollisionIP {
+  ip: string
+  ip_raw: string
+  subnet: string
+  requests: number
+  client_families: SiteOpsUsageAuditClientFamily[]
+  ua_samples: string[]
+}
+
+export interface SiteOpsUsageAuditAnomalyCollisionWindow {
+  start_at: string
+  end_at: string
+  api_key_id: SiteOpsUsageAuditID
+  subnet_count: number
+  ip_count: number
+  requests: number
+  ips: SiteOpsUsageAuditAnomalyCollisionIP[]
+}
+
+export interface SiteOpsUsageAuditAnomalySharedUser extends SiteOpsUsageAuditUser {
+  requests: number
+  first_seen_at: string
+  last_seen_at: string
+}
+
+export interface SiteOpsUsageAuditAnomalySharedIP {
+  ip: string
+  ip_raw: string
+  total_requests: number
+  user_requests: number
+  other_users: SiteOpsUsageAuditAnomalySharedUser[]
+}
+
+export interface SiteOpsUsageAuditAnomalyHour {
+  hour: number
+  requests: number
+  actual_cost: number
+  active_days: number
+}
+
+export interface SiteOpsUsageAuditAnomalyPeakWindow {
+  start_at: string
+  end_at: string
+  requests: number
+  actual_cost: number
+}
+
+export interface SiteOpsUsageAuditAnomalyKeyBreakdown {
+  api_key_id: SiteOpsUsageAuditID
+  requests: number
+  actual_cost: number
+  unique_ips: number
+  unique_subnets: number
+  unique_uas: number
+  client_families: SiteOpsUsageAuditClientFamily[]
+  top_ips: SiteOpsUsageAuditIPBucket[]
+  top_uas: SiteOpsUsageAuditUABucket[]
+  triggered_rules: SiteOpsUsageAuditAnomalyRuleKind[]
+}
+
+export interface SiteOpsUsageAuditAnomalyDetailResult
+  extends SiteOpsUsageAuditAnomalyResultMeta,
+    SiteOpsUsageAuditAnomalyUser {
+  collision_windows: SiteOpsUsageAuditAnomalyCollisionWindow[]
+  shared_ips: SiteOpsUsageAuditAnomalySharedIP[]
+  hourly_activity: SiteOpsUsageAuditAnomalyHour[]
+  peak_10m_window: SiteOpsUsageAuditAnomalyPeakWindow | null
+  key_breakdowns: SiteOpsUsageAuditAnomalyKeyBreakdown[]
+  top_ips: SiteOpsUsageAuditIPBucket[]
+  top_uas: SiteOpsUsageAuditUABucket[]
+  evidence_samples: SiteOpsUsageAuditItem[]
 }
 
 // ---------- 风控中心（/api/v1/admin/risk-control/*） ----------

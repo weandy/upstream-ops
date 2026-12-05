@@ -38,7 +38,9 @@ export type ErrorCode =
   | "MAIL_NO_RETRYABLE_ITEMS"
   | "MAIL_TEMPLATE_LIMIT_REACHED"
   | "MAIL_TEMPLATE_BUILTIN_PROTECTED"
-  | "MAIL_TEST_RATE_LIMITED"
+  | "MAIL_SMTP_CREDENTIALS_REQUIRED"
+  | "MAIL_SMTP_TEST_TIMEOUT"
+  | "MAIL_SMTP_TEST_CANCELLED"
   | "MAIL_BATCH_NOT_CANCELLABLE"
   | "MAIL_INSTANCE_DISABLED"
   | "MAIL_CLAIM_LOST"
@@ -104,18 +106,33 @@ export interface SaveMailSMTPInput extends MailScopeInput {
   reconnect_every: number
 }
 
+export interface MailTestDraft {
+  host: string
+  port: number
+  tls_mode: MailTLSMode
+  auth_mode: MailAuthMode
+  username?: string
+  password?: string
+  from_email?: string
+  from_name?: string
+  reply_to?: string
+}
+
 export interface MailTestInput extends MailScopeInput {
   expected_revision: number
   request_id: string
+  recipient_email?: string
+  draft?: MailTestDraft
 }
 
+export type MailTestStatus = "accepted" | "failed" | "uncertain"
+
 export interface MailTestResult {
-  batch_id: number
-  status: MailBatchStatus
-  from_masked: string
+  status: MailTestStatus
   smtp_stage: MailSMTPStage
   smtp_code: number
   error_code?: ErrorCode
+  recipient_source: "custom" | "from"
 }
 
 export interface MailCopyInput extends MailScopeInput {

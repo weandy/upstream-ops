@@ -22,7 +22,6 @@ type ServiceDeps struct {
 	MailStore      MailStore
 	MailClient     MailAudienceClient
 	MailSender     MailSMTPSender
-	mailEvidence   func(context.Context, storage.MailScopeKey, uint, *MailTestResult) error
 	AnalyticsStore AnalyticsStore
 	Store          Store
 	EventStore     EventStore
@@ -44,9 +43,10 @@ type ServiceDeps struct {
 type Service struct {
 	lifecycle     sync.Mutex
 	mailWorker    *mailWorker
+	mailTests     mailTestState
 	analytics     *AnalyticsCache
 	analyticsSync map[uint]analyticsSyncWorker
-	usageAudit    usageAuditState
+	usageAudit    usageAuditCoordinator
 	deps          ServiceDeps
 	poller        *Poller
 	mu            sync.Mutex
@@ -98,10 +98,16 @@ func NewService(deps ServiceDeps) *Service {
 		deps.Validator.UpdatePolicy(cfg.AllowLoopback, cfg.AllowedOrigins, cfg.AllowedCIDRs)
 	}
 	poller.SetPollingAllowed(IsPollingAllowed(deps.AuthActive, cfg))
+	var auditStore *storage.SiteOpsStore
+	if store, ok := deps.Store.(storageStore); ok {
+		auditStore = store.SiteOpsStore
+	}
 	return &Service{
 		analytics: cache, analyticsSync: make(map[uint]analyticsSyncWorker), deps: deps, poller: poller,
 		cfg: cfg, auth: deps.AuthActive, statsCache: make(map[uint]cachedAccountStats),
-		usageAudit: usageAuditState{batchSeconds: cfg.BatchTimeoutSeconds, authActive: deps.AuthActive},
+		usageAudit: usageAuditCoordinator{store: auditStore, retentionDays: config.DefaultSiteOpsUsageAuditDays,
+			active: make(map[uint]context.CancelFunc), snapshots: make(map[string]*usageAuditSnapshot),
+			anomalySnapshots: make(map[string]*usageAuditAnomalySnapshot), wake: make(chan struct{}, 1)},
 	}
 }
 
@@ -138,16 +144,24 @@ func (s *Service) Start() error {
 	s.analytics.mu.Unlock()
 	s.poller.SyncInstances(instances)
 	if s.deps.MailStore != nil {
+		if err := s.deps.MailStore.SettleLegacyMailTests(ctx, time.Now().UTC()); err != nil {
+			return err
+		}
 		w := newMailWorker(s)
 		if err := w.RecoverStaleMailWork(ctx); err != nil {
 			return err
 		}
 		s.mailWorker = w
-		go w.run()
+	}
+	if err := s.startUsageAudit(instances, ctx); err != nil {
+		s.mailWorker = nil
+		return err
+	}
+	if s.mailWorker != nil {
+		go s.mailWorker.run()
 	}
 	s.poller.Start()
 	s.active = true
-	s.usageAudit.setStopped(false)
 	for _, inst := range instances {
 		s.reconcileAnalyticsSync(inst)
 	}
@@ -159,11 +173,14 @@ func (s *Service) Stop() {
 	defer s.lifecycle.Unlock()
 	s.mu.Lock()
 	s.active = false
-	s.usageAudit.setStopped(true)
+	s.mailTests.mu.Lock()
+	s.mailTests.cancelLocked(0)
+	s.mailTests.mu.Unlock()
 	s.stopAnalyticsSync(0)
 	w := s.mailWorker
 	s.mailWorker = nil
 	s.mu.Unlock()
+	s.stopUsageAudit()
 	if w != nil {
 		w.Stop(8 * time.Second)
 	}
@@ -176,17 +193,26 @@ func (s *Service) ApplyRuntimeConfig(authActive bool, siteCfg config.SiteOpsConf
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	siteCfg = copySiteOpsConfig(siteCfg)
-	s.usageAudit.changePolicy(siteCfg.BatchTimeoutSeconds, authActive, true)
+	previousAuditProxy := s.usageAuditProxyBinding(true)
+	s.usageAudit.invalidate(0)
+	s.mailTests.mu.Lock()
+	s.mailTests.cancelLocked(0)
+	s.mailTests.mu.Unlock()
 	s.poller.applyRuntimeConfig(IsPollingAllowed(authActive, siteCfg), siteCfg, proxyCfg, upstreamCfg)
+	auditProxy := s.usageAuditProxyBinding(true)
 	s.invalidateAnalytics(0, "policy")
 	s.cfg, s.auth = siteCfg, authActive
-	s.usageAudit.changePolicy(siteCfg.BatchTimeoutSeconds, authActive, false)
 	s.stopAnalyticsSync(0)
 	if s.active && IsPollingAllowed(authActive, siteCfg) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(siteCfg.BatchTimeoutSeconds)*time.Second)
 		defer cancel()
 		if instances, err := s.deps.Store.ListInstances(ctx); err == nil {
 			for _, inst := range instances {
+				if s.usageAudit.store != nil && inst.ProxyEnabled && auditProxy != previousAuditProxy {
+					if err := s.usageAudit.store.InitUsageAudit(ctx, inst.ID, s.poller.now(), auditProxy); err != nil && s.deps.Log != nil {
+						s.deps.Log.Warn("site-ops usage audit proxy scope update failed", "instance_id", inst.ID)
+					}
+				}
 				s.reconcileAnalyticsSync(inst)
 			}
 		}
@@ -243,6 +269,7 @@ func (s *Service) CreateInstance(ctx context.Context, input CreateInstanceInput)
 	if err := s.deps.Store.CreateInstance(ctx, &inst); err != nil {
 		return nil, err
 	}
+	s.usageAudit.signal()
 	s.poller.ReconcileInstance(inst)
 	s.reconcileAnalyticsSync(inst)
 	view := s.instanceView(inst, IsPollingAllowed(s.auth, s.cfg))
@@ -290,7 +317,13 @@ func (s *Service) UpdateInstance(ctx context.Context, id uint, input UpdateInsta
 		inst.LastReachability, inst.LastStatus = string(ReachabilityUnknown), string(StatusPending)
 		inst.LastHealthScore, inst.LastObservedAt, inst.LastVerifiedAt, inst.BackoffUntil = nil, nil, nil, nil
 	}
-	if err := s.deps.Store.UpdateInstance(ctx, &inst); err != nil {
+	s.mailTests.mu.Lock()
+	err = s.deps.Store.UpdateInstance(ctx, &inst)
+	if err == nil {
+		s.mailTests.cancelLocked(id)
+	}
+	s.mailTests.mu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	s.usageAudit.invalidate(id)
@@ -298,7 +331,7 @@ func (s *Service) UpdateInstance(ctx context.Context, id uint, input UpdateInsta
 		s.mailWorker.interrupt(id, 0, false)
 	}
 	reason := "update"
-	if previous.BaseURL != inst.BaseURL || previous.CredGen != inst.CredGen {
+	if credentialTargetChanged(*previous, inst) {
 		reason = "target"
 	}
 	s.invalidateAnalytics(id, reason)
@@ -439,7 +472,13 @@ func (s *Service) DeleteInstance(ctx context.Context, id uint) error {
 	s.invalidateAnalytics(id, "delete")
 	s.poller.RemoveInstance(id)
 	s.invalidateStatsCacheLocked(id)
-	if err := s.deps.Store.DeleteInstance(ctx, id); err != nil {
+	s.mailTests.mu.Lock()
+	err = s.deps.Store.DeleteInstance(ctx, id)
+	if err == nil {
+		s.mailTests.cancelLocked(id)
+	}
+	s.mailTests.mu.Unlock()
+	if err != nil {
 		if !errors.Is(err, ErrInstanceNotFound) {
 			s.poller.ReconcileInstance(*inst)
 		}

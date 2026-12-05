@@ -8,6 +8,7 @@ import {
   Loader2,
   Mail,
   Plus,
+  Radar,
   RefreshCw,
   Server,
   ServerCog,
@@ -22,6 +23,7 @@ import { useConfirm } from "@/components/ui/confirm-dialog"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { AccountEfficiencyPanel } from "@/components/site-ops/account-efficiency-panel"
 import { AnalyticsPanel } from "@/components/site-ops/analytics-panel"
+import { AnalyticsUsageAudit } from "@/components/site-ops/analytics-usage-audit"
 import { AccountsStatusPanel } from "@/components/site-ops/accounts-status-panel"
 import { CapabilityDrawer } from "@/components/site-ops/capability-drawer"
 import { EventsTimelinePanel } from "@/components/site-ops/events-timeline-panel"
@@ -36,7 +38,7 @@ import { PoolForecastPanel } from "@/components/site-ops/pool-forecast-panel"
 import { RiskControlPanel } from "@/components/site-ops/risk-control-panel"
 import { TrendsPanel } from "@/components/site-ops/trends-panel"
 import { useRefreshTick } from "@/lib/refresh-context"
-import { countAbnormalAccounts } from "@/lib/site-ops-analytics"
+import { countAbnormalAccounts, type UsageAuditDraft } from "@/lib/site-ops-analytics"
 import {
   deleteSiteOpsInstance,
   fetchSiteOpsAccountsEfficiency,
@@ -106,7 +108,15 @@ interface EventsSectionState {
 }
 
 type Action = "refresh" | "probe"
-type DetailSection = "overview" | "forecast" | "accounts" | "events" | "risk-control" | "analytics" | "mail"
+type DetailSection =
+  | "overview"
+  | "forecast"
+  | "accounts"
+  | "events"
+  | "risk-control"
+  | "analytics"
+  | "usage-audit"
+  | "mail"
 
 function ReadState({ error, loading, empty }: { error?: string; loading: boolean; empty: string }) {
   if (error) {
@@ -151,11 +161,15 @@ export default function SiteOpsPage() {
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [activeSection, setActiveSection] = useState<DetailSection>("analytics")
   const [mailDraft, setMailDraft] = useState<SiteOpsMailDraft | null>(null)
+  const [usageAuditDraft, setUsageAuditDraft] = useState<UsageAuditDraft | null>(null)
   const [mailBadge, setMailBadge] = useState<{ scope: string; id: number } | null>(null)
   const dirtyMail = useRef(false)
   const editingScope = useRef<SiteOpsInstanceView | null>(null)
   const onMailDirty = useCallback((dirty: boolean) => { dirtyMail.current = dirty }, [])
   const consumeMailDraft = useCallback((nonce: string) => setMailDraft(current => clearMailDraft(current, nonce)), [])
+  const consumeUsageAuditDraft = useCallback((nonce: string) => {
+    setUsageAuditDraft((current) => (current?.nonce === nonce ? null : current))
+  }, [])
   const [range, setRange] = useState<SiteOpsTrendRange>("6h")
   const [details, setDetails] = useState<InstanceDetails | null>(null)
   const [loadingDetails, setLoadingDetails] = useState(false)
@@ -218,6 +232,7 @@ export default function SiteOpsPage() {
     accountsRequest.current += 1
     eventsRequest.current += 1
     setMailDraft(null)
+    setUsageAuditDraft(null)
     setMailBadge(null)
     setBlocked(true)
     setCatalog(null)
@@ -242,6 +257,7 @@ export default function SiteOpsPage() {
         if (previous && (next?.generation !== previous.generation || next.cred_gen !== previous.cred_gen)) {
           if (!leaveMailDraft(dirtyMail.current, confirmMailDiscard)) return
           setMailDraft(null)
+          setUsageAuditDraft(null)
         }
         setCatalog({ summary, instances: instances ?? [] })
         setCatalogError("")
@@ -408,6 +424,7 @@ export default function SiteOpsPage() {
   function selectInstance(nextId: number) {
     if (nextId === id || !leaveMailDraft(dirtyMail.current, confirmMailDiscard)) return
     setMailDraft(null)
+    setUsageAuditDraft(null)
     detailRequest.current += 1
     forecastRequest.current += 1
     efficiencyRequest.current += 1
@@ -502,6 +519,7 @@ export default function SiteOpsPage() {
         instances: current.instances.filter((item) => item.id !== deletedId),
       })
       setMailDraft(null)
+      setUsageAuditDraft(null)
       setSelectedId((current) => current === deletedId ? null : current)
       setDetails((current) => current?.id === deletedId ? null : current)
       setForecastState((current) => current?.id === deletedId ? null : current)
@@ -540,7 +558,7 @@ export default function SiteOpsPage() {
               )}
             </div>
             <p className="text-xs text-muted-foreground sm:text-sm">
-              统一查看客户消耗、订阅预测、站点监控、上游账号与号池成本。
+              统一查看客户消耗、调用排查（UA / IP）、站点监控、上游账号与号池成本。
             </p>
           </div>
         </div>
@@ -651,6 +669,10 @@ export default function SiteOpsPage() {
                     <TabsTrigger value="analytics" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
                       <Users className="size-3.5" />
                       客户与订阅
+                    </TabsTrigger>
+                    <TabsTrigger value="usage-audit" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                      <Radar className="size-3.5" />
+                      调用排查
                     </TabsTrigger>
                     <TabsTrigger value="overview" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
                       <Activity className="size-3.5" />
@@ -792,7 +814,40 @@ export default function SiteOpsPage() {
                             credGen: selected.cred_gen, userIds, sourceLabel })
                           setActiveSection("mail")
                         }}
+                        onOpenUsageAudit={(seed) => {
+                          setUsageAuditDraft({
+                            nonce: mailRequestId(),
+                            instanceId: selected.id,
+                            generation: selected.generation,
+                            credGen: selected.cred_gen,
+                            ...seed,
+                          })
+                          setActiveSection("usage-audit")
+                        }}
                         onOpenRiskControl={() => setActiveSection("risk-control")}
+                        onAuthRequired={requireAuth}
+                      />
+                    </TabsContent>
+                  )}
+                  {selected && activeSection === "usage-audit" && !blocked && (
+                    <TabsContent value="usage-audit">
+                      <AnalyticsUsageAudit
+                        key={`${selected.id}:${selected.generation}:${selected.cred_gen}`}
+                        instance={selected}
+                        readOnly={readOnly}
+                        draft={usageAuditDraft}
+                        onConsumeDraft={consumeUsageAuditDraft}
+                        onComposeMail={(userIds, sourceLabel) => {
+                          setMailDraft({
+                            nonce: mailRequestId(),
+                            instanceId: selected.id,
+                            generation: selected.generation,
+                            credGen: selected.cred_gen,
+                            userIds,
+                            sourceLabel,
+                          })
+                          setActiveSection("mail")
+                        }}
                         onAuthRequired={requireAuth}
                       />
                     </TabsContent>

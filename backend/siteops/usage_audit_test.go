@@ -7,351 +7,375 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/storage"
 )
 
-type usageAuditTestClient struct {
-	siteOpsTestClient
-	read func(context.Context, TargetEndpoint, UsageAuditPageQuery) (UsageAuditPage, UpstreamFetchMeta, error)
+type auditFixture struct {
+	svc   *Service
+	store *storage.SiteOpsStore
+	inst  *InstanceView
+	ctx   context.Context
+	now   time.Time
 }
 
-func (c *usageAuditTestClient) FetchUsageLogsPage(ctx context.Context, target TargetEndpoint, q UsageAuditPageQuery) (UsageAuditPage, UpstreamFetchMeta, error) {
-	return c.read(ctx, target, q)
-}
-
-func usageAuditFixturePage(firstID, count int, pages int64) UsageAuditPage {
-	page := UsageAuditPage{Items: make([]UsageAuditRecord, count), Pages: ptr(pages), Total: ptr(pages * 20)}
-	for i := range page.Items {
-		id := firstID + i
-		page.Items[i] = UsageAuditRecord{
-			ID: int64(id), UserID: 1, APIKeyID: 3, IPAddress: "192.0.2.1",
-			UserAgent: "Codex_CLI/1.1.0", ClientFamily: "codex_cli", TotalTokens: 10, ActualCost: 0.25,
-			CreatedAt: testSiteOpsStartTime.Add(time.Duration(-id) * time.Second),
-		}
-	}
-	return page
-}
-
-func newUsageAuditService(t *testing.T, client *usageAuditTestClient) (*Service, Store, *InstanceView, UsageAuditRequest) {
+func newAuditFixture(t *testing.T) *auditFixture {
 	t.Helper()
-	svc, store, _ := newTestSiteOpsService(t, client, nil)
-	inst := addTestSiteOpsInstance(t, svc, context.Background())
-	return svc, store, inst, UsageAuditRequest{Generation: inst.Generation, CredGen: inst.CredGen, PageSize: ptr(20)}
-}
-
-func scanAuditTest(ctx context.Context, svc *Service, id uint, req UsageAuditRequest) (*UsageAuditResponse, error) {
-	var result *UsageAuditResponse
-	err := svc.ScanUsageAudit(ctx, id, req, func(out *UsageAuditResponse) error {
-		result = out
-		return nil
-	})
+	db, err := storage.Open(storage.DBConfig{Path: filepath.Join(t.TempDir(), "cache.sqlite")})
 	if err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-func TestUsageAuditNormalize(t *testing.T) {
-	now := time.Date(2026, 11, 30, 16, 30, 0, 0, time.UTC)
-	req := UsageAuditRequest{Generation: 1, CredGen: 1}
-	q, err := normalizeUsageAudit(req, now)
-	if err != nil || q.Range.StartDate != "2026-12-01" || q.Range.EndDate != "2026-12-01" ||
-		q.Page != 1 || q.PageSize != 200 || q.scanPages != 2 || q.limit != 200 {
-		t.Fatalf("site defaults: %+v, %v", q, err)
-	}
-	req.UserID, req.APIKeyID = ptr(int64(11)), ptr(int64(17))
-	req.IP = "::ffff:192.0.2.173/120"
-	req.Model = " 模型测试 "
-	q, err = normalizeUsageAudit(req, now)
-	if err != nil || q.Range.StartDate != "2026-11-25" || q.scanPages != 3 || q.ip.String() != "192.0.2.0/24" || q.Model != "模型测试" {
-		t.Fatalf("key defaults or IP normalization: %+v, %v", q, err)
-	}
-	req.IP = "::ffff:192.0.2.173"
-	q, err = normalizeUsageAudit(req, now)
-	if err != nil || q.ip.String() != "192.0.2.173/32" {
-		t.Fatalf("IP normalization: %+v, %v", q, err)
-	}
-	req.StartDate, req.EndDate = "2026-12-01", "2026-12-31"
-	if _, err := normalizeUsageAudit(req, now); err != nil {
 		t.Fatal(err)
 	}
-	req.EndDate = "2027-01-01"
-	if _, err := normalizeUsageAudit(req, now); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("accepted 32 days: %v", err)
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err = storage.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := crypto.NewCipher("audit-fixture-material")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &auditFixture{ctx: context.Background(), now: time.Now().UTC().Add(time.Second), store: storage.NewSiteOpsStore(db)}
+	f.svc = NewService(ServiceDeps{Store: NewStorageStore(f.store), Cipher: cipher, Validator: siteOpsTestValidator{}, Now: func() time.Time { return f.now }})
+	f.inst = addTestSiteOpsInstance(t, f.svc, f.ctx)
+	return f
+}
+
+func (f *auditFixture) epoch() storage.UsageAuditEpoch {
+	return storage.UsageAuditEpoch{InstanceID: f.inst.ID, Generation: f.inst.Generation, CredGen: f.inst.CredGen}
+}
+
+func (f *auditFixture) state(t *testing.T, first, last string) storage.UsageAuditStateView {
+	t.Helper()
+	view, err := f.store.UsageAuditState(f.ctx, f.epoch(), first, last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return view
+}
+
+func (f *auditFixture) commit(t *testing.T, c storage.UsageAuditCommit) {
+	t.Helper()
+	lease, err := f.store.LeaseUsageAudit(f.ctx, f.inst.ID, "fixture", f.now, f.now.Add(time.Minute))
+	if err != nil || lease == nil {
+		t.Fatal(lease, err)
+	}
+	c.Now, c.Next, c.Status = f.now, f.now, storage.AuditIdle
+	if err = f.store.CommitUsageAudit(f.ctx, *lease, c); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestUsageAuditClientProjectionAndNoCache(t *testing.T) {
-	const chain = "  192.0.2.8, 2001:db8::47  "
-	const fragment = "Bearer fixture-pattern-without-redaction"
-	ua := "openai-python/1.4 " + strings.Repeat("段", 570) + " Codex_CLI_RS/0.44.0 " + fragment
-	var requests atomic.Int32
+func TestUsageAuditFullMatchSnapshotAndRawFilters(t *testing.T) {
+	f := newAuditFixture(t)
+	start := auditLocalDay(f.now).AddDate(0, 0, -1).UTC()
+	window := UsageAuditWindow{start, start.Add(2 * time.Hour)}
+	req := UsageAuditQueryRequest{UsageAuditStatusRequest: UsageAuditStatusRequest{UsageAuditEpoch: UsageAuditEpoch{f.inst.Generation, f.inst.CredGen}, Window: window}}
+	req.PageSize = ptr(1)
+	id := int64(9007199254740993)
+	rawUA := "  Codex_CLI/0.9; (中)  "
+	rawIP := "  2001:0DB8::A  "
+	chain := "198.51.100.2, 2001:db8::1"
+	row := UsageAuditRecord{ID: id, UserID: id, APIKeyID: id + 10, CreatedAt: start.Add(time.Hour), UserAgent: rawUA, IPAddress: rawIP}
+	rows := []storage.SiteOpsUsageAuditLog{usageAuditStorageLog(row)}
+	for i := int64(1); i <= 22; i++ {
+		item := row
+		item.ID -= i
+		item.IPAddress, item.UserAgent = fmt.Sprintf("192.0.2.%d", i), fmt.Sprintf("Client/%d", i)
+		if i == 1 {
+			item.IPAddress = chain
+		}
+		rows = append(rows, usageAuditStorageLog(item))
+	}
+	f.commit(t, storage.UsageAuditCommit{Logs: rows, Users: []storage.SiteOpsUsageAuditUser{usageAuditStorageUser(usageAuditUserRecord{ID: id, Email: "  User@EXAMPLE.COM  ", State: "active"}, f.now)},
+		Day: &storage.SiteOpsUsageAuditDay{SourceDate: start.In(usageAuditLocation).Format(time.DateOnly), Phase: storage.AuditDayVerified, VerifiedAt: &f.now, CoveredFromNS: start.UnixNano(), CoveredToNS: window.To.UnixNano()}})
+	result, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req)
+	if err != nil || result.Total != 23 || len(result.Items) != 1 || result.Items[0].ID != UsageAuditID(id) || result.Items[0].UARaw != rawUA || result.Items[0].IPRaw != rawIP ||
+		result.Summary.AmbiguousIPRecords != 1 || result.Summary.UniqueIPs != 22 || result.UABuckets.Total != 23 || len(result.UABuckets.Items) != 20 ||
+		result.UserBuckets.Items[0].Email != "  User@EXAMPLE.COM  " || !result.Coverage.Complete {
+		t.Fatalf("unexpected query %+v %v", result, err)
+	}
+	row.ID++
+	row.CreatedAt = row.CreatedAt.Add(time.Second)
+	f.commit(t, storage.UsageAuditCommit{Logs: []storage.SiteOpsUsageAuditLog{usageAuditStorageLog(row), rows[0]}, Users: []storage.SiteOpsUsageAuditUser{usageAuditStorageUser(usageAuditUserRecord{ID: id, Email: "updated@example.com", State: "active"}, f.now)}})
+	req.Snapshot, req.Page = result.Snapshot, ptr(2)
+	result2, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req)
+	if err != nil || result2.Total != 23 || result2.DataRevision != result.DataRevision || result2.Items[0].ID != UsageAuditID(id-1) ||
+		result2.UserBuckets.Items[0].Email != result.UserBuckets.Items[0].Email {
+		t.Fatalf("snapshot moved %+v %v", result2, err)
+	}
+	breakdown := UsageAuditBreakdownRequest{UsageAuditEpoch: req.UsageAuditEpoch, Snapshot: req.Snapshot, Dimension: "ua", UsageAuditPageRequest: UsageAuditPageRequest{Page: ptr(3), PageSize: ptr(10)}}
+	got, err := f.svc.BreakdownUsageAudit(f.ctx, f.inst.ID, breakdown)
+	if p, ok := got.(UsageAuditPageData[UsageAuditUABucket]); err != nil || !ok || p.Total != 23 || len(p.Items) != 3 {
+		t.Fatal(got, err)
+	}
+	req.Filters.IP = "2001:db8::/32"
+	if _, err = f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req); !errors.Is(err, ErrUsageAuditSnapshot) {
+		t.Fatal(err)
+	}
+	req.Snapshot, req.Page, req.PageSize = "", nil, nil
+	for _, tc := range []struct {
+		filter UsageAuditFilters
+		count  int
+	}{
+		{UsageAuditFilters{IP: "2001:db8::/32"}, 2}, {UsageAuditFilters{IP: "::ffff:192.0.2.0/120"}, 21},
+		{UsageAuditFilters{IP: "192.0.2.22"}, 1}, {UsageAuditFilters{IPRawExact: &chain}, 1},
+		{UsageAuditFilters{UAExact: &rawUA}, 2}, {UsageAuditFilters{UAExact: ptr(strings.TrimSpace(rawUA))}, 0},
+		{UsageAuditFilters{UA: ptr("中)")}, 2}, {UsageAuditFilters{UA: ptr("codex_cli")}, 0},
+	} {
+		req.Filters = tc.filter
+		result, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req)
+		if err != nil || result.Total != tc.count {
+			t.Fatalf("%+v: total=%d want=%d err=%v", tc.filter, result.Total, tc.count, err)
+		}
+	}
+}
+
+func TestUsageAuditMissingTelemetryUnionAndCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		complete bool
+		extra    int
+		want     bool
+	}{
+		{false, 0, false}, {true, 0, true}, {true, 1, false}, {true, 2, false},
+	} {
+		a := auditAggregation{clients: make(map[string]UsageAuditClientBucket), uas: make(map[string]UsageAuditUABucket)}
+		a.add(storage.SiteOpsUsageAuditLog{})
+		a.add(storage.SiteOpsUsageAuditLog{UARaw: []byte("ua")})
+		a.add(storage.SiteOpsUsageAuditLog{IPRaw: []byte("chain"), IPAmbiguous: true, UARaw: []byte("ua")})
+		for i := 0; i < tc.extra; i++ {
+			a.add(storage.SiteOpsUsageAuditLog{IPRaw: []byte("ip"), UARaw: []byte("ua")})
+		}
+		r := a.rank(tc.complete, nil)
+		if (len(r.clues) > 0) != tc.want || a.summary.MissingTelemetryRecords != 2 || a.summary.MissingIPRecords != 2 ||
+			a.summary.MissingUARecords != 1 || a.summary.AmbiguousIPRecords != 1 {
+			t.Fatal(tc, a.summary, r.clues)
+		}
+	}
+}
+
+type auditUpstreamFixture struct {
+	rows      map[string][]UsageAuditRecord
+	calls     []UsageAuditPageQuery
+	userCalls []int64
+	listCalls int
+	err       error
+}
+
+func (f *auditUpstreamFixture) FetchUsageLogsPage(_ context.Context, _ TargetEndpoint, q UsageAuditPageQuery) (UsageAuditPage, UpstreamFetchMeta, error) {
+	f.calls = append(f.calls, q)
+	if f.err != nil {
+		return UsageAuditPage{}, UpstreamFetchMeta{RetryAfter: ptr(10 * time.Second)}, f.err
+	}
+	source := f.rows[q.Range.StartDate]
+	values := slices.Clone(source)
+	if q.Descending {
+		slices.Reverse(values)
+	}
+	i := min(len(values), (q.Page-1)*q.PageSize)
+	values = values[i:min(len(values), i+q.PageSize)]
+	if values == nil {
+		values = []UsageAuditRecord{}
+	}
+	return UsageAuditPage{Items: values, Total: ptr(int64(len(source)))}, UpstreamFetchMeta{}, nil
+}
+func (f *auditUpstreamFixture) FetchUsageAuditUsers(context.Context, TargetEndpoint, int) (MailDirectoryPage[usageAuditUserRecord], UpstreamFetchMeta, error) {
+	f.listCalls++
+	return MailDirectoryPage[usageAuditUserRecord]{Items: []usageAuditUserRecord{{ID: 8, Email: " Case@EXAMPLE.COM ", State: "active"}}, HasMore: ptr(false)}, UpstreamFetchMeta{}, nil
+}
+func (f *auditUpstreamFixture) FetchUsageAuditUser(_ context.Context, _ TargetEndpoint, id int64) (usageAuditUserRecord, UpstreamFetchMeta, error) {
+	f.userCalls = append(f.userCalls, id)
+	if id == 9 {
+		return usageAuditUserRecord{}, UpstreamFetchMeta{}, errAuditUserMissing
+	}
+	return usageAuditUserRecord{ID: id, Email: " User+Tag@Example.Com ", State: "active"}, UpstreamFetchMeta{}, nil
+}
+
+func TestUsageAuditWorkerDriftBackoffDirectoryAndMidnight(t *testing.T) {
+	f := newAuditFixture(t)
+	f.now = auditLocalDay(f.now).AddDate(0, 0, 1).Add(-time.Second)
+	day := auditLocalDay(f.now)
+	date := day.Format(time.DateOnly)
+	up := &auditUpstreamFixture{rows: map[string][]UsageAuditRecord{}}
+	for i := int64(1); i <= 125; i++ {
+		up.rows[date] = append(up.rows[date], UsageAuditRecord{ID: 2 * i, UserID: 7 + i%3, CreatedAt: day.Add(time.Hour), IPAddress: "2001:db8::2", UserAgent: " Codex/1.0 "})
+	}
+	step := func() { f.svc.runUsageAuditStep(f.ctx, up, f.inst.ID, "fixture") }
+	step()
+	if v := f.state(t, date, date); len(v.Days) != 1 || v.Days[0].UpperID != 250 {
+		t.Fatal(v)
+	}
+	step()
+	if v := f.state(t, date, date); v.Sync.DataRevision != 1 || v.Days[0].CommittedPages != 1 {
+		t.Fatal(v)
+	}
+	// A late row before the committed ascending boundary shifts the following page.
+	row := up.rows[date][0]
+	row.ID = 1
+	up.rows[date] = append([]UsageAuditRecord{row}, up.rows[date]...)
+	step()
+	step()
+	if v := f.state(t, date, date); v.Sync.LastErrorCode != auditPageDriftCode || v.Days[0].PageSize != 0 {
+		t.Fatal(v)
+	}
+	f.now = f.now.Add(3 * time.Second)
+	tomorrow := auditLocalDay(f.now).Format(time.DateOnly)
+	up.err = ErrRateLimited
+	for i := 0; i < 4; i++ {
+		step()
+	}
+	if v := f.state(t, date, tomorrow); v.Sync.Status != storage.AuditBackoff || v.BackoffUntil == nil || len(v.Days) != 1 {
+		t.Fatal(v)
+	}
+	n := len(up.calls)
+	step()
+	if len(up.calls) != n {
+		t.Fatal("upstream called before backoff elapsed")
+	}
+	f.now = f.now.Add(11 * time.Second)
+	up.err = nil
+	for i := 0; i < 36; i++ {
+		step()
+		f.now = f.now.Add(time.Second)
+	}
+	v := f.state(t, date, tomorrow)
+	if len(v.Days) != 2 || v.Days[0].Phase != storage.AuditDayVerified || v.Days[1].Phase != storage.AuditDayVerified ||
+		v.Days[0].CoveredToNS != day.AddDate(0, 0, 1).UnixNano() || v.Days[1].TotalPages == nil || *v.Days[1].TotalPages != 0 || up.listCalls == 0 {
+		t.Fatal(v, up.listCalls)
+	}
+	for _, id := range []int64{7, 9} {
+		if !slices.Contains(up.userCalls, id) {
+			t.Fatalf("no detail request for %d: %v", id, up.userCalls)
+		}
+	}
+	directory, _, err := f.store.SearchUsageAuditUsers(f.ctx, f.inst.ID, v.Sync.CacheID, "", []int64{7, 8, 9}, 0, 10)
+	if err != nil || len(directory) != 3 || string(directory[0].Email) != " User+Tag@Example.Com " || string(directory[1].Email) != " Case@EXAMPLE.COM " ||
+		directory[2].State != storage.AuditUserMissing || directory[2].NextFetchAt == nil {
+		t.Fatal(directory, err)
+	}
+}
+
+func TestUsageAuditClientSortRawAndCredentialIsolation(t *testing.T) {
+	const adminKey = "fixture-private-audit-key"
+	now := time.Now().UTC()
+	var echo atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/admin/usage" || r.Header.Get("x-api-key") != "fixture" ||
-			r.Header.Get("If-None-Match") != "" {
-			t.Error("unexpected upstream route, credential, or cache header")
+		q := r.URL.Query()
+		if r.Header.Get("x-api-key") != adminKey {
+			t.Error("missing admin key")
 		}
-		query := r.URL.Query()
-		want := map[string]string{
-			"timezone": "Asia/Shanghai", "exact_total": "false", "sort_by": "created_at", "sort_order": "desc",
-			"page": "2", "page_size": "20", "start_date": "2026-11-24", "end_date": "2026-11-25",
-			"user_id": "1", "api_key_id": "3", "group_id": "2", "model": "one & two", "billing_type": "0",
-		}
-		if len(query) != len(want) {
-			t.Error("unexpected upstream filter count", len(query))
-		}
-		for key, value := range want {
-			if query.Get(key) != value {
-				t.Errorf("query %s = %q, want %q", key, query.Get(key), value)
+		switch r.URL.Path {
+		case adminPath + "/usage":
+			if q.Get("sort_by") != "id" || q.Get("sort_order") != "asc" || q.Get("exact_total") != "true" || q.Get("start_date") != "2026-12-01" ||
+				q.Get("end_date") != "2026-12-01" || q.Get("timezone") != "Asia/Shanghai" {
+				t.Error(r.URL.RawQuery)
 			}
-		}
-		w.Header().Set("ETag", "\"audit-test\"")
-		first := map[string]any{
-			"id": 1, "created_at": testSiteOpsStartTime, "user_id": 1, "api_key_id": 3,
-			"ip_address": chain, "user_agent": " \t" + ua + "\n", "model": " model " + fragment + " ",
-			"upstream_model": " upstream " + fragment + " ", "inbound_endpoint": " /v1/ " + fragment + " ",
-			"input_tokens": 2, "output_tokens": 3, "cache_creation_tokens": 5, "cache_read_tokens": 7, "actual_cost": 2.5,
-			"user":    map[string]string{"password_hash": "nested-password"},
-			"api_key": map[string]string{"key": "nested-token"},
-			"account": map[string]string{"credentials": "nested-credentials"},
-			"group":   map[string]int{"id": 2}, "subscription": map[string]int{"id": 3},
-			"session_id": "correlation-session", "request_id": "correlation-request",
-		}
-		second := map[string]any{
-			"id": 2, "created_at": testSiteOpsStartTime, "user_id": 1, "api_key_id": 3, "ip_address": "::ffff:192.0.2.17",
-		}
-		if err := json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
-			"items": []any{first, second}, "page": 2, "page_size": 20, "pages": 2, "total": 22,
-		}}); err != nil {
-			t.Error(err)
+			ua := "  客户端 (A); Mozilla/5.0  "
+			if echo.Load() {
+				ua = adminKey
+			}
+			_ = json.NewEncoder(w).Encode(UsageAuditPage{Items: []UsageAuditRecord{{ID: 1, CreatedAt: now, UserAgent: ua, IPAddress: " 2001:0DB8::1 "}}})
+		case adminPath + "/users/7":
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, adminKey)
+		default:
+			t.Error(r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer server.Close()
-	client := NewClient(config.SiteOpsConfig{AllowLoopback: true}, config.ProxyConfig{}, config.UpstreamConfig{}, nil, nil)
-	target := TargetEndpoint{InstanceID: 1, Generation: 1, CredGen: 1, BaseURL: server.URL, APIKey: "fixture"}
-	q := UsageAuditPageQuery{
-		UserID: ptr(int64(1)), APIKeyID: ptr(int64(3)), GroupID: ptr(int64(2)), BillingType: ptr(0), Model: "one & two",
-		Range: AnalyticsDateRange{StartDate: "2026-11-24", EndDate: "2026-11-25"}, Page: 2, PageSize: 20,
+	cfg := config.SiteOpsConfig{AllowLoopback: true, PerInstanceMaxConcurrency: 1}
+	client := NewClient(cfg, config.ProxyConfig{}, config.UpstreamConfig{}, nil, nil)
+	target := TargetEndpoint{BaseURL: server.URL, APIKey: adminKey, InstanceID: 1, Generation: 1, CredGen: 1}
+	q := UsageAuditPageQuery{Range: AnalyticsDateRange{StartDate: "2026-12-01", EndDate: "2026-12-01"}, Page: 1, PageSize: 20, ExactTotal: true}
+	result, _, err := client.FetchUsageLogsPage(context.Background(), target, q)
+	if err != nil || len(result.Items) != 1 || result.Items[0].UserAgent != "  客户端 (A); Mozilla/5.0  " || result.Items[0].IPAddress != " 2001:0DB8::1 " {
+		t.Fatal(result, err)
 	}
-	for i := 0; i < 2; i++ {
-		p, meta, err := client.FetchUsageLogsPage(context.Background(), target, q)
-		if err != nil || len(p.Items) != 2 || meta.ETag != "" {
-			t.Fatalf("fetch page: %d records, %+v, %v", len(p.Items), meta, err)
-		}
-		record := p.Items[0]
-		if record.UserAgent != ua || record.IPAddress != chain || !record.IPAmbiguous || record.ClientFamily != "codex_cli" ||
-			record.ClientVersion != "0.44.0" || record.TotalTokens != 17 || record.ActualCost != 2.5 ||
-			record.Model != "model "+fragment || record.UpstreamModel != "upstream "+fragment || record.InboundEndpoint != "/v1/ "+fragment {
-			t.Fatalf("projection changed requested fields: %+v", record)
-		}
-		if second := p.Items[1]; second.IPAddress != "192.0.2.17" || second.IPAmbiguous || second.ClientFamily != "missing" {
-			t.Fatalf("single IPv4 or missing UA: %+v", second)
-		}
-		encoded, err := json.Marshal(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, forbidden := range []string{"nested-", "correlation-", "[redacted]", "\"account\":", "\"group\":", "\"subscription\":"} {
-			if strings.Contains(string(encoded), forbidden) {
-				t.Errorf("projection unexpectedly includes %q", forbidden)
-			}
-		}
+	echo.Store(true)
+	result, meta, err := client.FetchUsageLogsPage(context.Background(), target, q)
+	if err == nil || len(result.Items) != 0 || strings.Contains(meta.SanitizedError, adminKey) {
+		t.Fatal(result, meta, err)
 	}
-	client.mu.Lock()
-	cacheCount, flightCount, privateCount := len(client.cache), len(client.flights), len(client.privateRequests)
-	client.mu.Unlock()
-	if requests.Load() != 2 || cacheCount != 0 || flightCount != 0 || privateCount != 0 {
-		t.Fatal("unexpected reuse or lingering client state")
+	_, meta, err = client.FetchUsageAuditUser(context.Background(), target, 7)
+	if !errors.Is(err, errAuditUserMissing) || strings.Contains(meta.SanitizedError, adminKey) {
+		t.Fatal(meta, err)
 	}
 }
 
-func TestUsageAuditClientClassification(t *testing.T) {
-	for _, tc := range []struct{ ua, family, version string }{
-		{"Mozilla/5.0 Chrome/120.0 anthropic-python/0.4 claude-code/2.1.3", "claude_code", "2.1.3"},
-		{"Mozilla/5.0 Cursor/0.45", "cursor", "0.45"},
-		{"Mozilla/5.0 CherryStudio/1.5", "cherry_studio", "1.5"},
-		{"Cline/3.2", "cline", "3.2"},
-		{"Mozilla/5.0 Roo-Cline/3.2", "roo_code", "3.2"},
-		{"opencode/0.7", "opencode", "0.7"},
-		{"aider/0.8", "aider", "0.8"},
-		{"LobeChat/1.5", "lobechat", "1.5"},
-		{"Chatbox/2.5", "chatbox", "2.5"},
-		{"ChatGPT-Next-Web/1.0", "nextchat", "1.0"},
-		{"Anthropic-Python/0.22", "anthropic_sdk", "0.22"},
-		{"OpenAI-Node/5.1", "openai_sdk", "5.1"},
-		{"curl/8.8.0", "curl", "8.8.0"},
-		{"python-requests/2.32", "python_http", "2.32"},
-		{"Go-http-client/2.0", "go_http", "2.0"},
-		{"node-fetch/3.3", "node_http", "3.3"},
-		{"Mozilla/5.0 Chrome/120.0.1.5", "browser", "120.0.1.5"},
-		{"CustomClient version 12", "other", ""},
-		{"", "missing", ""},
-	} {
-		family, version := classifyUsageAuditClient(tc.ua)
-		if family != tc.family || version != tc.version || !knownUsageAuditClient(family) {
-			t.Errorf("UA %q: %s/%s, want %s/%s", tc.ua, family, version, tc.family, tc.version)
-		}
-	}
-}
-
-func TestUsageAuditAggregationAndCoverage(t *testing.T) {
-	client := &usageAuditTestClient{read: func(_ context.Context, _ TargetEndpoint, q UsageAuditPageQuery) (UsageAuditPage, UpstreamFetchMeta, error) {
-		if q.Page == 1 {
-			p := usageAuditFixturePage(1, 20, 2)
-			p.Items[0].UserAgent, p.Items[0].ClientFamily = "Mozilla/5.0", "browser"
-			p.Items[1].IPAddress, p.Items[1].IPAmbiguous = "192.0.2.1, 2001:db8::47", true
-			p.Items[2].IPAddress = "192.0.2.2"
-			p.Items[3].UserID, p.Items[3].APIKeyID = 2, 5
-			p.Items[4].IPAddress, p.Items[4].UserAgent, p.Items[4].ClientFamily = "", "", "missing"
-			return p, UpstreamFetchMeta{}, nil
-		}
-		return usageAuditFixturePage(20, 5, 2), UpstreamFetchMeta{}, nil
-	}}
-	ctx := context.Background()
-	svc, store, inst, req := newUsageAuditService(t, client)
-	req.Limit = ptr(20)
-	data, err := scanAuditTest(ctx, svc, inst.ID, req)
-	if err != nil {
+func TestUsageAuditSingleSlotYieldsToQueuedForeground(t *testing.T) {
+	client := NewClient(config.SiteOpsConfig{PerInstanceMaxConcurrency: 1}, config.ProxyConfig{}, config.UpstreamConfig{}, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := client.acquire(ctx, 1, time.Second, true, true); err != nil {
 		t.Fatal(err)
 	}
-	if data.ScannedPages != 2 || data.ScannedRecords != 24 || data.MatchedRecords != 24 || len(data.Records) != 20 ||
-		!data.RecordsTruncated || data.ScanTruncated || data.NextPage != nil || data.StopReason != "exhausted" ||
-		data.UpstreamTotal != nil || data.UpstreamTotalExact ||
-		!data.CoveredFrom.Equal(testSiteOpsStartTime.Add(-24*time.Second)) || !data.CoveredTo.Equal(testSiteOpsStartTime.Add(-time.Second)) {
-		t.Fatalf("coverage or truncation: %+v", data)
+	foreground := make(chan error, 1)
+	go func() { foreground <- client.acquire(ctx, 1, time.Second, false) }()
+	for {
+		client.mu.Lock()
+		n := client.slots[1].foregroundQueued
+		client.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
 	}
-	if data.Summary.TotalTokens != 240 || data.Summary.ActualCost != 6 ||
-		data.Summary.AmbiguousIPRecords != 1 || data.Summary.UniqueIPs != 2 || data.Summary.MissingIPRecords != 1 ||
-		data.Summary.MissingUARecords != 1 || len(data.IPBuckets) != 2 || data.IPBuckets[0].Requests != 21 {
-		t.Fatalf("wrong telemetry summary or IP buckets: %+v %+v", data.Summary, data.IPBuckets)
-	}
-	if len(data.Clues) != 4 || data.Clues[0].Kind != "multi_ip_key" || data.Clues[1].Kind != "multi_client_family_key" ||
-		data.Clues[2].Kind != "shared_ip_users" || data.Clues[2].IPAddresses[0] != "192.0.2.1" || data.Clues[3].Kind != "missing_telemetry" {
-		t.Fatalf("wrong clues: %+v", data.Clues)
-	}
-	req.IP, req.UA = "::ffff:192.0.2.0/120", "CODEX_CLI"
-	filtered, err := scanAuditTest(ctx, svc, inst.ID, req)
-	if err != nil {
+	client.release(1, true)
+	if err := client.acquire(ctx, 1, time.Second, true, true); !errors.Is(err, ErrQueueTimeout) {
 		t.Fatal(err)
 	}
-	if filtered.ScannedRecords != 24 || filtered.MatchedRecords != 21 || filtered.IPBuckets[0].Requests != 20 ||
-		!filtered.RecordsTruncated || filtered.Summary.TotalTokens != 210 || filtered.Summary.AmbiguousIPRecords != 0 ||
-		!filtered.CoveredFrom.Equal(*data.CoveredFrom) || !filtered.CoveredTo.Equal(*data.CoveredTo) {
-		t.Fatalf("filter, aggregate or coverage: %+v", filtered)
+	if err := <-foreground; err != nil {
+		t.Fatal(err)
 	}
-	svc.analytics.mu.Lock()
-	cached := len(svc.analytics.entries)
-	svc.analytics.mu.Unlock()
-	if cached != 0 {
-		t.Fatalf("audit inserted %d entries into analytics cache", cached)
+	client.release(1)
+	if err := client.acquire(ctx, 1, time.Second, true, true); err != nil {
+		t.Fatal(err)
 	}
-	snapshots, err := store.ListSnapshotsSince(ctx, inst.ID, time.Time{}, 0)
-	if err != nil || len(snapshots) != 0 {
-		t.Fatalf("wrote poller snapshots: %d, %v", len(snapshots), err)
-	}
+	client.release(1, true)
 }
 
-func TestUsageAuditScanLimitsAndExactUA(t *testing.T) {
-	client := &usageAuditTestClient{read: func(_ context.Context, _ TargetEndpoint, q UsageAuditPageQuery) (UsageAuditPage, UpstreamFetchMeta, error) {
-		p := usageAuditFixturePage((q.Page-1)*q.PageSize+1, q.PageSize, int64(q.Page+1))
-		p.Total = ptr(int64(q.Page*q.PageSize + 1))
-		return p, UpstreamFetchMeta{}, nil
-	}}
-	ctx := context.Background()
-	svc, _, inst, req := newUsageAuditService(t, client)
-	req.UAExact = "codex_cli/1.1.0"
-	out, err := scanAuditTest(ctx, svc, inst.ID, req)
-	if err != nil || out.MatchedRecords != 0 || out.ScannedRecords != 40 || out.NextPage == nil || *out.NextPage != 3 ||
-		out.StopReason != "scan_limit" || !out.ScanTruncated || !out.HasMore || out.UpstreamTotal != nil {
-		t.Fatalf("empty sample continuation: %+v, %v", out, err)
+func TestUsageAuditRetentionCoverageAndEmailOrdering(t *testing.T) {
+	f := newAuditFixture(t)
+	req := UsageAuditStatusRequest{UsageAuditEpoch: UsageAuditEpoch{1, 1}, Window: UsageAuditWindow{f.now.Add(-100 * 24 * time.Hour), f.now.Add(-89 * 24 * time.Hour)}}
+	status, scheduled, err := f.svc.UsageAuditSyncStatus(f.ctx, f.inst.ID, req, true, false)
+	if err != nil || !scheduled || len(status.ExpiredRanges) != 1 || len(status.MissingRanges) != 1 || status.Complete {
+		t.Fatal(status, scheduled, err)
 	}
-	req.Page = ptr(50)
-	out, err = scanAuditTest(ctx, svc, inst.ID, req)
-	if err != nil || out.StopReason != "page_limit" || out.ScannedPages != 1 || out.HasMore || out.NextPage != nil || !out.ScanTruncated {
-		t.Fatalf("page cap: %+v, %v", out, err)
+	f.svc.SetUsageAuditRetention(0)
+	status, _, err = f.svc.UsageAuditSyncStatus(f.ctx, f.inst.ID, req, false, false)
+	if err != nil || len(status.ExpiredRanges) != 0 {
+		t.Fatal(status, err)
 	}
-	req.Page, req.UserID, req.UAExact = ptr(1), ptr(int64(1)), "Codex_CLI/1.1.0"
-	out, err = scanAuditTest(ctx, svc, inst.ID, req)
-	if err != nil || out.MatchedRecords != 60 || !out.UpstreamTotalExact || out.UpstreamTotal == nil || *out.UpstreamTotal != 61 {
-		t.Fatalf("scope total or exact UA: %+v, %v", out, err)
+	var users []storage.SiteOpsUsageAuditUser
+	for i, email := range []string{"OtherFoo@EXAMPLE.com", "Foo@Example.Com.other", "FOO@EXAMPLE.COM", "foo@example.com", "  Foo@Example.Com  "} {
+		users = append(users, usageAuditStorageUser(usageAuditUserRecord{ID: int64(i + 1), Email: email, State: "active"}, f.now))
 	}
-}
-
-func TestUsageAuditInstanceAndPolicyFences(t *testing.T) {
-	change := map[string]func(*Service, uint) error{
-		"rename": func(s *Service, id uint) error {
-			_, err := s.UpdateInstance(context.Background(), id, UpdateInstanceInput{Name: ptr("Portal renamed")})
-			return err
-		},
-		"rotate key": func(s *Service, id uint) error {
-			_, err := s.UpdateInstance(context.Background(), id, UpdateInstanceInput{APIKey: ptr("rotated-fixture")})
-			return err
-		},
-		"disable": func(s *Service, id uint) error {
-			_, err := s.UpdateInstance(context.Background(), id, UpdateInstanceInput{Enabled: ptr(false)})
-			return err
-		},
-		"delete": func(s *Service, id uint) error { return s.DeleteInstance(context.Background(), id) },
-		"reload": func(s *Service, _ uint) error {
-			s.ApplyRuntimeConfig(true, s.CurrentConfig(), config.ProxyConfig{}, config.UpstreamConfig{})
-			return nil
-		},
-		"stop": func(s *Service, _ uint) error { s.Stop(); return nil },
+	f.commit(t, storage.UsageAuditCommit{Users: users})
+	found, err := f.svc.SearchUsageAuditUsers(f.ctx, f.inst.ID, UsageAuditUserRequest{UsageAuditEpoch: req.UsageAuditEpoch, Q: "FoO@Example.Com"})
+	if err != nil || found.Total != 5 {
+		t.Fatal(found, err)
 	}
-	for name, mutate := range change {
-		t.Run(name, func(t *testing.T) {
-			second := make(chan struct{})
-			client := &usageAuditTestClient{read: func(ctx context.Context, _ TargetEndpoint, q UsageAuditPageQuery) (UsageAuditPage, UpstreamFetchMeta, error) {
-				if q.Page == 1 {
-					return usageAuditFixturePage(1, 20, 3), UpstreamFetchMeta{}, nil
-				}
-				close(second)
-				<-ctx.Done()
-				return UsageAuditPage{}, UpstreamFetchMeta{}, ctx.Err()
-			}}
-			svc, _, inst, req := newUsageAuditService(t, client)
-			done := make(chan error, 1)
-			go func() {
-				done <- svc.ScanUsageAudit(context.Background(), inst.ID, req, func(*UsageAuditResponse) error {
-					return fmt.Errorf("prepared a response after the scan was invalidated")
-				})
-			}()
-			select {
-			case <-second:
-			case <-time.After(3 * time.Second):
-				t.Fatal("did not reach second page")
-			}
-			if err := mutate(svc, inst.ID); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case err := <-done:
-				if !errors.Is(err, ErrGenerationMismatch) {
-					t.Fatal(err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("in-flight page did not cancel")
-			}
-		})
+	var ids []string
+	for _, user := range found.Items {
+		ids = append(ids, strconv.FormatInt(int64(user.UserID), 10))
 	}
-}
-
-func TestUsageAuditFinalCheckDuringPreparation(t *testing.T) {
-	client := &usageAuditTestClient{read: func(context.Context, TargetEndpoint, UsageAuditPageQuery) (UsageAuditPage, UpstreamFetchMeta, error) {
-		return usageAuditFixturePage(1, 1, 1), UpstreamFetchMeta{}, nil
-	}}
-	svc, _, inst, req := newUsageAuditService(t, client)
-	err := svc.ScanUsageAudit(context.Background(), inst.ID, req, func(*UsageAuditResponse) error {
-		_, err := svc.UpdateInstance(context.Background(), inst.ID, UpdateInstanceInput{APIKey: ptr("new-fixture")})
-		return err
-	})
-	if !errors.Is(err, ErrGenerationMismatch) {
-		t.Fatalf("final check: %v", err)
+	if strings.Join(ids, ",") != "3,4,2,5,1" || found.Items[3].Email != "  Foo@Example.Com  " {
+		t.Fatal(ids, found.Items)
 	}
 }

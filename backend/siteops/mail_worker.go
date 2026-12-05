@@ -191,7 +191,7 @@ func (j *mailJob) process(m *MailSite) error {
 		return e
 	}
 	if j.batch.Status == "preparing" {
-		return j.prepare(m, snap, seed, ident)
+		return j.prepare(m, snap, seed)
 	}
 	if m.s.deps.MailSender == nil {
 		return ErrMailSMTPConfigBlocked
@@ -202,40 +202,31 @@ func (j *mailJob) process(m *MailSite) error {
 func (s mailSnapshot) template() MailTemplatePreviewInput {
 	return MailTemplatePreviewInput{Subject: s.Subject, HTMLBody: s.HTML, TextBody: s.Text}
 }
-func (j *mailJob) prepare(m *MailSite, snap mailSnapshot, seed []byte, id MailSMTPIdentity) error {
-	var result MailAudienceResult
-	if j.batch.Mode == "test" {
-		a, e := ProjectMailItem(m.s.deps.Cipher, m.key, seed, j.batch.ID, 0, id.FromEmail, MailPersonalVars{})
-		if e != nil {
-			return e
+func (j *mailJob) prepare(m *MailSite, snap mailSnapshot, seed []byte) error {
+	target, err := m.directory()
+	if err != nil {
+		return err
+	}
+	_, used, err := ValidateMailTemplate(snap.template())
+	if err != nil {
+		return err
+	}
+	o := MailAudienceOptions{Target: target, Scope: m.key, BatchID: j.batch.ID, AsOf: j.batch.CreatedAt, PrepareBy: j.batch.PrepareBy, UsedVars: used, Seed: seed, Cipher: m.s.deps.Cipher, FindSuppressed: m.store.FindSuppressedMailHashes}
+	if json.Unmarshal([]byte(j.batch.AudienceJSON), &o.Spec) != nil {
+		return ErrMailInvalidInput
+	}
+	if j.batch.Mode == "retry_failed" {
+		if j.batch.ParentBatchID == nil {
+			return ErrMailNoRetryableItems
 		}
-		result.Rows = []storage.MailItemStageRow{{UserID: 0, EmailHash: a.EmailHash, EmailMasked: a.EmailMasked, PayloadCipher: a.PayloadCipher}}
-	} else {
-		target, e := m.directory()
-		if e != nil {
-			return e
+		o.RetryFailed, err = LoadMailRetryRecipients(j.ctx, m.store, m.key, *j.batch.ParentBatchID)
+		if err != nil {
+			return err
 		}
-		_, used, e := ValidateMailTemplate(snap.template())
-		if e != nil {
-			return e
-		}
-		o := MailAudienceOptions{Target: target, Scope: m.key, BatchID: j.batch.ID, AsOf: j.batch.CreatedAt, PrepareBy: j.batch.PrepareBy, UsedVars: used, Seed: seed, Cipher: m.s.deps.Cipher, FindSuppressed: m.store.FindSuppressedMailHashes}
-		if json.Unmarshal([]byte(j.batch.AudienceJSON), &o.Spec) != nil {
-			return ErrMailInvalidInput
-		}
-		if j.batch.Mode == "retry_failed" {
-			if j.batch.ParentBatchID == nil {
-				return ErrMailNoRetryableItems
-			}
-			o.RetryFailed, e = LoadMailRetryRecipients(j.ctx, m.store, m.key, *j.batch.ParentBatchID)
-			if e != nil {
-				return e
-			}
-		}
-		result, e = ResolveMailAudience(j.ctx, m.s.deps.MailClient, o)
-		if e != nil {
-			return e
-		}
+	}
+	result, err := ResolveMailAudience(j.ctx, m.s.deps.MailClient, o)
+	if err != nil {
+		return err
 	}
 	for start := 0; start < len(result.Rows); start += 100 {
 		if e := m.store.StageMailItems(j.ctx, j.key(), result.Rows[start:min(start+100, len(result.Rows))]); e != nil {

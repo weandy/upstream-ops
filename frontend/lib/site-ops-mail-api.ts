@@ -9,6 +9,8 @@ export function mailErrorDetails(err: unknown) {
   return {
     status: failure?.status,
     code: body?.code,
+    field: body?.field,
+    serverError: typeof body?.error === "string" ? body.error : undefined,
     retrySeconds: typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? seconds : undefined,
   }
 }
@@ -19,7 +21,22 @@ export function isSiteOpsMailAuthRequiredError(err: unknown) {
 }
 
 export function mailErrorMessage(err: unknown) {
-  const { status, code, retrySeconds } = mailErrorDetails(err)
+  const { status, code, field, retrySeconds } = mailErrorDetails(err)
+  if (code === "MAIL_SMTP_CREDENTIALS_REQUIRED") {
+    return "修改了发信主机、端口、加密方式或用户名后，请重新填写完整的认证用户名和密码 / API Key。"
+  }
+  if (code === "MAIL_SMTP_CONFIG_BLOCKED") {
+    return "发信主机、端口或 TLS 配置被安全策略拦截（例如私网地址或无效主机），请核对后重试。"
+  }
+  if (code === "MAIL_REVISION_MISMATCH") {
+    return "SMTP 配置版本已更新，请关闭弹窗重新打开后再试。"
+  }
+  if (code === "MAIL_INSTANCE_DISABLED") {
+    return "当前站点已停用，启用后才可发起测试或发信。"
+  }
+  if (code === "MAIL_INVALID_INPUT") {
+    return field ? `字段「${field}」填写有误，请检查后重试。` : "输入参数有误，请检查邮箱地址、端口与发信配置。"
+  }
   const message = status === 409 ? "站点数据或批次状态已变化，请重新加载。" : "邮件请求失败，请重试。"
   return [message, code, retrySeconds && `请在 ${retrySeconds} 秒后重试。`].filter(Boolean).join(" ")
 }

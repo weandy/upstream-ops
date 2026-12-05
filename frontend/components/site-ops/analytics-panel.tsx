@@ -5,7 +5,6 @@ import {
   CalendarClock,
   Clock3,
   Loader2,
-  Radar,
   RefreshCw,
   SlidersHorizontal,
   Users,
@@ -19,9 +18,8 @@ import {
   analyticsSyncIntervalLabel,
   defaultAnalyticsSyncSeconds,
   subscriptionCacheOnly,
-  usageAuditUserLabel,
   type AnalyticsReadMode as ReadMode,
-  type UsageAuditSeed,
+  type UsageAuditPreset,
 } from "@/lib/site-ops-analytics"
 import type { ApiError } from "@/lib/api"
 import {
@@ -49,7 +47,6 @@ import type {
   SiteOpsAnalyticsSubscriptionDetailResponse,
   SiteOpsAnalyticsSubscriptionsResponse,
   SiteOpsAnalyticsSubscriptionStatus,
-  SiteOpsAnalyticsUserRow,
   SiteOpsAnalyticsUsersResponse,
   SiteOpsAnalyticsUserDetailResponse,
   SiteOpsInstanceView,
@@ -63,12 +60,10 @@ import {
   type PricingChange,
 } from "./analytics-pricing-dialog"
 import { AnalyticsSubscriptionsTable } from "./analytics-subscriptions-table"
-import { AnalyticsUsageAudit } from "./analytics-usage-audit"
 import { AnalyticsUsersTable } from "./analytics-users-table"
 import { FieldQualityBadge } from "./quality-badge"
 
-type View = "users" | "subscriptions" | "market" | "usage"
-type UsageEntry = { serial: number; seed: UsageAuditSeed; queue?: number[] }
+type View = "users" | "subscriptions" | "market"
 type DetailTarget = { kind: "user" | "subscription"; id: number; page: number }
 type Result = SiteOpsAnalyticsMeta | SiteOpsAnalyticsPricingResponse
 type Entry<T> = { data?: T; busy?: boolean; error?: string }
@@ -229,6 +224,7 @@ type Props = {
   instance: SiteOpsInstanceView
   onAuthRequired: () => void
   onComposeMail?: (userIds: number[], sourceLabel: string) => void
+  onOpenUsageAudit?: (seed: { userIds?: string[]; apiKeyId?: string; preset?: UsageAuditPreset }) => void
   onOpenRiskControl?: () => void
 }
 
@@ -257,6 +253,7 @@ function AnalyticsSession({
   instance,
   onAuthRequired,
   onComposeMail,
+  onOpenUsageAudit,
   onOpenRiskControl,
   onScopeError,
 }: Props & { onScopeError: (message: string) => void }) {
@@ -271,7 +268,6 @@ function AnalyticsSession({
   const [range, setRange] = useState<SiteOpsAnalyticsRange>("30d")
   const [dialog, setDialog] = useState<{ target?: PriceTarget }>()
   const [detailTarget, setDetailTarget] = useState<DetailTarget>()
-  const [usageEntry, setUsageEntry] = useState<UsageEntry>()
   const [latestConfig, setLatestConfig] = useState<SiteOpsAnalyticsConfig>()
   const [observedBackoff, setObservedBackoff] = useState(0)
   const [now, setNow] = useState(Date.now)
@@ -341,20 +337,6 @@ function AnalyticsSession({
   const price = pricing.entries.pricing
   const detail = detailTarget && details.entries[`${detailTarget.kind}:${detailTarget.id}`]
   const repricing = useRef(new Set<string>())
-
-  const auditUsers = new Map<number, SiteOpsAnalyticsUserRow>()
-  if (view === "usage" || detailTarget?.kind === "user") {
-    for (const entry of Object.values(users.entries)) {
-      for (const user of entry.data?.users.items ?? []) {
-        if (user.email || !auditUsers.has(user.user_id)) auditUsers.set(user.user_id, user)
-      }
-    }
-    if (detail?.data && "user" in detail.data) {
-      const user = detail.data.user
-      if (user.email || !auditUsers.has(user.user_id)) auditUsers.set(user.user_id, user)
-    }
-  }
-  const auditUserLabel = (id: number) => usageAuditUserLabel(id, auditUsers.get(id))
 
   function readUsers(q = userQuery, mode: ReadMode = "select") {
     if (mode !== "snapshot") setUserQuery(q)
@@ -445,17 +427,10 @@ function AnalyticsSession({
     if (view === "users") users.stop()
     if (view === "subscriptions") subscriptions.stop()
     if (view === "market") market.stop()
-    if (view === "usage") setUsageEntry(undefined)
     setView(next)
     if (next === "users") readUsers(userQuery, "select")
     if (next === "subscriptions") readSubscriptions(subQuery, "select")
     if (next === "market") readMarket(range, "select")
-  }
-
-  function openUsage(seed: UsageAuditSeed, queue?: number[]) {
-    setUsageEntry((previous) => ({ serial: (previous?.serial ?? 0) + 1, seed, queue }))
-    closeDetail()
-    switchView("usage")
   }
 
   function closeDetail() {
@@ -636,7 +611,7 @@ function AnalyticsSession({
             onClick={refreshView}
           >
             <RefreshCw className={`size-3.5 ${visible?.busy ? "animate-spin" : ""}`} />
-            {view === "usage" ? "刷新站点灯" : "刷新数据"}
+            刷新数据
           </Button>
         </div>
       </div>
@@ -678,10 +653,6 @@ function AnalyticsSession({
             <BarChart3 className="size-3.5" />
             模型与分组
           </TabsTrigger>
-          <TabsTrigger value="usage" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
-            <Radar className="size-3.5" />
-            调用排查
-          </TabsTrigger>
         </TabsList>
 
         <ReadState
@@ -699,7 +670,11 @@ function AnalyticsSession({
             <AnalyticsUsersTable
               data={u.data}
               onComposeMail={onComposeMail}
-              onUsageAudit={(queue) => openUsage({ userId: queue[0] }, queue)}
+              onUsageAudit={
+                onOpenUsageAudit
+                  ? (queue) => onOpenUsageAudit({ userIds: queue.map(String), preset: "7d" })
+                  : undefined
+              }
               disabled={backingOff}
               onPage={(page) => readUsers({ ...userQuery, page })}
               onTop={(top_n) => readUsers({ ...userQuery, top_n })}
@@ -732,18 +707,6 @@ function AnalyticsSession({
             onPrice={(gid) => openPricing({ scope: "group", id: gid })}
           />
         </TabsContent>
-        <TabsContent value="usage" className="mt-0">
-          {view === "usage" && <AnalyticsUsageAudit
-            key={usageEntry?.serial ?? 0}
-            instance={instance}
-            seed={usageEntry?.seed}
-            queue={usageEntry?.queue}
-            autoRun={!!usageEntry}
-            userLabel={auditUserLabel}
-            onSiteLookup={(lookup) => openUsage({ lookup })}
-            onError={readFailed}
-          />}
-        </TabsContent>
       </Tabs>
 
       {detailTarget && (
@@ -760,10 +723,14 @@ function AnalyticsSession({
             readDetail(detailTarget, data && "api_keys" in data ? data.api_keys.page : 1, true)
           }}
           onClose={closeDetail}
-          auditInstance={instance}
-          auditUserLabel={auditUserLabel}
-          onAuditSiteLookup={(lookup) => openUsage({ lookup })}
-          onAuditError={readFailed}
+          onOpenUsageAudit={
+            onOpenUsageAudit
+              ? (seed) => {
+                  closeDetail()
+                  onOpenUsageAudit(seed)
+                }
+              : undefined
+          }
         />
       )}
 

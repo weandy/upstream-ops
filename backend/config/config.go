@@ -225,20 +225,23 @@ type SchedulerConfig struct {
 // 字段为 0 表示该表不清理，永久保留（默认 rate_change_logs 永远保留，是核心业务数据）。
 // Cron 为空时不启动清理任务。
 type RetentionConfig struct {
-	Cron                      string `mapstructure:"cron" yaml:"cron" json:"cron"`
-	MonitorLogsDays           int    `mapstructure:"monitorLogsDays" yaml:"monitorLogsDays" json:"monitorLogsDays"`
-	BalanceSnapshotsDays      int    `mapstructure:"balanceSnapshotsDays" yaml:"balanceSnapshotsDays" json:"balanceSnapshotsDays"`
-	NotificationLogsDays      int    `mapstructure:"notificationLogsDays" yaml:"notificationLogsDays" json:"notificationLogsDays"`
-	AnnouncementsDays         int    `mapstructure:"announcementsDays" yaml:"announcementsDays" json:"announcementsDays"`
-	ProbeLivenessDays         int    `mapstructure:"probeLivenessDays" yaml:"probeLivenessDays" json:"probeLivenessDays"`
-	ProbeIntelligenceRunsDays int    `mapstructure:"probeIntelligenceRunsDays" yaml:"probeIntelligenceRunsDays" json:"probeIntelligenceRunsDays"`
-	SiteOpsSnapshotsDays       int    `mapstructure:"siteOpsSnapshotsDays" yaml:"siteOpsSnapshotsDays" json:"siteOpsSnapshotsDays"`
-	SiteOpsGroupSnapshotsDays  int    `mapstructure:"siteOpsGroupSnapshotsDays" yaml:"siteOpsGroupSnapshotsDays" json:"siteOpsGroupSnapshotsDays"`
-	SiteOpsEventsDays          int    `mapstructure:"siteOpsEventsDays" yaml:"siteOpsEventsDays" json:"siteOpsEventsDays"`
-	SiteOpsAlertDeliveriesDays int    `mapstructure:"siteOpsAlertDeliveriesDays" yaml:"siteOpsAlertDeliveriesDays" json:"siteOpsAlertDeliveriesDays"`
-	SiteOpsAccountWindowSamplesDays int `mapstructure:"siteOpsAccountWindowSamplesDays" yaml:"siteOpsAccountWindowSamplesDays" json:"siteOpsAccountWindowSamplesDays"`
-	SiteOpsMailBatchesDays int `mapstructure:"siteOpsMailBatchesDays" yaml:"siteOpsMailBatchesDays" json:"siteOpsMailBatchesDays"`
+	Cron                            string `mapstructure:"cron" yaml:"cron" json:"cron"`
+	MonitorLogsDays                 int    `mapstructure:"monitorLogsDays" yaml:"monitorLogsDays" json:"monitorLogsDays"`
+	BalanceSnapshotsDays            int    `mapstructure:"balanceSnapshotsDays" yaml:"balanceSnapshotsDays" json:"balanceSnapshotsDays"`
+	NotificationLogsDays            int    `mapstructure:"notificationLogsDays" yaml:"notificationLogsDays" json:"notificationLogsDays"`
+	AnnouncementsDays               int    `mapstructure:"announcementsDays" yaml:"announcementsDays" json:"announcementsDays"`
+	ProbeLivenessDays               int    `mapstructure:"probeLivenessDays" yaml:"probeLivenessDays" json:"probeLivenessDays"`
+	ProbeIntelligenceRunsDays       int    `mapstructure:"probeIntelligenceRunsDays" yaml:"probeIntelligenceRunsDays" json:"probeIntelligenceRunsDays"`
+	SiteOpsSnapshotsDays            int    `mapstructure:"siteOpsSnapshotsDays" yaml:"siteOpsSnapshotsDays" json:"siteOpsSnapshotsDays"`
+	SiteOpsGroupSnapshotsDays       int    `mapstructure:"siteOpsGroupSnapshotsDays" yaml:"siteOpsGroupSnapshotsDays" json:"siteOpsGroupSnapshotsDays"`
+	SiteOpsEventsDays               int    `mapstructure:"siteOpsEventsDays" yaml:"siteOpsEventsDays" json:"siteOpsEventsDays"`
+	SiteOpsAlertDeliveriesDays      int    `mapstructure:"siteOpsAlertDeliveriesDays" yaml:"siteOpsAlertDeliveriesDays" json:"siteOpsAlertDeliveriesDays"`
+	SiteOpsAccountWindowSamplesDays int    `mapstructure:"siteOpsAccountWindowSamplesDays" yaml:"siteOpsAccountWindowSamplesDays" json:"siteOpsAccountWindowSamplesDays"`
+	SiteOpsMailBatchesDays          int    `mapstructure:"siteOpsMailBatchesDays" yaml:"siteOpsMailBatchesDays" json:"siteOpsMailBatchesDays"`
+	SiteOpsUsageAuditDays           int    `mapstructure:"siteOpsUsageAuditDays" yaml:"siteOpsUsageAuditDays" json:"siteOpsUsageAuditDays"`
 }
+
+const DefaultSiteOpsUsageAuditDays = 90
 
 // NotificationsConfig 通知去抖策略。所有字段都是"少烦我"取向，默认不丢消息只合并。
 //
@@ -869,6 +872,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("scheduler.retention.siteOpsAlertDeliveriesDays", 30)
 	v.SetDefault("scheduler.retention.siteOpsAccountWindowSamplesDays", 7)
 	v.SetDefault("scheduler.retention.siteOpsMailBatchesDays", 30)
+	v.SetDefault("scheduler.retention.siteOpsUsageAuditDays", DefaultSiteOpsUsageAuditDays)
 
 	v.SetDefault("auth.enabled", true)
 	v.SetDefault("auth.username", DefaultAuthUsername)

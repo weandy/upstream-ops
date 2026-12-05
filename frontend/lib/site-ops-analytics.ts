@@ -2,12 +2,11 @@ import type {
   SiteOpsAccountStatusItem,
   SiteOpsAccountsStatusResponse,
   SiteOpsAnalyticsMeta,
-  SiteOpsAnalyticsUserRow,
   SiteOpsOverviewResponse,
   SiteOpsUsageAuditClientFamily,
-  SiteOpsUsageAuditRecord,
-  SiteOpsUsageAuditRequest,
-  SiteOpsUsageAuditResponse,
+  SiteOpsUsageAuditFilters,
+  SiteOpsUsageAuditUser,
+  SiteOpsUsageAuditWindow,
 } from "./site-ops-types"
 
 export type AnalyticsReadMode = "select" | "refresh" | "reprice" | "snapshot"
@@ -93,120 +92,204 @@ export const usageAuditClientLabels: Record<SiteOpsUsageAuditClientFamily, strin
   missing: "UA 缺失",
 }
 
-export type UsageAuditLookup = { kind: "ip" | "ua"; value: string }
-export type UsageAuditLocalFilter =
-  | (UsageAuditLookup & { ambiguous?: boolean })
-  | { kind: "client_family"; value: SiteOpsUsageAuditClientFamily }
+export type UsageAuditPreset = "24h" | "7d" | "30d" | "custom"
 
-export type UsageAuditSeed = { userId?: number; apiKeyId?: number; lookup?: UsageAuditLookup }
+export interface UsageAuditDraft {
+  nonce: string
+  instanceId: number
+  generation: number
+  credGen: number
+  userIds?: string[]
+  apiKeyId?: string
+  preset?: UsageAuditPreset
+  ip?: string
+  ipRawExact?: string
+  uaExact?: string
+}
 
-export interface UsageAuditForm {
-  mode: "user" | "site"
-  userId: string
+export interface UsageAuditFilterState {
+  preset: UsageAuditPreset
+  customStartDate: string
+  customEndDate: string
+  users: SiteOpsUsageAuditUser[]
   apiKeyId: string
   groupId: string
-  preset: "today" | "7d" | "31d" | "custom"
-  startDate: string
-  endDate: string
   model: string
   billingType: "" | "0" | "1"
   ip: string
+  ipRawExact: string
   ua: string
   uaMode: "substring" | "exact"
   clientFamily: "" | SiteOpsUsageAuditClientFamily
 }
 
-export function newUsageAuditForm(seed?: UsageAuditSeed): UsageAuditForm {
+const auditDateFormatter = new Intl.DateTimeFormat("en", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+})
+
+export function shanghaiTodayDate(now = new Date()): string {
+  const parts = auditDateFormatter.formatToParts(now)
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value ?? ""
+  return `${part("year")}-${part("month")}-${part("day")}`
+}
+
+function addDaysToYMD(ymd: string, deltaDays: number): string {
+  const base = Date.parse(`${ymd}T00:00:00Z`)
+  if (!Number.isFinite(base)) return ymd
+  return new Date(base + deltaDays * 86_400_000).toISOString().slice(0, 10)
+}
+
+export function newUsageAuditFilterState(now = new Date()): UsageAuditFilterState {
+  const today = shanghaiTodayDate(now)
   return {
-    mode: seed?.userId ? "user" : "site",
-    userId: seed?.userId?.toString() ?? "",
-    apiKeyId: seed?.apiKeyId?.toString() ?? "",
+    preset: "24h",
+    customStartDate: addDaysToYMD(today, -6),
+    customEndDate: today,
+    users: [],
+    apiKeyId: "",
     groupId: "",
-    preset: seed?.userId ? "7d" : "today",
-    startDate: "",
-    endDate: "",
     model: "",
     billingType: "",
-    ip: seed?.lookup?.kind === "ip" ? seed.lookup.value : "",
-    ua: seed?.lookup?.kind === "ua" ? seed.lookup.value : "",
-    uaMode: seed?.lookup?.kind === "ua" ? "exact" : "substring",
+    ip: "",
+    ipRawExact: "",
+    ua: "",
+    uaMode: "substring",
     clientFamily: "",
   }
 }
 
-const auditDateFormatter = new Intl.DateTimeFormat("en", {
-  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
-})
-
-function auditPresetDates(now: Date, days: number) {
-  const parts = auditDateFormatter.formatToParts(now)
-  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value
-  const end = new Date([part("year"), part("month"), part("day")].join("-") + "T00:00:00Z")
-  const start = new Date(end)
-  start.setUTCDate(start.getUTCDate() - days + 1)
-  return { start_date: start.toISOString().slice(0, 10), end_date: end.toISOString().slice(0, 10) }
+export function resolveUsageAuditWindow(
+  preset: UsageAuditPreset,
+  customStartDate: string,
+  customEndDate: string,
+  now = new Date(),
+): { window: SiteOpsUsageAuditWindow } | { error: string } {
+  if (preset !== "custom") {
+    const hours = preset === "30d" ? 30 * 24 : preset === "7d" ? 7 * 24 : 24
+    const to = now.toISOString()
+    const from = new Date(now.getTime() - hours * 3_600_000).toISOString()
+    return { window: { from, to } }
+  }
+  const start = customStartDate.trim()
+  const end = customEndDate.trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) {
+    return { error: "请选择有效的自定义起止日期。" }
+  }
+  const fromMs = Date.parse(`${start}T00:00:00+08:00`)
+  const endDayMs = Date.parse(`${end}T00:00:00+08:00`)
+  if (!Number.isFinite(fromMs) || !Number.isFinite(endDayMs) || endDayMs < fromMs) {
+    return { error: "结束日期不能早于开始日期。" }
+  }
+  const toMs = endDayMs + 86_400_000
+  return {
+    window: {
+      from: new Date(fromMs).toISOString(),
+      to: new Date(toMs).toISOString(),
+    },
+  }
 }
 
-export function buildUsageAuditRequest(
-  scope: Pick<SiteOpsUsageAuditRequest, "generation" | "cred_gen">,
-  form: UsageAuditForm,
-  now: Date,
-): { request: SiteOpsUsageAuditRequest } | { error: string } {
-  function positiveID(value: string): number | undefined {
-    const number = Number(value)
-    return /^\d+$/.test(value) && Number.isSafeInteger(number) && number > 0 ? number : undefined
-  }
-  const userID = form.mode === "user" ? positiveID(form.userId.trim()) : undefined
-  const keyID = form.mode === "user" ? positiveID(form.apiKeyId.trim()) : undefined
-  const groupID = positiveID(form.groupId.trim())
-  if (form.mode === "user" && !userID) return { error: "请输入有效的用户 ID。" }
-  if (form.mode === "user" && form.apiKeyId.trim() && !keyID) return { error: "请输入有效的 API Key ID。" }
-  if (form.groupId.trim() && !groupID) return { error: "请输入有效的分组 ID。" }
-
-  const days = form.preset === "31d" ? 31 : form.preset === "7d" ? 7 : 1
-  const dates = form.preset === "custom"
-    ? { start_date: form.startDate, end_date: form.endDate }
-    : auditPresetDates(now, days)
-  const width = (Date.parse(dates.end_date) - Date.parse(dates.start_date)) / 86400000 + 1
-  const maxDays = form.mode === "user" ? 31 : 7
-  if (!Number.isInteger(width) || width < 1 || width > maxDays) {
-    return { error: "请选择有效的起止日期，最多 " + maxDays + " 个自然日。" }
-  }
-  const ua = form.uaMode === "exact" ? form.ua : form.ua.trim()
-  if ([...ua].length > (form.uaMode === "exact" ? 2048 : 512)) return { error: "UA 筛选内容过长。" }
-  if ([...form.model.trim()].length > 256 || new TextEncoder().encode(form.ip.trim()).length > 128) {
-    return { error: "模型或 IP 筛选内容过长。" }
-  }
-  const request: SiteOpsUsageAuditRequest = {
-    ...scope,
-    ...dates,
-    user_id: userID,
-    api_key_id: keyID,
-    group_id: groupID,
-    billing_type: form.billingType === "" ? undefined : form.billingType === "0" ? 0 : 1,
-    model: form.model.trim() || undefined,
-    ip: form.ip.trim() || undefined,
-    ua: form.uaMode === "substring" ? ua || undefined : undefined,
-    ua_exact: form.uaMode === "exact" ? ua || undefined : undefined,
-    client_family: form.clientFamily || undefined,
-  }
-  return { request }
+function parsePositiveDecimalID(value: string): string | undefined {
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  if (!/^[1-9]\d{0,18}$/.test(trimmed)) return undefined
+  return trimmed
 }
 
-export function nextUsageAuditRequest(
-  request: SiteOpsUsageAuditRequest,
-  result: Pick<SiteOpsUsageAuditResponse, "has_more" | "next_page" | "start_date" | "end_date">,
-): SiteOpsUsageAuditRequest | undefined {
-  if (!result.has_more || result.next_page === null) return undefined
-  return { ...request, page: result.next_page, start_date: result.start_date, end_date: result.end_date }
+export function buildUsageAuditFilters(
+  state: UsageAuditFilterState,
+): { filters: SiteOpsUsageAuditFilters } | { error: string } {
+  const apiKeyID = state.apiKeyId.trim() ? parsePositiveDecimalID(state.apiKeyId) : undefined
+  if (state.apiKeyId.trim() && !apiKeyID) {
+    return { error: "API Key ID 必须为正整数。" }
+  }
+  const groupID = state.groupId.trim() ? parsePositiveDecimalID(state.groupId) : undefined
+  if (state.groupId.trim() && !groupID) {
+    return { error: "分组 ID 必须为正整数。" }
+  }
+  const ip = state.ip.trim()
+  const ipRawExact = state.ipRawExact
+  if (ip && new TextEncoder().encode(ip).length > 128) {
+    return { error: "IP / CIDR 筛选内容过长。" }
+  }
+  if (ipRawExact && new TextEncoder().encode(ipRawExact).length > 128) {
+    return { error: "原文 IP 筛选内容过长。" }
+  }
+  const model = state.model.trim()
+  if ([...model].length > 256) {
+    return { error: "模型筛选内容过长。" }
+  }
+  const ua = state.uaMode === "exact" ? state.ua : state.ua.trim()
+  if (ua && [...ua].length > (state.uaMode === "exact" ? 2048 : 512)) {
+    return { error: "UA 筛选内容过长。" }
+  }
+
+  const userIds = Array.from(new Set(state.users.map((u) => u.user_id).filter((v) => /^[1-9]\d{0,18}$/.test(v))))
+  if (userIds.length > 500) {
+    return { error: "单次最多筛选 500 位客户。" }
+  }
+
+  const filters: SiteOpsUsageAuditFilters = {}
+  if (userIds.length > 0) filters.user_ids = userIds
+  if (apiKeyID) filters.api_key_id = apiKeyID
+  if (groupID) filters.group_id = groupID
+  if (model) filters.model = model
+  if (state.billingType === "0") filters.billing_type = 0
+  if (state.billingType === "1") filters.billing_type = 1
+  if (ipRawExact) {
+    filters.ip_raw_exact = ipRawExact
+  } else if (ip) {
+    filters.ip = ip
+  }
+  if (ua) {
+    if (state.uaMode === "exact") filters.ua_exact = ua
+    else filters.ua = ua
+  }
+  if (state.clientFamily) filters.client_family = state.clientFamily
+
+  return { filters }
 }
 
-export function filterUsageAuditRecords(records: SiteOpsUsageAuditRecord[], filter?: UsageAuditLocalFilter) {
-  if (!filter) return records
-  const field = filter.kind === "ip" ? "ip_address" : filter.kind === "ua" ? "user_agent" : "client_family"
-  return records.filter((record) => record[field] === filter.value)
+export function countUsageAuditAdvancedFilters(state: UsageAuditFilterState): number {
+  let count = 0
+  if (state.apiKeyId.trim()) count++
+  if (state.groupId.trim()) count++
+  if (state.model.trim()) count++
+  if (state.billingType !== "") count++
+  return count
 }
 
-export function usageAuditUserLabel(userId: number, user?: Pick<SiteOpsAnalyticsUserRow, "email" | "email_masked">) {
-  return user?.email || user?.email_masked || "U#" + userId
+export function usageAuditUserDisplay(
+  userId: string,
+  user?: Pick<SiteOpsUsageAuditUser, "email" | "state">,
+): { primary: string; secondary: string; state?: SiteOpsUsageAuditUser["state"] } {
+  const idTag = `U#${userId}`
+  if (user?.email) {
+    return { primary: user.email, secondary: idTag, state: user.state }
+  }
+  if (user?.state === "pending") {
+    return { primary: "邮箱待同步", secondary: idTag, state: user.state }
+  }
+  if (user?.state === "deleted") {
+    return { primary: "已删除账户", secondary: idTag, state: user.state }
+  }
+  if (user?.state === "missing") {
+    return { primary: "未找到账户", secondary: idTag, state: user.state }
+  }
+  return { primary: idTag, secondary: "" }
+}
+
+export function matchesUsageAuditDraft(
+  draft: UsageAuditDraft | null | undefined,
+  instance: { id: number; generation: number; cred_gen: number },
+): draft is UsageAuditDraft {
+  return Boolean(
+    draft &&
+      draft.instanceId === instance.id &&
+      draft.generation === instance.generation &&
+      draft.credGen === instance.cred_gen,
+  )
 }

@@ -37,7 +37,7 @@ func newMailFixture(t *testing.T, mode MailTLSMode, auth MailAuthMode, behavior 
 	}
 	host, p, _ := net.SplitHostPort(listener.Addr().String())
 	port, _ := strconv.Atoi(p)
-	fixture := &mailFixture{cfg: MailSMTPConnectionConfig{host, port, mode, auth, "fixture-user", "fixture-pass"}, sender: &smtpSender{guard: NewOutboundGuard(true, nil, nil), roots: roots}}
+	fixture := &mailFixture{cfg: MailSMTPConnectionConfig{Host: host, Port: port, TLSMode: mode, AuthMode: auth, Username: "fixture-user", Password: "fixture-pass"}, sender: &smtpSender{guard: NewOutboundGuard(true, nil, nil), roots: roots}}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -88,7 +88,11 @@ func (f *mailFixture) serve(conn net.Conn, cert tls.Certificate, behavior string
 				return
 			}
 			f.auths.Add(1)
-			fmt.Fprint(conn, "235 OK\r\n")
+			if behavior == "auth-fail" {
+				fmt.Fprint(conn, "535 fixture detail\r\n")
+			} else {
+				fmt.Fprint(conn, "235 OK\r\n")
+			}
 		case line == "AUTH LOGIN":
 			if !secure {
 				return
@@ -101,9 +105,15 @@ func (f *mailFixture) serve(conn net.Conn, cert tls.Certificate, behavior string
 			}
 			f.auths.Add(1)
 			fmt.Fprint(conn, "235 OK\r\n")
+		case strings.HasPrefix(line, "RCPT TO:") && behavior == "rcpt-fail":
+			fmt.Fprint(conn, "550 fixture detail\r\n")
 		case strings.HasPrefix(line, "MAIL FROM:"), strings.HasPrefix(line, "RCPT TO:"), line == "RSET":
 			fmt.Fprint(conn, "250 OK\r\n")
 		case line == "DATA":
+			if behavior == "stall" {
+				_, _ = r.ReadByte()
+				return
+			}
 			if behavior == "no-data" {
 				fmt.Fprint(conn, "554 fixture detail\r\n")
 				continue
@@ -124,6 +134,50 @@ func (f *mailFixture) serve(conn net.Conn, cert tls.Certificate, behavior string
 		default:
 			return
 		}
+	}
+}
+
+func TestMailSMTPDirectNetworkDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stage  MailSMTPStage
+		status string
+		code   int
+		fault  ErrorCode
+	}{
+		{"", MailSMTPStageDataCommit, "accepted", 250, ""},
+		{"guard", MailSMTPStageGuard, "failed", 0, ErrCodeMailSMTPConfigBlocked},
+		{"untrusted", MailSMTPStageTLS, "failed", 0, ErrCodeMailSMTPConfigBlocked},
+		{"auth-fail", MailSMTPStageAuth, "failed", 535, ErrCodeMailSMTPConfigBlocked},
+		{"rcpt-fail", MailSMTPStageRCPTTo, "failed", 550, ErrCodeMailSMTPRejected},
+		{"no-data", MailSMTPStageDataCmd, "failed", 554, ErrCodeMailSMTPRejected},
+		{"rejected", MailSMTPStageDataCommit, "failed", 550, ErrCodeMailSMTPRejected},
+		{"lost", MailSMTPStageDataCommit, "uncertain", 0, ErrCodeMailDeliveryUncertain},
+		{"stall", MailSMTPStageDataCmd, "failed", 0, ErrCodeMailSMTPTestTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMailFixture(t, MailTLSModeImplicit, MailAuthModePlain, tc.name)
+			f.cfg.directTest = true
+			if tc.name == "untrusted" {
+				f.sender.roots = x509.NewCertPool()
+			}
+			if tc.name == "guard" {
+				f.sender.guard = NewOutboundGuard(false, nil, nil)
+			}
+			budget := 3 * time.Second
+			if tc.name == "stall" {
+				budget = 350 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), budget)
+			defer cancel()
+			out := sendMailTest(ctx, f.sender, f.cfg, MailMessageHeaders{FromEmail: "from@example.com", To: `"quoted,local"@example.com`})
+			if out.Status != tc.status || out.SMTPStage != tc.stage || out.SMTPCode != tc.code || out.ErrorCode != tc.fault {
+				t.Fatal(out)
+			}
+			if (tc.name == "untrusted" || tc.name == "guard") && f.auths.Load() != 0 {
+				t.Fatal("authenticated without verified TLS")
+			}
+		})
 	}
 }
 func TestMailSMTPProtocol(t *testing.T) {
@@ -211,6 +265,13 @@ func TestMailSMTPProcessCapAndRate(t *testing.T) {
 	if s, err := fixture.sender.Connect(ctx, fixture.cfg); err == nil {
 		s.Close()
 		t.Fatal("exceeded process connection cap")
+	}
+	directCtx, end := context.WithTimeout(context.Background(), 2*time.Second)
+	defer end()
+	direct := fixture.cfg
+	direct.directTest = true
+	if out := sendMailTest(directCtx, fixture.sender, direct, MailMessageHeaders{FromEmail: "from@example.com", To: "test+tag@example.com"}); out.Status != "accepted" {
+		t.Fatal("marketing pool blocked test delivery", out)
 	}
 	sessions[0].Close()
 	s, err := fixture.sender.Connect(context.Background(), fixture.cfg)

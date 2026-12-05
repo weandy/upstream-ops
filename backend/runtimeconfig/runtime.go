@@ -259,6 +259,7 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 		embedSvc.UpdateRuntimeConfig(cfg.Embed.WithDefaults())
 	}
 	if siteOpsSvc != nil {
+		siteOpsSvc.SetUsageAuditRetention(cfg.Scheduler.Retention.SiteOpsUsageAuditDays)
 		siteOpsSvc.ApplyRuntimeConfig(authSvc != nil, cfg.SiteOps.WithDefaults(), cfg.Proxy, cfg.Upstream.WithDefaults())
 	}
 

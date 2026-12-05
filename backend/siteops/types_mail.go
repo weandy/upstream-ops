@@ -32,8 +32,7 @@ const (
 	MailPreviewMaxPages         = 5
 	MailPreviewMaxSamples       = 20
 	MailPreviewTimeout          = 5 * time.Second
-	MailTestInterval            = time.Minute
-	MailTestWait                = 20 * time.Second
+	MailTestTimeout             = 20 * time.Second
 	MailDialTimeout             = 5 * time.Second
 	MailSendTimeout             = 30 * time.Second
 	MailIdleTimeout             = 30 * time.Second
@@ -190,7 +189,6 @@ const (
 	MailBatchModeSegment                   = MailBatchMode(MailAudienceModeSegment)
 	MailBatchModeAll                       = MailBatchMode(MailAudienceModeAll)
 	MailBatchModeRetryFailed MailBatchMode = "retry_failed"
-	MailBatchModeTest        MailBatchMode = "test"
 )
 
 // ErrorCode is safe for API responses and persisted SMTP evidence.
@@ -220,7 +218,9 @@ const (
 	ErrCodeMailNoRetryableItems         ErrorCode = "MAIL_NO_RETRYABLE_ITEMS"
 	ErrCodeMailTemplateLimitReached     ErrorCode = "MAIL_TEMPLATE_LIMIT_REACHED"
 	ErrCodeMailTemplateBuiltinProtected ErrorCode = "MAIL_TEMPLATE_BUILTIN_PROTECTED"
-	ErrCodeMailTestRateLimited          ErrorCode = "MAIL_TEST_RATE_LIMITED"
+	ErrCodeMailSMTPCredentialsRequired  ErrorCode = "MAIL_SMTP_CREDENTIALS_REQUIRED"
+	ErrCodeMailSMTPTestTimeout          ErrorCode = "MAIL_SMTP_TEST_TIMEOUT"
+	ErrCodeMailSMTPTestCancelled        ErrorCode = "MAIL_SMTP_TEST_CANCELLED"
 	ErrCodeMailBatchNotCancellable      ErrorCode = "MAIL_BATCH_NOT_CANCELLABLE"
 	ErrCodeMailInstanceDisabled         ErrorCode = "MAIL_INSTANCE_DISABLED"
 	ErrCodeMailClaimLost                ErrorCode = "MAIL_CLAIM_LOST"
@@ -237,7 +237,6 @@ var (
 	ErrMailNoRetryableItems         = storage.ErrMailNoRetryableItems
 	ErrMailTemplateLimitReached     = storage.ErrMailTemplateLimitReached
 	ErrMailTemplateBuiltinProtected = storage.ErrMailTemplateBuiltinProtected
-	ErrMailTestRateLimited          = storage.ErrMailTestRateLimited
 	ErrMailBatchNotCancellable      = storage.ErrMailBatchNotCancellable
 	ErrMailInstanceDisabled         = storage.ErrMailInstanceDisabled
 	ErrMailClaimLost                = storage.ErrMailClaimLost
@@ -253,6 +252,7 @@ var (
 	ErrMailPrepPageDrift            = errors.New(string(ErrCodeMailPrepPageDrift))
 	ErrMailPrepDeadlineExceeded     = errors.New(string(ErrCodeMailPrepDeadlineExceeded))
 	ErrMailSMTPConfigBlocked        = errors.New(string(ErrCodeMailSMTPConfigBlocked))
+	ErrMailSMTPCredentialsRequired  = errors.New(string(ErrCodeMailSMTPCredentialsRequired))
 	ErrMailSMTPRejected             = errors.New(string(ErrCodeMailSMTPRejected))
 	ErrMailSMTPUnavailable          = errors.New(string(ErrCodeMailSMTPUnavailable))
 	ErrMailDeliveryUncertain        = errors.New(string(ErrCodeMailDeliveryUncertain))
@@ -320,17 +320,30 @@ type SaveMailSMTPInput struct {
 
 type MailTestInput struct {
 	MailScopeInput
-	ExpectedRevision int64  `json:"expected_revision"`
-	RequestID        string `json:"request_id"`
+	ExpectedRevision int64          `json:"expected_revision"`
+	RequestID        string         `json:"request_id"`
+	RecipientEmail   string         `json:"recipient_email,omitempty"`
+	Draft            *MailTestDraft `json:"draft,omitempty"`
+}
+
+type MailTestDraft struct {
+	Host      string       `json:"host"`
+	Port      int          `json:"port"`
+	TLSMode   MailTLSMode  `json:"tls_mode"`
+	AuthMode  MailAuthMode `json:"auth_mode"`
+	Username  string       `json:"username,omitempty"`
+	Password  string       `json:"password,omitempty"`
+	FromEmail string       `json:"from_email,omitempty"`
+	FromName  *string      `json:"from_name,omitempty"`
+	ReplyTo   *string      `json:"reply_to,omitempty"`
 }
 
 type MailTestResult struct {
-	BatchID    uint            `json:"batch_id"`
-	Status     MailBatchStatus `json:"status"`
-	FromMasked string          `json:"from_masked"`
-	SMTPStage  MailSMTPStage   `json:"smtp_stage"`
-	SMTPCode   int             `json:"smtp_code"`
-	ErrorCode  ErrorCode       `json:"error_code,omitempty"`
+	Status          string        `json:"status"`
+	SMTPStage       MailSMTPStage `json:"smtp_stage"`
+	SMTPCode        int           `json:"smtp_code"`
+	ErrorCode       ErrorCode     `json:"error_code,omitempty"`
+	RecipientSource string        `json:"recipient_source"`
 }
 
 type MailCopyInput struct {
@@ -526,11 +539,10 @@ type MailTemplateVars struct {
 }
 
 type MailErrorResponse struct {
-	Code              ErrorCode `json:"code"`
-	Error             string    `json:"error"`
-	Field             string    `json:"field,omitempty"`
-	ActiveBatchID     uint      `json:"active_batch_id,omitempty"`
-	RetryAfterSeconds int       `json:"retry_after_seconds,omitempty"`
+	Code          ErrorCode `json:"code"`
+	Error         string    `json:"error"`
+	Field         string    `json:"field,omitempty"`
+	ActiveBatchID uint      `json:"active_batch_id,omitempty"`
 }
 
 // MailStore composes the mail-specific persistence contracts used by the service.
@@ -572,6 +584,7 @@ type MailBatchStore interface {
 }
 
 type MailWorkerStore interface {
+	SettleLegacyMailTests(ctx context.Context, now time.Time) error
 	// Lease the next due batch and transition queued to running. On preparing takeover, clear staging and keep the original deadline.
 	LeaseMailBatch(ctx context.Context, owner string, now, leaseUntil time.Time) (*storage.SiteOpsMailBatch, error)
 	RenewMailLease(ctx context.Context, work storage.MailWorkKey, leaseUntil time.Time) error
@@ -638,6 +651,7 @@ type MailSMTPConnectionConfig struct {
 	TLSMode            MailTLSMode
 	AuthMode           MailAuthMode
 	Username, Password string `json:"-"`
+	directTest         bool
 }
 
 // MailSMTPFailure carries only the evidence used to classify an SMTP failure.
@@ -645,6 +659,7 @@ type MailSMTPFailure struct {
 	Stage    MailSMTPStage
 	SMTPCode int // Explicit peer reply, or zero for a local/transport error.
 	Code     ErrorCode
+	Timeout  bool
 }
 
 func (f *MailSMTPFailure) Error() string { return string(f.Code) }
@@ -655,7 +670,7 @@ type MailSMTPSender interface {
 
 type MailSMTPSession interface {
 	Envelope(ctx context.Context, from, to string) error
-	// SendData is called only after the durable authorization transaction commits.
+	// Batch sends call SendData only after the durable authorization transaction commits.
 	// A nil error means the server confirmed receipt with its final success reply.
 	SendData(ctx context.Context, message []byte) error
 	Reset(ctx context.Context) error

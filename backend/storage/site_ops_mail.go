@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"math"
 	"time"
 
 	"gorm.io/gorm"
@@ -15,6 +14,7 @@ import (
 
 var errMailPersistence = errors.New("mail persistence operation failed")
 var errMailSize = errors.New("mail content exceeds storage limit")
+var errMailBatchMode = errors.New("unsupported mail batch mode")
 
 // Driver errors (including constraint details) may contain bound values.
 func mailError(err error) error {
@@ -25,7 +25,7 @@ func mailError(err error) error {
 		context.Canceled, context.DeadlineExceeded, ErrMailNotFound, ErrMailActiveBatchExists,
 		ErrMailIdempotencyConflict, ErrMailRevisionMismatch, ErrMailRetryAlreadyExists,
 		ErrMailNoRetryableItems, ErrMailTemplateLimitReached, ErrMailTemplateBuiltinProtected,
-		ErrMailTestRateLimited, ErrMailBatchNotCancellable, ErrMailInstanceDisabled,
+		errMailBatchMode, ErrMailBatchNotCancellable, ErrMailInstanceDisabled,
 		ErrMailClaimLost, ErrMailLeaseLost, ErrMailGenerationMismatch, errMailSize,
 	} {
 		if errors.Is(err, safe) {
@@ -436,6 +436,11 @@ func checkMailRetry(tx *gorm.DB, p MailBatchCreateParams) error {
 }
 
 func (s *SiteOpsStore) CreateMailBatch(ctx context.Context, p MailBatchCreateParams) (out MailBatchCreateResult, err error) {
+	switch p.Mode {
+	case "selected", "groups", "segment", "all", "retry_failed":
+	default:
+		return out, errMailBatchMode
+	}
 	if len(p.SnapshotJSON) > 60<<10 {
 		return out, errMailSize
 	}
@@ -461,7 +466,7 @@ func (s *SiteOpsStore) CreateMailBatch(ctx context.Context, p MailBatchCreatePar
 		if smtp.Revision != p.SMTPRevision {
 			return ErrMailRevisionMismatch
 		}
-		if p.Mode != "test" && p.Mode != "retry_failed" {
+		if p.Mode != "retry_failed" {
 			var tpl SiteOpsMailTemplate
 			if err = mailOne(mailScopeRows(tx, p.Scope).Select("revision").Where("id = ?", p.TemplateID), &tpl); err != nil {
 				return err
@@ -477,17 +482,6 @@ func (s *SiteOpsStore) CreateMailBatch(ctx context.Context, p MailBatchCreatePar
 			return err
 		}
 		now := p.Now.UTC()
-		if p.Mode == "test" {
-			var recent SiteOpsMailBatch
-			err = mailOne(tx.Select("created_at").Where("instance_id = ? AND mode = ? AND created_at > ?", inst.ID, "test", now.Add(-time.Minute)).Order("created_at DESC"), &recent)
-			if err == nil {
-				out.RetryAfterSeconds = int(math.Ceil(recent.CreatedAt.Add(time.Minute).Sub(now).Seconds()))
-				return ErrMailTestRateLimited
-			}
-			if !errors.Is(err, ErrMailNotFound) {
-				return err
-			}
-		}
 		out.Batch = SiteOpsMailBatch{
 			InstanceID: inst.ID, TargetBinding: p.Scope.TargetBinding, ActiveSlot: &inst.ID,
 			RequestID: p.RequestID, RequestDigest: p.RequestDigest, ParentBatchID: p.ParentBatchID,
@@ -696,7 +690,78 @@ func (s *SiteOpsStore) AddMailSuppressionFromItem(ctx context.Context, k MailSco
 }
 
 func dueMail(q *gorm.DB, now time.Time) *gorm.DB {
-	return q.Where("active_slot IS NOT NULL AND status IN ? AND next_work_at <= ? AND (lease_until IS NULL OR lease_until <= ?)", []string{"preparing", "queued", "running"}, now, now)
+	return q.Where("mode <> ? AND active_slot IS NOT NULL AND status IN ? AND next_work_at <= ? AND (lease_until IS NULL OR lease_until <= ?)", "test", []string{"preparing", "queued", "running"}, now, now)
+}
+
+// SettleLegacyMailTests runs before the worker starts. A delivery already in
+// DATA cannot be retried when the former worker did not record a final reply.
+func (s *SiteOpsStore) SettleLegacyMailTests(ctx context.Context, now time.Time) error {
+	var after uint
+	for {
+		var candidates []SiteOpsMailBatch
+		err := s.db.WithContext(ctx).Select("id", "instance_id").
+			Where("id > ? AND mode = ? AND active_slot IS NOT NULL", after, "test").
+			Order("id ASC").Limit(100).Find(&candidates).Error
+		if err != nil {
+			return mailError(err)
+		}
+		if len(candidates) == 0 {
+			return nil
+		}
+		for _, candidate := range candidates {
+			if err := s.mailTx(ctx, func(tx *gorm.DB) error {
+				if _, err := lockSiteOpsInstanceForWrite(tx, candidate.InstanceID); err != nil && !errors.Is(err, ErrSiteOpsNotFound) {
+					return err
+				}
+				var batch SiteOpsMailBatch
+				err := mailOne(tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+					Where("id = ? AND instance_id = ? AND mode = ? AND active_slot IS NOT NULL", candidate.ID, candidate.InstanceID, "test"), &batch)
+				if errors.Is(err, ErrMailNotFound) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				return settleLegacyMailTest(tx, &batch, now)
+			}); err != nil {
+				return err
+			}
+			after = candidate.ID
+		}
+	}
+}
+
+func settleLegacyMailTest(tx *gorm.DB, batch *SiteOpsMailBatch, now time.Time) error {
+	items := func() *gorm.DB { return mailItems(tx, batch) }
+	if _, err := lockMailItemIDs(items()); err != nil {
+		return err
+	}
+	unfinished := []string{"pending", "sending"}
+	uncertain := mailDone("uncertain", now)
+	uncertain["smtp_stage"], uncertain["error_code"] = "data_commit", "MAIL_DELIVERY_UNCERTAIN"
+	if err := items().Where("status IN ? AND phase = ?", unfinished, "data").Updates(uncertain).Error; err != nil {
+		return err
+	}
+	if err := items().Where("status IN ?", unfinished).Updates(mailDone("cancelled", now)).Error; err != nil {
+		return err
+	}
+	if err := items().Updates(map[string]any{"payload_cipher": nil, "claim_token": ""}).Error; err != nil {
+		return err
+	}
+	var terminal int64
+	if err := items().Where("status IN ?", []string{"uncertain", "failed", "sent"}).Count(&terminal).Error; err != nil {
+		return err
+	}
+	batch.Status = "cancelling"
+	fields := map[string]any{"status": batch.Status, "snapshot_json": "", "audience_json": ""}
+	if terminal == 0 {
+		batch.CancelledAt, fields["cancelled_at"] = &now, now.UTC()
+	}
+	if err := tx.Model(batch).Updates(fields).Error; err != nil {
+		return err
+	}
+	_, err := recountMail(tx, batch, now, 0)
+	return err
 }
 
 func (s *SiteOpsStore) LeaseMailBatch(ctx context.Context, owner string, now, until time.Time) (*SiteOpsMailBatch, error) {

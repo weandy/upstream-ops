@@ -205,12 +205,16 @@ type MailMessageHeaders struct {
 }
 
 func BuildMailMIME(h MailMessageHeaders, m RenderedMailTemplate) ([]byte, error) {
-	bareFrom, err := NormalizeBareEmail(h.FromEmail)
+	return buildMailMIME(h, m, NormalizeBareEmail, true)
+}
+
+func buildMailMIME(h MailMessageHeaders, m RenderedMailTemplate, validate func(string) (string, error), bulk bool) ([]byte, error) {
+	bareFrom, err := validate(h.FromEmail)
 	if err != nil {
 		return nil, err
 	}
 	from := bareFrom
-	to, err := NormalizeBareEmail(h.To)
+	to, err := validate(h.To)
 	if err != nil {
 		return nil, err
 	}
@@ -229,9 +233,9 @@ func BuildMailMIME(h MailMessageHeaders, m RenderedMailTemplate) ([]byte, error)
 	}
 	var b bytes.Buffer
 	w := multipart.NewWriter(&b)
-	fmt.Fprintf(&b, "Date: %s\r\nMessage-ID: <%s@%s>\r\nFrom: %s\r\nTo: %s\r\nSubject: %s\r\n", h.Date.Format(time.RFC1123Z), hex.EncodeToString(id[:]), strings.Split(bareFrom, "@")[1], from, to, mailEncodedWords(m.Subject))
+	fmt.Fprintf(&b, "Date: %s\r\nMessage-ID: <%s@%s>\r\nFrom: %s\r\nTo: %s\r\nSubject: %s\r\n", h.Date.Format(time.RFC1123Z), hex.EncodeToString(id[:]), bareFrom[strings.LastIndexByte(bareFrom, '@')+1:], from, to, mailEncodedWords(m.Subject))
 	if h.ReplyTo != "" {
-		reply, err := NormalizeBareEmail(h.ReplyTo)
+		reply, err := validate(h.ReplyTo)
 		if err != nil {
 			return nil, err
 		}
@@ -243,7 +247,11 @@ func BuildMailMIME(h MailMessageHeaders, m RenderedMailTemplate) ([]byte, error)
 		}
 		fmt.Fprintf(&b, "List-Unsubscribe: <%s>\r\n", h.UnsubscribeURL)
 	}
-	fmt.Fprintf(&b, "MIME-Version: 1.0\r\nAuto-Submitted: auto-generated\r\nPrecedence: bulk\r\nContent-Type: multipart/alternative; boundary=\"%s\"\r\n\r\n", w.Boundary())
+	fmt.Fprint(&b, "MIME-Version: 1.0\r\nAuto-Submitted: auto-generated\r\n")
+	if bulk {
+		fmt.Fprint(&b, "Precedence: bulk\r\n")
+	}
+	fmt.Fprintf(&b, "Content-Type: multipart/alternative; boundary=\"%s\"\r\n\r\n", w.Boundary())
 	for _, part := range []struct{ kind, src string }{{"plain", m.Text}, {"html", m.HTML}} {
 		p, err := w.CreatePart(textproto.MIMEHeader{"Content-Type": {"text/" + part.kind + "; charset=utf-8"}, "Content-Transfer-Encoding": {"base64"}})
 		if err != nil {

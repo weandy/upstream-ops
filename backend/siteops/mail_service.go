@@ -224,7 +224,12 @@ func (m *MailSite) SaveSMTP(in SaveMailSMTPInput) (out MailSMTPView, err error) 
 	if err = m.sealSMTP(&r, ident, password); err != nil {
 		return
 	}
+	m.s.mailTests.mu.Lock()
 	r, err = m.store.SaveMailSMTP(m.ctx, m.key, in.ExpectedRevision, r)
+	if err == nil {
+		m.s.mailTests.cancelLocked(m.inst.ID)
+	}
+	m.s.mailTests.mu.Unlock()
 	if err == nil {
 		m.s.interruptMail(m.inst.ID)
 	}
@@ -278,7 +283,12 @@ func (m *MailSite) CopySMTP(in MailCopyInput) (out MailSMTPView, err error) {
 	if err = m.sealSMTP(&r, id, pw); err != nil {
 		return
 	}
+	m.s.mailTests.mu.Lock()
 	r, err = m.store.CopyMailSMTP(m.ctx, storage.MailCopySMTPParams{MailCopyParams: p, TargetSMTP: r})
+	if err == nil {
+		m.s.mailTests.cancelLocked(m.inst.ID)
+	}
+	m.s.mailTests.mu.Unlock()
 	if err == nil {
 		m.s.interruptMail(m.inst.ID)
 	}
@@ -475,18 +485,17 @@ func (m *MailSite) PreviewAudience(in MailAudiencePreviewInput) (out MailAudienc
 }
 
 type mailSnapshot struct {
-	Subject    string `json:"subject"`
-	HTML       string `json:"html"`
-	Text       string `json:"text"`
-	SiteName   string `json:"site_name"`
-	SiteURL    string `json:"site_url"`
-	Date       string `json:"send_date"`
-	FromMasked string `json:"from_masked,omitempty"`
+	Subject  string `json:"subject"`
+	HTML     string `json:"html"`
+	Text     string `json:"text"`
+	SiteName string `json:"site_name"`
+	SiteURL  string `json:"site_url"`
+	Date     string `json:"send_date"`
 }
 
-func (m *MailSite) snapshot(subject, html, text, mask string, now time.Time) string {
+func (m *MailSite) snapshot(subject, html, text string, now time.Time) string {
 	v := m.staticVars(now)
-	b, _ := json.Marshal(mailSnapshot{subject, html, text, v.SiteName, v.SiteURL, v.TodayDate, mask})
+	b, _ := json.Marshal(mailSnapshot{subject, html, text, v.SiteName, v.SiteURL, v.TodayDate})
 	return string(b)
 }
 func sortedUnique[T cmp.Ordered](in []T) []T {
@@ -506,9 +515,8 @@ func batchView(b storage.SiteOpsMailBatch) MailBatchView {
 }
 
 type MailBatchError struct {
-	Err               error
-	ActiveBatchID     uint
-	RetryAfterSeconds int
+	Err           error
+	ActiveBatchID uint
 }
 
 func (e *MailBatchError) Error() string { return e.Err.Error() }
@@ -535,7 +543,7 @@ func (m *MailSite) submit(p storage.MailBatchCreateParams) (storage.MailBatchCre
 	}
 	r, e := m.store.CreateMailBatch(m.ctx, p)
 	if e != nil {
-		return r, &MailBatchError{e, r.ActiveBatchID, r.RetryAfterSeconds}
+		return r, &MailBatchError{e, r.ActiveBatchID}
 	}
 	m.s.wakeMail()
 	return r, nil
@@ -561,7 +569,7 @@ func (m *MailSite) CreateBatch(in CreateMailBatchInput) (out MailBatchView, repl
 	if t.Revision != in.TemplateRevision {
 		p.TemplateRevision = -1
 	}
-	p.SnapshotJSON = m.snapshot(t.Subject, t.HTMLBody, t.TextBody, "", p.Now)
+	p.SnapshotJSON = m.snapshot(t.Subject, t.HTMLBody, t.TextBody, p.Now)
 	a, _ := json.Marshal(in.Audience)
 	p.AudienceJSON = string(a)
 	r, err := m.submit(p)
@@ -585,54 +593,6 @@ func (m *MailSite) RetryBatch(id uint, in RetryMailBatchInput) (out MailBatchVie
 	p.AudienceJSON = `{"mode":"retry_failed"}`
 	r, err := m.submit(p)
 	return batchView(r.Batch), r.IdempotentReplay, err
-}
-func (m *MailSite) TestSMTP(in MailTestInput) (out MailTestResult, done bool, err error) {
-	p, err := m.batchParams(in.MailScopeInput, in.RequestID, in.ExpectedRevision, MailBatchModeTest, in)
-	if err != nil {
-		return
-	}
-	smtp, err := m.SMTP()
-	if err != nil {
-		return
-	}
-	if smtp.Revision == 0 {
-		return out, false, ErrMailSMTPNotReady
-	}
-	p.SnapshotJSON = m.snapshot("SMTP 测试", "<p>测试邮件已送达。</p>", "", smtp.FromMasked, p.Now)
-	r, err := m.submit(p)
-	if err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(m.ctx, MailTestWait)
-	defer cancel()
-	tick := time.NewTicker(120 * time.Millisecond)
-	defer tick.Stop()
-	b := r.Batch
-	var snap mailSnapshot
-	if json.Unmarshal([]byte(b.SnapshotJSON), &snap) != nil {
-		return out, false, ErrMailTemplateInvalid
-	}
-	for {
-		out = MailTestResult{BatchID: b.ID, Status: MailBatchStatus(b.Status), FromMasked: snap.FromMasked, ErrorCode: ErrorCode(b.AbortReason)}
-		if b.ActiveSlot == nil {
-			if m.s.deps.mailEvidence != nil {
-				err = m.s.deps.mailEvidence(m.ctx, m.key, b.ID, &out)
-			}
-			return out, true, err
-		}
-		select {
-		case <-ctx.Done():
-			return out, false, m.ctx.Err()
-		case <-tick.C:
-		}
-		b, err = m.store.GetMailBatch(ctx, m.key, b.ID)
-		if err != nil {
-			if ctx.Err() != nil {
-				return out, false, m.ctx.Err()
-			}
-			return
-		}
-	}
 }
 func (m *MailSite) Batch(id uint) (MailBatchView, error) {
 	b, err := m.store.GetMailBatch(m.ctx, m.key, id)
@@ -820,7 +780,7 @@ var mailErrorCodes = []struct {
 	{ErrMailNoRetryableItems, ErrCodeMailNoRetryableItems},
 	{ErrMailTemplateLimitReached, ErrCodeMailTemplateLimitReached},
 	{ErrMailTemplateBuiltinProtected, ErrCodeMailTemplateBuiltinProtected},
-	{ErrMailTestRateLimited, ErrCodeMailTestRateLimited},
+	{ErrMailSMTPCredentialsRequired, ErrCodeMailSMTPCredentialsRequired},
 	{ErrMailBatchNotCancellable, ErrCodeMailBatchNotCancellable},
 	{ErrMailInstanceDisabled, ErrCodeMailInstanceDisabled},
 	{ErrMailClaimLost, ErrCodeMailClaimLost},

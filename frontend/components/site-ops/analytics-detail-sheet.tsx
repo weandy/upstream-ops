@@ -14,19 +14,16 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { copyText } from "@/lib/clipboard"
 import { decimal, money } from "@/lib/format"
-import type { UsageAuditLookup } from "@/lib/site-ops-analytics"
+import type { UsageAuditPreset } from "@/lib/site-ops-analytics"
 import type {
   SiteOpsAnalyticsRollingWindowView,
   SiteOpsAnalyticsSubscriptionDetailResponse,
   SiteOpsAnalyticsUserDetailResponse,
-  SiteOpsInstanceView,
 } from "@/lib/site-ops-types"
 import { analyticsTime } from "./analytics-lights-bar"
 import { PageControls, subDisplayEmail } from "./analytics-subscriptions-table"
-import { AnalyticsUsageAudit } from "./analytics-usage-audit"
 
 function WindowRow({ label, window }: { label: string; window: SiteOpsAnalyticsRollingWindowView }) {
   const used = window.used_usd ?? 0
@@ -70,10 +67,7 @@ export function AnalyticsDetailSheet({
   onClose,
   onKeyPage,
   onRefresh,
-  auditInstance,
-  auditUserLabel,
-  onAuditSiteLookup,
-  onAuditError,
+  onOpenUsageAudit,
 }: {
   id: number
   kind: "user" | "subscription"
@@ -83,15 +77,10 @@ export function AnalyticsDetailSheet({
   onClose: () => void
   onKeyPage: (page: number) => void
   onRefresh?: () => void
-  auditInstance: SiteOpsInstanceView
-  auditUserLabel: (id: number) => string
-  onAuditSiteLookup: (filter: UsageAuditLookup) => void
-  onAuditError: (error: unknown) => void
+  onOpenUsageAudit?: (seed: { userIds?: string[]; apiKeyId?: string; preset?: UsageAuditPreset }) => void
 }) {
   const user = data && "user" in data ? data : undefined
   const sub = data && "subscription" in data ? data : undefined
-  const [tab, setTab] = useState("overview")
-  const [auditKey, setAuditKey] = useState<number>()
   const [copiedEmail, setCopiedEmail] = useState(false)
 
   const displayEmail = sub
@@ -116,6 +105,17 @@ export function AnalyticsDetailSheet({
           <RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />
           刷新详情
         </Button>
+        {kind === "user" && onOpenUsageAudit && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 gap-1.5 text-xs"
+            onClick={() => onOpenUsageAudit({ userIds: [String(id)], preset: "7d" })}
+          >
+            <Radar className="size-3.5" />
+            排查 UA / IP
+          </Button>
+        )}
         {busy && (
           <span role="status" className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
             <Loader2 className="size-3.5 animate-spin" />
@@ -227,18 +227,23 @@ export function AnalyticsDetailSheet({
                       </div>
                     </div>
 
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-7 shrink-0 gap-1 px-2.5 text-xs"
-                      onClick={() => {
-                        setAuditKey(key.api_key_id)
-                        setTab("usage")
-                      }}
-                    >
-                      <Radar className="size-3.5" />
-                      查调用
-                    </Button>
+                    {onOpenUsageAudit && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 shrink-0 gap-1 px-2.5 text-xs"
+                        onClick={() =>
+                          onOpenUsageAudit({
+                            userIds: [String(id)],
+                            apiKeyId: String(key.api_key_id),
+                            preset: "7d",
+                          })
+                        }
+                      >
+                        <Radar className="size-3.5" />
+                        查调用
+                      </Button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -306,11 +311,7 @@ export function AnalyticsDetailSheet({
         if (!open) onClose()
       }}
     >
-      <SheetContent
-        className={`flex w-full flex-col gap-0 overflow-hidden p-0 transition-[max-width] duration-200 ${
-          tab === "usage" ? "sm:max-w-4xl" : "sm:max-w-xl"
-        }`}
-      >
+      <SheetContent className="flex w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
         <SheetHeader className="border-b bg-muted/25 px-5 py-4">
           <div className="flex items-start gap-3 pr-6">
             <div className="flex size-9 shrink-0 items-center justify-center rounded-xl border bg-background text-primary">
@@ -342,50 +343,7 @@ export function AnalyticsDetailSheet({
           </div>
         </SheetHeader>
 
-        <div className="flex-1 overflow-y-auto">
-          {kind === "user" ? (
-            <Tabs
-              value={tab}
-              onValueChange={(next) => {
-                if (next === "overview") setAuditKey(undefined)
-                setTab(next)
-              }}
-              className="gap-0"
-            >
-              <div className="border-b bg-background/95 px-5 py-2.5 sticky top-0 z-10 backdrop-blur-xs">
-                <TabsList>
-                  <TabsTrigger value="overview" className="gap-1.5 text-xs">
-                    <KeyRound className="size-3.5" />
-                    概览与 API Key
-                  </TabsTrigger>
-                  <TabsTrigger value="usage" className="gap-1.5 text-xs">
-                    <Radar className="size-3.5" />
-                    调用排查（UA / IP）
-                  </TabsTrigger>
-                </TabsList>
-              </div>
-              <TabsContent value="overview" className="mt-0">
-                {overview}
-              </TabsContent>
-              <TabsContent value="usage" className="mt-0 px-5 pb-6 pt-4">
-                {tab === "usage" && (
-                  <AnalyticsUsageAudit
-                    key={auditKey ?? 0}
-                    instance={auditInstance}
-                    lockedUserId={id}
-                    seed={auditKey === undefined ? undefined : { apiKeyId: auditKey }}
-                    autoRun={auditKey !== undefined}
-                    userLabel={auditUserLabel}
-                    onSiteLookup={onAuditSiteLookup}
-                    onError={onAuditError}
-                  />
-                )}
-              </TabsContent>
-            </Tabs>
-          ) : (
-            overview
-          )}
-        </div>
+        <div className="flex-1 overflow-y-auto">{overview}</div>
       </SheetContent>
     </Sheet>
   )

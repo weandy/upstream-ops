@@ -3,59 +3,41 @@ package siteops
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 )
 
 const (
-	EndpointUsageLogs = "admin.usage-logs"
-	usageAuditMaxPage = 50
+	EndpointUsageLogs  = "admin.usage-logs"
+	endpointAuditUsers = "admin.usage-audit.users"
+	endpointAuditUser  = "admin.usage-audit.user"
 )
 
 var (
-	ErrUsageAuditBusy             = errors.New("another usage audit is running for this instance")
-	ErrUsageAuditInstanceDisabled = errors.New("site-ops instance is disabled")
-	ErrUsageAuditUpstream         = errors.New("site-ops usage audit upstream error")
+	ErrUsageAuditSnapshot = errors.New("usage audit snapshot expired or does not match")
+	errAuditUserMissing   = errors.New("usage audit user missing")
 )
-
-type UsageAuditRequest struct {
-	Generation   int64  `json:"generation"`
-	CredGen      int64  `json:"cred_gen"`
-	UserID       *int64 `json:"user_id"`
-	APIKeyID     *int64 `json:"api_key_id"`
-	GroupID      *int64 `json:"group_id"`
-	Model        string `json:"model"`
-	BillingType  *int   `json:"billing_type"`
-	StartDate    string `json:"start_date"`
-	EndDate      string `json:"end_date"`
-	IP           string `json:"ip"`
-	UA           string `json:"ua"`
-	UAExact      string `json:"ua_exact"`
-	ClientFamily string `json:"client_family"`
-	Page         *int   `json:"page"`
-	PageSize     *int   `json:"page_size"`
-	ScanPages    *int   `json:"scan_pages"`
-	Limit        *int   `json:"limit"`
-}
 
 type UsageAuditClient interface {
 	FetchUsageLogsPage(context.Context, TargetEndpoint, UsageAuditPageQuery) (UsageAuditPage, UpstreamFetchMeta, error)
+	FetchUsageAuditUsers(context.Context, TargetEndpoint, int) (MailDirectoryPage[usageAuditUserRecord], UpstreamFetchMeta, error)
+	FetchUsageAuditUser(context.Context, TargetEndpoint, int64) (usageAuditUserRecord, UpstreamFetchMeta, error)
 }
 
 type UsageAuditPageQuery struct {
-	UserID, APIKeyID, GroupID *int64
-	Model                     string
-	BillingType               *int
-	Range                     AnalyticsDateRange
-	Page, PageSize            int
+	Range          AnalyticsDateRange
+	Page, PageSize int
+	Descending     bool
+	ExactTotal     bool
 }
 
 type UsageAuditPage struct {
 	Items []UsageAuditRecord `json:"items"`
 	Total *int64             `json:"total"`
-	Pages *int64             `json:"pages"`
+	Pages *int               `json:"pages"`
 }
 
-// UsageAuditRecord is a flat projection of the upstream record.
+// The upstream projection contains only the fields consumed by the audit store.
 type UsageAuditRecord struct {
 	ID                  int64     `json:"id"`
 	UserID              int64     `json:"user_id"`
@@ -68,29 +50,165 @@ type UsageAuditRecord struct {
 	InboundEndpoint     string    `json:"inbound_endpoint"`
 	BillingType         int       `json:"billing_type"`
 	IPAddress           string    `json:"ip_address"`
-	IPAmbiguous         bool      `json:"ip_ambiguous"`
 	UserAgent           string    `json:"user_agent"`
-	ClientFamily        string    `json:"client_family"`
-	ClientVersion       string    `json:"client_version"`
 	InputTokens         int64     `json:"input_tokens"`
 	OutputTokens        int64     `json:"output_tokens"`
 	CacheCreationTokens int64     `json:"cache_creation_tokens"`
 	CacheReadTokens     int64     `json:"cache_read_tokens"`
-	TotalTokens         int64     `json:"total_tokens"`
 	ActualCost          float64   `json:"actual_cost"`
 }
 
-type UsageAuditSummary struct {
-	Requests             int     `json:"requests"`
-	TotalTokens          int64   `json:"total_tokens"`
-	ActualCost           float64 `json:"actual_cost"`
-	UniqueIPs            int     `json:"unique_ips"`
-	UniqueUserAgents     int     `json:"unique_user_agents"`
-	UniqueClientFamilies int     `json:"unique_client_families"`
-	UniqueUsers          int     `json:"unique_users"`
-	MissingIPRecords     int     `json:"missing_ip_records"`
-	MissingUARecords     int     `json:"missing_ua_records"`
-	AmbiguousIPRecords   int     `json:"ambiguous_ip_records"`
+type usageAuditUserRecord struct {
+	ID    int64
+	Email string
+	State string
+}
+
+type UsageAuditEpoch struct {
+	Generation int64 `json:"generation"`
+	CredGen    int64 `json:"cred_gen"`
+}
+
+// UsageAuditID accepts exact base-10 integers and always emits decimal strings.
+type UsageAuditID int64
+
+func (id *UsageAuditID) UnmarshalJSON(raw []byte) error {
+	value := string(raw)
+	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+		value = value[1 : len(value)-1]
+	}
+	if value == "" {
+		return ErrInvalidInput
+	}
+	for _, ch := range value {
+		if ch < '0' || ch > '9' {
+			return ErrInvalidInput
+		}
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n <= 0 {
+		return ErrInvalidInput
+	}
+	*id = UsageAuditID(n)
+	return nil
+}
+
+func (id UsageAuditID) MarshalJSON() ([]byte, error) {
+	return strconv.AppendQuote(nil, strconv.FormatInt(int64(id), 10)), nil
+}
+
+type UsageAuditWindow struct {
+	From time.Time `json:"from"`
+	To   time.Time `json:"to"`
+}
+
+type UsageAuditStatusRequest struct {
+	UsageAuditEpoch
+	Window UsageAuditWindow `json:"window"`
+}
+
+type UsageAuditEnsureRequest struct {
+	UsageAuditStatusRequest
+	Recheck bool `json:"recheck"`
+}
+
+type UsageAuditPageRequest struct {
+	Page     *int `json:"page"`
+	PageSize *int `json:"page_size"`
+}
+
+type UsageAuditFilters struct {
+	UserIDs      []UsageAuditID `json:"user_ids"`
+	APIKeyID     *UsageAuditID  `json:"api_key_id"`
+	GroupID      *UsageAuditID  `json:"group_id"`
+	Model        string         `json:"model"`
+	BillingType  *int           `json:"billing_type"`
+	IP           string         `json:"ip"`
+	IPRawExact   *string        `json:"ip_raw_exact"`
+	UA           *string        `json:"ua"`
+	UAExact      *string        `json:"ua_exact"`
+	ClientFamily string         `json:"client_family"`
+}
+
+type UsageAuditQueryRequest struct {
+	UsageAuditStatusRequest
+	UsageAuditPageRequest
+	Filters  UsageAuditFilters `json:"filters"`
+	Snapshot string            `json:"snapshot"`
+}
+
+type UsageAuditBreakdownRequest struct {
+	UsageAuditEpoch
+	UsageAuditPageRequest
+	Snapshot  string `json:"snapshot"`
+	Dimension string `json:"dimension"`
+}
+
+type UsageAuditUserRequest struct {
+	UsageAuditEpoch
+	UsageAuditPageRequest
+	Q       string         `json:"q"`
+	UserIDs []UsageAuditID `json:"user_ids"`
+}
+
+type UsageAuditCoverage struct {
+	Complete      bool               `json:"complete"`
+	CoveredRanges []UsageAuditWindow `json:"covered_ranges"`
+	MissingRanges []UsageAuditWindow `json:"missing_ranges"`
+	ExpiredRanges []UsageAuditWindow `json:"expired_ranges"`
+}
+
+type UsageAuditDirectoryStatus struct {
+	State         string     `json:"state"`
+	PendingUsers  int64      `json:"pending_users"`
+	LastSuccessAt *time.Time `json:"last_success_at"`
+	ReasonCode    string     `json:"reason_code"`
+}
+
+type UsageAuditProgress struct {
+	VerifiedDays   int    `json:"verified_days"`
+	CommittedPages int    `json:"committed_pages"`
+	CurrentDate    string `json:"current_date,omitempty"`
+	TotalPages     *int   `json:"total_pages,omitempty"`
+}
+
+type UsageAuditStatus struct {
+	UsageAuditEpoch
+	UsageAuditCoverage
+	InstanceID   UsageAuditID              `json:"instance_id"`
+	Window       UsageAuditWindow          `json:"window"`
+	Status       string                    `json:"status"`
+	DataRevision string                    `json:"data_revision"`
+	LastSuccess  *time.Time                `json:"last_success_at"`
+	BackoffUntil *time.Time                `json:"backoff_until"`
+	ReasonCode   string                    `json:"reason_code"`
+	Progress     UsageAuditProgress        `json:"progress"`
+	Directory    UsageAuditDirectoryStatus `json:"directory"`
+}
+
+type UsageAuditItem struct {
+	ID                  UsageAuditID  `json:"id"`
+	UserID              UsageAuditID  `json:"user_id"`
+	APIKeyID            UsageAuditID  `json:"api_key_id"`
+	AccountID           UsageAuditID  `json:"account_id"`
+	GroupID             *UsageAuditID `json:"group_id"`
+	CreatedAt           time.Time     `json:"created_at"`
+	Model               string        `json:"model"`
+	UpstreamModel       string        `json:"upstream_model"`
+	InboundEndpoint     string        `json:"inbound_endpoint"`
+	BillingType         int           `json:"billing_type"`
+	IPRaw               string        `json:"ip_raw"`
+	IPAmbiguous         bool          `json:"ip_ambiguous"`
+	IPFamily            uint8         `json:"ip_family"`
+	UARaw               string        `json:"ua_raw"`
+	ClientFamily        string        `json:"client_family"`
+	ClientVersion       string        `json:"client_version"`
+	InputTokens         int64         `json:"input_tokens"`
+	OutputTokens        int64         `json:"output_tokens"`
+	CacheCreationTokens int64         `json:"cache_creation_tokens"`
+	CacheReadTokens     int64         `json:"cache_read_tokens"`
+	TotalTokens         int64         `json:"total_tokens"`
+	ActualCost          float64       `json:"actual_cost"`
 }
 
 type UsageAuditCounts struct {
@@ -99,13 +217,26 @@ type UsageAuditCounts struct {
 	ActualCost  float64 `json:"actual_cost"`
 }
 
+type UsageAuditSummary struct {
+	UsageAuditCounts
+	UniqueIPs               int `json:"unique_ips"`
+	UniqueUserAgents        int `json:"unique_user_agents"`
+	UniqueClientFamilies    int `json:"unique_client_families"`
+	UniqueUsers             int `json:"unique_users"`
+	MissingIPRecords        int `json:"missing_ip_records"`
+	MissingUARecords        int `json:"missing_ua_records"`
+	MissingTelemetryRecords int `json:"missing_telemetry_records"`
+	AmbiguousIPRecords      int `json:"ambiguous_ip_records"`
+}
+
 type UsageAuditIPBucket struct {
-	IPAddress string `json:"ip_address"`
+	IP    string `json:"ip"`
+	IPRaw string `json:"ip_raw"`
 	UsageAuditCounts
 }
 
 type UsageAuditUABucket struct {
-	UserAgent     string `json:"user_agent"`
+	UARaw         string `json:"ua_raw"`
 	ClientFamily  string `json:"client_family"`
 	ClientVersion string `json:"client_version"`
 	UsageAuditCounts
@@ -116,46 +247,51 @@ type UsageAuditClientBucket struct {
 	UsageAuditCounts
 }
 
+type UsageAuditUser struct {
+	UserID UsageAuditID `json:"user_id"`
+	Email  string       `json:"email"`
+	State  string       `json:"state"`
+}
+
 type UsageAuditUserBucket struct {
-	UserID int64 `json:"user_id"`
+	UsageAuditUser
 	UsageAuditCounts
 }
 
 type UsageAuditClue struct {
-	Kind           string   `json:"kind"`
-	APIKeyID       int64    `json:"api_key_id,omitempty"`
-	IPAddresses    []string `json:"ip_addresses,omitempty"`
-	ClientFamilies []string `json:"client_families,omitempty"`
-	UserIDs        []int64  `json:"user_ids,omitempty"`
-	Requests       int      `json:"requests"`
+	Kind           string           `json:"kind"`
+	APIKeyID       UsageAuditID     `json:"api_key_id,omitempty"`
+	IPAddresses    []string         `json:"ip_addresses,omitempty"`
+	ClientFamilies []string         `json:"client_families,omitempty"`
+	Users          []UsageAuditUser `json:"users,omitempty"`
+	Requests       int              `json:"requests"`
 }
 
-type UsageAuditResponse struct {
-	InstanceID         uint                     `json:"instance_id"`
-	Generation         int64                    `json:"generation"`
-	CredGen            int64                    `json:"cred_gen"`
-	StartDate          string                   `json:"start_date"`
-	EndDate            string                   `json:"end_date"`
-	Page               int                      `json:"page"`
-	PageSize           int                      `json:"page_size"`
-	ScannedPages       int                      `json:"scanned_pages"`
-	ScannedRecords     int                      `json:"scanned_records"`
-	MatchedRecords     int                      `json:"matched_records"`
-	CoveredFrom        *time.Time               `json:"covered_from"`
-	CoveredTo          *time.Time               `json:"covered_to"`
-	UpstreamTotal      *int64                   `json:"upstream_total"`
-	UpstreamTotalExact bool                     `json:"upstream_total_exact"`
-	HasMore            bool                     `json:"has_more"`
-	NextPage           *int                     `json:"next_page"`
-	ScanTruncated      bool                     `json:"scan_truncated"`
-	StopReason         string                   `json:"stop_reason"`
-	BackoffUntil       *time.Time               `json:"backoff_until"`
-	RecordsTruncated   bool                     `json:"records_truncated"`
-	Summary            UsageAuditSummary        `json:"summary"`
-	IPBuckets          []UsageAuditIPBucket     `json:"ip_buckets"`
-	UABuckets          []UsageAuditUABucket     `json:"ua_buckets"`
-	ClientBuckets      []UsageAuditClientBucket `json:"client_buckets"`
-	UserBuckets        []UsageAuditUserBucket   `json:"user_buckets"`
-	Clues              []UsageAuditClue         `json:"clues"`
-	Records            []UsageAuditRecord       `json:"records"`
+type UsageAuditPageData[T any] struct {
+	Items      []T `json:"items"`
+	Page       int `json:"page"`
+	PageSize   int `json:"page_size"`
+	Total      int `json:"total"`
+	TotalPages int `json:"total_pages"`
+}
+
+type UsageAuditQueryResult struct {
+	UsageAuditPageData[UsageAuditItem]
+	InstanceID UsageAuditID `json:"instance_id"`
+	UsageAuditEpoch
+	Window        UsageAuditWindow                           `json:"window"`
+	DataRevision  string                                     `json:"data_revision"`
+	Snapshot      string                                     `json:"snapshot"`
+	Coverage      UsageAuditCoverage                         `json:"coverage"`
+	Summary       UsageAuditSummary                          `json:"summary"`
+	IPBuckets     UsageAuditPageData[UsageAuditIPBucket]     `json:"ip_buckets"`
+	UABuckets     UsageAuditPageData[UsageAuditUABucket]     `json:"ua_buckets"`
+	ClientBuckets UsageAuditPageData[UsageAuditClientBucket] `json:"client_buckets"`
+	UserBuckets   UsageAuditPageData[UsageAuditUserBucket]   `json:"user_buckets"`
+	Clues         UsageAuditPageData[UsageAuditClue]         `json:"clues"`
+}
+
+type UsageAuditUserResult struct {
+	UsageAuditPageData[UsageAuditUser]
+	Directory UsageAuditDirectoryStatus `json:"directory"`
 }

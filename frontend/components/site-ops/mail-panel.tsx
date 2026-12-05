@@ -460,10 +460,6 @@ export function MailPanel({
           onDirty={markDialogDirty}
           onClose={() => setDialog(null)}
           onChanged={overview.reload}
-          onOpenBatch={(id) => {
-            setBatchId(id)
-            setView("batches")
-          }}
         />
       )}
       {dialog === "suppressions" && (

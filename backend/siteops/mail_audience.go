@@ -34,7 +34,7 @@ func LoadMailRetryRecipients(ctx context.Context, store MailBatchStore, scope st
 	if err != nil {
 		return nil, err
 	}
-	if batch.ID != batchID || batch.InstanceID != scope.InstanceID || batch.TargetBinding != scope.TargetBinding || batch.Mode == string(MailBatchModeTest) {
+	if batch.ID != batchID || batch.InstanceID != scope.InstanceID || batch.TargetBinding != scope.TargetBinding || batch.Mode == "test" {
 		return nil, ErrMailNoRetryableItems
 	}
 	switch MailBatchStatus(batch.Status) {

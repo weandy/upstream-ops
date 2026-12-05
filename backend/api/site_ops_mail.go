@@ -15,7 +15,7 @@ import (
 )
 
 // The global authentication middleware may terminate before the mail group runs.
-func mailCacheHeaders(c *gin.Context) {
+func mailResponseGuard(c *gin.Context) {
 	path := strings.SplitN(strings.TrimPrefix(c.Request.URL.Path, "/api/site-ops/instances/"), "/", 3)
 	if strings.HasPrefix(c.Request.URL.Path, "/api/site-ops/instances/") && len(path) >= 2 && path[0] != "" && path[1] == "mail" {
 		c.Header("Cache-Control", "no-store")
@@ -23,6 +23,8 @@ func mailCacheHeaders(c *gin.Context) {
 		original := c.Writer
 		c.Writer = &mailAuthResponseWriter{ResponseWriter: original}
 		defer func() { c.Writer = original }()
+		siteops.MailRecovery(c)
+		return
 	}
 	c.Next()
 }
@@ -66,9 +68,9 @@ func mailFail(c *gin.Context, e error) {
 		status = 404
 	case siteops.ErrCodeMailGenerationMismatch, siteops.ErrCodeMailRevisionMismatch, siteops.ErrCodeMailIdempotencyConflict, siteops.ErrCodeMailActiveBatchExists, siteops.ErrCodeMailRetryAlreadyExists, siteops.ErrCodeMailNoRetryableItems, siteops.ErrCodeMailTemplateLimitReached, siteops.ErrCodeMailInstanceDisabled, siteops.ErrCodeMailBatchNotCancellable, siteops.ErrCodeMailSMTPNotReady:
 		status = 409
-	case siteops.ErrCodeMailRateLimited, siteops.ErrCodeMailTestRateLimited:
+	case siteops.ErrCodeMailRateLimited:
 		status = 429
-	case siteops.ErrCodeMailSMTPConfigBlocked, siteops.ErrCodeMailPrepLimitExceeded, siteops.ErrCodeMailPrepCoverageIncomplete, siteops.ErrCodeMailPrepPageDrift, siteops.ErrCodeMailPrepDeadlineExceeded:
+	case siteops.ErrCodeMailSMTPConfigBlocked, siteops.ErrCodeMailSMTPCredentialsRequired, siteops.ErrCodeMailPrepLimitExceeded, siteops.ErrCodeMailPrepCoverageIncomplete, siteops.ErrCodeMailPrepPageDrift, siteops.ErrCodeMailPrepDeadlineExceeded:
 		status = 422
 	case siteops.ErrCodeMailCryptoUnavailable, siteops.ErrCodeMailSMTPUnavailable:
 		status = 503
@@ -77,10 +79,6 @@ func mailFail(c *gin.Context, e error) {
 	var detail *siteops.MailBatchError
 	if errors.As(e, &detail) {
 		out.ActiveBatchID = detail.ActiveBatchID
-		out.RetryAfterSeconds = detail.RetryAfterSeconds
-	}
-	if out.RetryAfterSeconds > 0 {
-		c.Header("Retry-After", strconv.Itoa(out.RetryAfterSeconds))
 	}
 	c.AbortWithStatusJSON(status, out)
 }
@@ -269,7 +267,7 @@ func (h mailEndpoint) deleteScope() (siteops.MailScopeInput, bool) {
 }
 
 func registerSiteOpsMail(sg *gin.RouterGroup, d *Deps) {
-	g := sg.Group("/instances/:id/mail", siteops.MailRecovery, siteops.RequireMailAccessMiddleware(func() bool {
+	g := sg.Group("/instances/:id/mail", siteops.RequireMailAccessMiddleware(func() bool {
 		if d.Runtime != nil {
 			return d.Runtime.CurrentAuth() != nil
 		}
@@ -287,18 +285,11 @@ func registerSiteOpsMail(sg *gin.RouterGroup, d *Deps) {
 	route("PUT", "/smtp", mailWrite(normal, 200, revision, func(h mailEndpoint, in siteops.SaveMailSMTPInput) (siteops.MailSMTPView, error) {
 		return h.m.SaveSMTP(in)
 	}))
-	route("POST", "/smtp/test", func(h mailEndpoint) {
-		in, ok := mailBody[siteops.MailTestInput](h.c, normal, revision)
-		if !ok {
-			return
-		}
-		v, done, e := h.m.TestSMTP(in)
-		status := 202
-		if done {
-			status = 200
-		}
-		h.reply(status, v, e)
-	})
+	route("POST", "/smtp/test", mailWrite(normal, 200,
+		[]string{"generation", "cred_gen", "expected_revision", "request_id"},
+		func(h mailEndpoint, in siteops.MailTestInput) (siteops.MailTestResult, error) {
+			return h.m.TestSMTP(in)
+		}))
 	route("POST", "/smtp/copy", mailWrite(normal, 200, revision, func(h mailEndpoint, in siteops.MailCopyInput) (siteops.MailSMTPView, error) { return h.m.CopySMTP(in) }))
 	route("GET", "/templates", mailList(100, "", func(h mailEndpoint, q siteops.MailListQuery) (siteops.MailCursorPage[siteops.MailTemplateSummary], error) {
 		return h.m.Templates(q)

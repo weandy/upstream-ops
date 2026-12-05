@@ -81,31 +81,17 @@ func parseUsageAuditPage(raw []byte, q UsageAuditPageQuery) (UsageAuditPage, err
 	page := wire.UsageAuditPage
 	if page.Items == nil || len(page.Items) > q.PageSize ||
 		(wire.Page != nil && *wire.Page != q.Page) || (wire.PageSize != nil && *wire.PageSize != q.PageSize) ||
-		(page.Pages != nil && *page.Pages < 0) || (page.Total != nil && *page.Total < 0) ||
-		(q.UserID != nil && page.Total == nil) {
+		(page.Pages != nil && *page.Pages < 0) || (page.Total != nil && *page.Total < 0) {
 		return UsageAuditPage{}, errInvalidPayload
 	}
-	for i := range page.Items {
-		record := &page.Items[i]
-		if !validAnalyticsID(record.ID) || record.CreatedAt.IsZero() ||
-			(q.UserID != nil && record.UserID != *q.UserID) ||
-			(q.APIKeyID != nil && record.APIKeyID != *q.APIKeyID) {
+	for i, row := range page.Items {
+		if row.ID <= 0 || !auditTimestampValid(row.CreatedAt) || row.UserID < 0 || row.APIKeyID < 0 || row.AccountID < 0 ||
+			(row.GroupID != nil && *row.GroupID < 0) {
 			return UsageAuditPage{}, errInvalidPayload
 		}
-		record.Model = strings.TrimSpace(record.Model)
-		record.UpstreamModel = strings.TrimSpace(record.UpstreamModel)
-		record.InboundEndpoint = strings.TrimSpace(record.InboundEndpoint)
-		record.UserAgent = strings.TrimSpace(record.UserAgent)
-		record.ClientFamily, record.ClientVersion = classifyUsageAuditClient(record.UserAgent)
-		record.IPAmbiguous = false
-		if record.IPAddress != "" {
-			if addr, ok := usageAuditIP(record.IPAddress); ok {
-				record.IPAddress = addr.String()
-			} else {
-				record.IPAmbiguous = true
-			}
+		if i > 0 && ((!q.Descending && row.ID <= page.Items[i-1].ID) || (q.Descending && row.ID >= page.Items[i-1].ID)) {
+			return UsageAuditPage{}, errAuditPageDrift
 		}
-		record.TotalTokens = record.InputTokens + record.OutputTokens + record.CacheCreationTokens + record.CacheReadTokens
 	}
 	return page, nil
 }

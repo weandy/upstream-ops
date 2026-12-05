@@ -45,8 +45,21 @@ import type {
   SiteOpsTrendsResponse,
   SiteOpsUpdateAccountCostInput,
   SiteOpsUpdateInstanceInput,
-  SiteOpsUsageAuditRequest,
-  SiteOpsUsageAuditResponse,
+  SiteOpsUsageAuditAnomalyAnalyzeRequest,
+  SiteOpsUsageAuditAnomalyAnalyzeResult,
+  SiteOpsUsageAuditAnomalyConfigResult,
+  SiteOpsUsageAuditAnomalyConfigUpdate,
+  SiteOpsUsageAuditAnomalyDetailRequest,
+  SiteOpsUsageAuditAnomalyDetailResult,
+  SiteOpsUsageAuditBreakdownRequest,
+  SiteOpsUsageAuditEnsureRequest,
+  SiteOpsUsageAuditPage,
+  SiteOpsUsageAuditQueryRequest,
+  SiteOpsUsageAuditQueryResponse,
+  SiteOpsUsageAuditStatusRequest,
+  SiteOpsUsageAuditStatusResponse,
+  SiteOpsUsageAuditUsersSearchRequest,
+  SiteOpsUsageAuditUsersSearchResponse,
 } from "@/lib/site-ops-types"
 
 export const SITE_OPS_AUTH_REQUIRED_CODE = "SITE_OPS_AUTH_REQUIRED"
@@ -65,17 +78,95 @@ export function fetchSiteOpsSummary(): Promise<SiteOpsSummaryResponse> {
   return apiFetch<SiteOpsSummaryResponse>("/site-ops/summary")
 }
 
-export function fetchSiteOpsUsageAudit(
+function usageAuditRequest<T>(
   id: number,
-  input: SiteOpsUsageAuditRequest,
+  path: string,
+  method: "POST" | "PUT",
+  input: object,
   signal?: AbortSignal,
-): Promise<SiteOpsUsageAuditResponse> {
-  return apiFetch<SiteOpsUsageAuditResponse>("/site-ops/instances/" + id + "/analytics/usage-audit", {
-    method: "POST",
+): Promise<T> {
+  return apiFetch<T>(`/site-ops/instances/${id}/analytics/usage-audit/${path}`, {
+    method,
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
     signal,
     cache: "no-store",
   })
+}
+
+function usageAuditPost<T>(id: number, path: string, input: object, signal?: AbortSignal): Promise<T> {
+  return usageAuditRequest<T>(id, path, "POST", input, signal)
+}
+
+export function fetchSiteOpsUsageAuditStatus(
+  id: number,
+  input: SiteOpsUsageAuditStatusRequest,
+  signal?: AbortSignal,
+): Promise<SiteOpsUsageAuditStatusResponse> {
+  return usageAuditPost<SiteOpsUsageAuditStatusResponse>(id, "sync/status", input, signal)
+}
+
+export function ensureSiteOpsUsageAuditSync(
+  id: number,
+  input: SiteOpsUsageAuditEnsureRequest,
+  signal?: AbortSignal,
+): Promise<SiteOpsUsageAuditStatusResponse> {
+  return usageAuditPost<SiteOpsUsageAuditStatusResponse>(id, "sync/ensure", input, signal)
+}
+
+export function searchSiteOpsUsageAuditUsers(
+  id: number,
+  input: SiteOpsUsageAuditUsersSearchRequest,
+  signal?: AbortSignal,
+): Promise<SiteOpsUsageAuditUsersSearchResponse> {
+  return usageAuditPost<SiteOpsUsageAuditUsersSearchResponse>(id, "users/search", input, signal)
+}
+
+export function querySiteOpsUsageAudit(
+  id: number,
+  input: SiteOpsUsageAuditQueryRequest,
+  signal?: AbortSignal,
+): Promise<SiteOpsUsageAuditQueryResponse> {
+  return usageAuditPost<SiteOpsUsageAuditQueryResponse>(id, "query", input, signal)
+}
+
+export function fetchSiteOpsUsageAuditBreakdown<T>(
+  id: number,
+  input: SiteOpsUsageAuditBreakdownRequest,
+  signal?: AbortSignal,
+): Promise<SiteOpsUsageAuditPage<T>> {
+  return usageAuditPost<SiteOpsUsageAuditPage<T>>(id, "breakdown", input, signal)
+}
+
+export function fetchSiteOpsUsageAuditAnomalyConfig(
+  id: number,
+  signal?: AbortSignal,
+): Promise<SiteOpsUsageAuditAnomalyConfigResult> {
+  return usageAuditPost<SiteOpsUsageAuditAnomalyConfigResult>(id, "anomalies/config/get", {}, signal)
+}
+
+export function updateSiteOpsUsageAuditAnomalyConfig(
+  id: number,
+  input: SiteOpsUsageAuditAnomalyConfigUpdate,
+  signal?: AbortSignal,
+): Promise<SiteOpsUsageAuditAnomalyConfigResult> {
+  return usageAuditRequest<SiteOpsUsageAuditAnomalyConfigResult>(id, "anomalies/config", "PUT", input, signal)
+}
+
+export function analyzeSiteOpsUsageAuditAnomalies(
+  id: number,
+  input: SiteOpsUsageAuditAnomalyAnalyzeRequest,
+  signal?: AbortSignal,
+): Promise<SiteOpsUsageAuditAnomalyAnalyzeResult> {
+  return usageAuditPost<SiteOpsUsageAuditAnomalyAnalyzeResult>(id, "anomalies/analyze", input, signal)
+}
+
+export function fetchSiteOpsUsageAuditAnomalyUserDetail(
+  id: number,
+  input: SiteOpsUsageAuditAnomalyDetailRequest,
+  signal?: AbortSignal,
+): Promise<SiteOpsUsageAuditAnomalyDetailResult> {
+  return usageAuditPost<SiteOpsUsageAuditAnomalyDetailResult>(id, "anomalies/user-detail", input, signal)
 }
 
 export function fetchSiteOpsInstances(): Promise<SiteOpsInstanceView[]> {

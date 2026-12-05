@@ -168,6 +168,7 @@ func main() {
 		log,
 	)
 	siteOpsSvc.SetNotifier(dispatcher)
+	siteOpsSvc.SetUsageAuditRetention(cfg.Scheduler.Retention.SiteOpsUsageAuditDays)
 	if err := siteOpsSvc.Start(); err != nil {
 		log.Error("start siteops service failed", "err", err)
 		os.Exit(1)

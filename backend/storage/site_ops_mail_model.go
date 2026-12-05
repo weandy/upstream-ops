@@ -92,7 +92,7 @@ type SiteOpsMailBatch struct {
 	TemplateID       uint   `gorm:"not null"`
 	TemplateRevision int64  `gorm:"not null"`
 	TemplateName     string `gorm:"size:96;not null"`
-	Mode             string `gorm:"size:20;not null"`   // "selected" | "groups" | "segment" | "all" | "retry_failed" | "test"
+	Mode             string `gorm:"size:20;not null"`   // "selected" | "groups" | "segment" | "all" | "retry_failed"
 	SnapshotJSON     string `gorm:"type:text;not null"` // <= 60 KiB: {template_name,subject,html,text,site_name,site_url,send_date}
 	AudienceJSON     string `gorm:"type:text;not null"` // 封闭选择器；终态清理手选 user_ids
 	Status           string `gorm:"size:24;not null;index:idx_som_work,priority:1"`
@@ -154,7 +154,6 @@ var (
 	ErrMailNoRetryableItems         = errors.New("mail batch has no retryable items")
 	ErrMailTemplateLimitReached     = errors.New("mail template limit reached")
 	ErrMailTemplateBuiltinProtected = errors.New("built-in mail template is protected")
-	ErrMailTestRateLimited          = errors.New("mail test rate limit reached")
 	ErrMailBatchNotCancellable      = errors.New("mail batch cannot be cancelled")
 	ErrMailInstanceDisabled         = errors.New("mail instance is disabled")
 	ErrMailClaimLost                = errors.New("mail item claim lost")
@@ -190,10 +189,9 @@ type MailBatchCreateParams struct {
 }
 
 type MailBatchCreateResult struct {
-	Batch             SiteOpsMailBatch
-	IdempotentReplay  bool
-	ActiveBatchID     uint // Set on ErrMailActiveBatchExists.
-	RetryAfterSeconds int  // Set on ErrMailTestRateLimited.
+	Batch            SiteOpsMailBatch
+	IdempotentReplay bool
+	ActiveBatchID    uint // Set on ErrMailActiveBatchExists.
 }
 
 // Convert the recipient to a bound ciphertext after the batch ID is known.

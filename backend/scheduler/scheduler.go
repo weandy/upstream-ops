@@ -91,7 +91,7 @@ func (s *Scheduler) Start() error {
 			return err
 		}
 	}
-	if s.cfg.Retention.Cron != "" && s.hasRetention() {
+	if s.cfg.Retention.Cron != "" && (s.hasRetention() || s.siteOps != nil) {
 		if _, err := s.cron.AddFunc(s.cfg.Retention.Cron, s.runRetention); err != nil {
 			return err
 		}
@@ -148,7 +148,7 @@ func (s *Scheduler) hasRetention() bool {
 		r.SiteOpsEventsDays > 0 ||
 		r.SiteOpsAlertDeliveriesDays > 0 ||
 		r.SiteOpsAccountWindowSamplesDays > 0 ||
-		r.SiteOpsMailBatchesDays > 0
+		r.SiteOpsMailBatchesDays > 0 || r.SiteOpsUsageAuditDays > 0
 }
 
 // runRetention 按配置删除过期历史。任一表失败不影响其它，全部错误写日志。
@@ -289,6 +289,28 @@ func (s *Scheduler) runRetention() {
 			s.log.Warn("retention site_ops_mail_batches failed", "err", err)
 		} else if n > 0 {
 			s.log.Info("retention site_ops_mail_batches deleted", "rows", n, "before", cutoff)
+		}
+	}
+	if s.siteOps != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		var cutoffNS *int64
+		var cutoffDay string
+		if r.SiteOpsUsageAuditDays > 0 {
+			cutoff := now.UTC().AddDate(0, 0, -r.SiteOpsUsageAuditDays).Add(-storage.UsageAuditSnapshotTTL)
+			ns := cutoff.UnixNano()
+			cutoffNS = &ns
+			loc, err := time.LoadLocation("Asia/Shanghai")
+			if err != nil {
+				loc = time.FixedZone("Asia/Shanghai", 8*60*60)
+			}
+			cutoffDay = cutoff.In(loc).Format(time.DateOnly)
+		}
+		n, err := s.siteOps.PurgeUsageAudit(ctx, cutoffNS, cutoffDay, 200, 20)
+		cancel()
+		if err != nil {
+			s.log.Warn("retention site-ops usage audit cleanup failed")
+		} else if n > 0 {
+			s.log.Info("retention site-ops usage audit rows deleted", "rows", n)
 		}
 	}
 }

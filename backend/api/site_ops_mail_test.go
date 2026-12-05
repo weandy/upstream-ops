@@ -28,7 +28,7 @@ func TestMailGlobalCacheHeaders(t *testing.T) {
 	for _, status := range []int{401, 403} {
 		r := gin.New()
 		g := r.Group("/api")
-		g.Use(mailCacheHeaders)
+		g.Use(mailResponseGuard)
 		if status == 401 {
 			g.Use(func(c *gin.Context) { c.AbortWithStatusJSON(401, gin.H{"error": "missing token"}) })
 		}
@@ -86,10 +86,22 @@ func TestMailHTTPContract(t *testing.T) {
 		t.Fatal(overview)
 	}
 	call("GET", "/smtp", "", 200, "")
-	call("POST", "/smtp/test", `{`+scope+`,"expected_revision":1,"request_id":"`+uuid.NewString()+`"}`, 409, "MAIL_SMTP_NOT_READY")
+	call("POST", "/smtp/test", `{`+scope+`,"expected_revision":0,"request_id":"`+uuid.NewString()+`"}`, 409, "MAIL_SMTP_NOT_READY")
+	draftTestID := uuid.NewString()
+	draftTest := fmt.Sprintf(`{%s,"expected_revision":0,"request_id":"%s","recipient_email":"api-recipient-canary@example.com","draft":{"host":"10.0.0.2","port":465,"tls_mode":"implicit","auth_mode":"plain","username":"api-user-canary","password":"api-password-canary","from_email":"sender@example.com"}}`, scope, draftTestID)
+	want := siteops.MailTestResult{Status: "failed", SMTPStage: siteops.MailSMTPStageGuard, ErrorCode: siteops.ErrCodeMailSMTPConfigBlocked, RecipientSource: "custom"}
+	for i := 0; i < 2; i++ {
+		var out siteops.MailTestResult
+		data := call("POST", "/smtp/test", draftTest, 200, "")
+		if err := json.Unmarshal(data, &out); err != nil || out != want || strings.Contains(string(data), "batch_id") {
+			t.Fatal(out, err)
+		}
+	}
+	call("POST", "/smtp/test", strings.Replace(draftTest, "sender@example.com", "other@example.com", 1), 409, "MAIL_IDEMPOTENCY_CONFLICT")
 	smtp := `{` + scope + `,"expected_revision":0,"host":"smtp.example.com","port":465,"tls_mode":"implicit","auth_mode":"plain","username":"api-user-canary","password":"api-password-canary","from_email":"sender@example.com"}`
 	call("PUT", "/smtp", smtp, 200, "")
 	call("PUT", "/smtp", smtp, 409, "MAIL_REVISION_MISMATCH")
+	call("POST", "/smtp/test", fmt.Sprintf(`{%s,"expected_revision":1,"request_id":"%s","draft":{"host":"other.example.com","port":465,"tls_mode":"implicit","auth_mode":"plain"}}`, scope, uuid.NewString()), 422, "MAIL_SMTP_CREDENTIALS_REQUIRED")
 	cp := fmt.Sprintf(`{%s,"expected_revision":1,"source_instance_id":%d,"source_generation":1,"source_cred_gen":1,"source_revision":1}`, scope, src.ID)
 	call("POST", "/smtp/copy", cp, 404, "MAIL_RESOURCE_NOT_FOUND")
 	body := `{` + scope + `,"expected_revision":0,"name":"Fixture","category":"marketing","subject":"Subject","html_body":"<p>Hello</p>"}`

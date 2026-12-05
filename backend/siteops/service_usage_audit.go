@@ -3,585 +3,795 @@ package siteops
 import (
 	"cmp"
 	"context"
-	"errors"
-	"fmt"
+	"crypto/sha256"
+	"encoding/hex"
 	"maps"
-	"net/http"
+	"math"
 	"net/netip"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/google/uuid"
 )
 
-const usageAuditFinishReserve = 400 * time.Millisecond
+const (
+	auditFirstBuckets = 20
+	auditMaxSnapshots = 128
+)
 
-var usageAuditLocation = func() *time.Location {
-	loc, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		return locUTC8
-	}
-	return loc
-}()
-
-type usageAuditQuery struct {
-	UsageAuditPageQuery
-	ip                        netip.Prefix
-	ua, uaExact, clientFamily string
-	scanPages, limit          int
+type usageAuditSnapshot struct {
+	token    string
+	expires  time.Time
+	policy   uint64
+	epoch    storage.UsageAuditEpoch
+	window   UsageAuditWindow
+	filter   storage.UsageAuditLogFilter
+	coverage UsageAuditCoverage
+	first    UsageAuditQueryResult
+	users    map[int64]UsageAuditUser
 }
 
-func normalizeUsageAudit(req UsageAuditRequest, now time.Time) (usageAuditQuery, error) {
-	q := usageAuditQuery{UsageAuditPageQuery: UsageAuditPageQuery{
-		UserID: req.UserID, APIKeyID: req.APIKeyID, GroupID: req.GroupID, BillingType: req.BillingType,
-		Model: strings.TrimSpace(req.Model),
-	}, ua: strings.ToLower(req.UA), uaExact: req.UAExact, clientFamily: req.ClientFamily}
-	if !validAnalyticsID(req.Generation) || !validAnalyticsID(req.CredGen) {
-		return q, fmt.Errorf("%w: generation or cred_gen", ErrInvalidInput)
+func auditEpoch(id uint, request UsageAuditEpoch) (storage.UsageAuditEpoch, error) {
+	epoch := storage.UsageAuditEpoch{InstanceID: id, Generation: request.Generation, CredGen: request.CredGen}
+	if !validAnalyticsID(int64(id)) || !validAnalyticsID(epoch.Generation) || !validAnalyticsID(epoch.CredGen) {
+		return epoch, ErrInvalidInput
 	}
-	for _, id := range []*int64{req.UserID, req.APIKeyID, req.GroupID} {
-		if id != nil && !validAnalyticsID(*id) {
-			return q, fmt.Errorf("%w: id filter", ErrInvalidInput)
-		}
-	}
-	if req.APIKeyID != nil && req.UserID == nil {
-		return q, fmt.Errorf("%w: api_key_id requires user_id", ErrInvalidInput)
-	}
-	if req.BillingType != nil && *req.BillingType != 0 && *req.BillingType != 1 {
-		return q, fmt.Errorf("%w: billing_type", ErrInvalidInput)
-	}
-	if utf8.RuneCountInString(q.Model) > 256 || utf8.RuneCountInString(q.ua) > 512 ||
-		utf8.RuneCountInString(q.uaExact) > 2048 || (q.ua != "" && q.uaExact != "") {
-		return q, fmt.Errorf("%w: model or UA filter", ErrInvalidInput)
-	}
-	if q.clientFamily != "" && !knownUsageAuditClient(q.clientFamily) {
-		return q, fmt.Errorf("%w: client_family", ErrInvalidInput)
-	}
-	if len(req.IP) > 128 {
-		return q, fmt.Errorf("%w: ip", ErrInvalidInput)
-	}
-	if ip := strings.TrimSpace(req.IP); ip != "" {
-		prefix, err := parseUsageAuditIPFilter(ip)
-		if err != nil {
-			return q, fmt.Errorf("%w: ip", ErrInvalidInput)
-		}
-		q.ip = prefix
-	}
-
-	days, maxDays, scanPages := 1, 7, 2
-	if req.UserID != nil {
-		days, maxDays, scanPages = 7, 31, 3
-	}
-	q.Page, q.PageSize, q.scanPages, q.limit = 1, 200, scanPages, 200
-	assignInput(&q.Page, req.Page)
-	assignInput(&q.PageSize, req.PageSize)
-	assignInput(&q.scanPages, req.ScanPages)
-	assignInput(&q.limit, req.Limit)
-	if q.Page < 1 || q.Page > usageAuditMaxPage || q.PageSize < 20 || q.PageSize > 200 ||
-		q.scanPages < 1 || q.scanPages > 5 || q.limit < 20 || q.limit > 500 {
-		return q, fmt.Errorf("%w: pagination", ErrInvalidInput)
-	}
-
-	start, end := req.StartDate, req.EndDate
-	if start == "" && end == "" {
-		local := now.In(usageAuditLocation)
-		start, end = local.AddDate(0, 0, 1-days).Format(time.DateOnly), local.Format(time.DateOnly)
-	}
-	from, fromErr := time.ParseInLocation(time.DateOnly, start, usageAuditLocation)
-	to, toErr := time.ParseInLocation(time.DateOnly, end, usageAuditLocation)
-	if fromErr != nil || toErr != nil || from.Format(time.DateOnly) != start || to.Format(time.DateOnly) != end ||
-		to.Before(from) || !to.Before(from.AddDate(0, 0, maxDays)) {
-		return q, fmt.Errorf("%w: date range", ErrInvalidInput)
-	}
-	q.Range = AnalyticsDateRange{StartDate: start, EndDate: end, Timezone: "Asia/Shanghai"}
-	return q, nil
+	return epoch, nil
 }
 
-func parseUsageAuditIPFilter(ip string) (netip.Prefix, error) {
-	if addr, ok := usageAuditIP(ip); ok {
-		return netip.PrefixFrom(addr, addr.BitLen()), nil
+func auditWindow(window UsageAuditWindow) (UsageAuditWindow, error) {
+	if !auditTimestampValid(window.From) || !auditTimestampValid(window.To) || !window.From.Before(window.To) {
+		return window, ErrInvalidInput
 	}
-	prefix, err := netip.ParsePrefix(ip)
-	if err != nil {
-		return netip.Prefix{}, err
-	}
-	if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
-		prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
-	}
-	return prefix.Masked(), nil
+	return UsageAuditWindow{window.From.UTC(), window.To.UTC()}, nil
 }
 
-type usageAuditRound struct {
-	id     uint
-	cancel context.CancelCauseFunc
+func auditDates(window UsageAuditWindow) (string, string) {
+	return window.From.In(usageAuditLocation).Format(time.DateOnly), window.To.Add(-time.Nanosecond).In(usageAuditLocation).Format(time.DateOnly)
 }
 
-type usageAuditState struct {
-	mu           sync.Mutex
-	stopped      bool
-	changing     bool
-	authActive   bool
-	batchSeconds int
-	rounds       map[*usageAuditRound]struct{}
-	slots        map[uint]chan struct{}
-}
-
-func (a *usageAuditState) invalidateLocked(id uint) {
-	for round := range a.rounds {
-		if id == 0 || round.id == id {
-			round.cancel(ErrGenerationMismatch)
-		}
-	}
-}
-
-func (a *usageAuditState) invalidate(id uint) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.invalidateLocked(id)
-}
-
-func (a *usageAuditState) setStopped(stopped bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.stopped = stopped
-	if stopped {
-		a.invalidateLocked(0)
-	}
-}
-
-func (a *usageAuditState) changePolicy(seconds int, authActive, changing bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.changing = changing
-	a.authActive = authActive
-	a.batchSeconds = seconds
-	if changing {
-		a.invalidateLocked(0)
-	}
-}
-
-func (a *usageAuditState) begin(ctx context.Context, id uint) (context.Context, *usageAuditRound, time.Duration, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.stopped || a.changing {
-		return nil, nil, 0, ErrGenerationMismatch
-	}
-	if a.authActive && ctx.Value(usageAuditLocalKey{}) != nil {
-		return nil, nil, 0, ErrAuthRequired
-	}
-	ctx, cancel := context.WithCancelCause(ctx)
-	round := &usageAuditRound{id, cancel}
-	if a.rounds == nil {
-		a.rounds = make(map[*usageAuditRound]struct{})
-	}
-	a.rounds[round] = struct{}{}
-	budget := time.Duration(min(a.batchSeconds, 20)) * time.Second
-	return ctx, round, budget, nil
-}
-
-func (a *usageAuditState) end(round *usageAuditRound) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	delete(a.rounds, round)
-	round.cancel(nil)
-}
-
-func (a *usageAuditState) acquire(ctx context.Context, id uint) (func(), error) {
-	wait, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	for {
-		a.mu.Lock()
-		if wait.Err() != nil {
-			a.mu.Unlock()
-			if err := context.Cause(ctx); err != nil {
-				return nil, err
-			}
-			return nil, ErrUsageAuditBusy
-		}
-		occupied := a.slots[id]
-		if occupied == nil {
-			if a.slots == nil {
-				a.slots = make(map[uint]chan struct{})
-			}
-			a.slots[id] = make(chan struct{})
-			a.mu.Unlock()
-			return func() {
-				a.mu.Lock()
-				defer a.mu.Unlock()
-				close(a.slots[id])
-				delete(a.slots, id)
-			}, nil
-		}
-		a.mu.Unlock()
-		select {
-		case <-occupied:
-		case <-wait.Done():
-		}
-	}
-}
-
-func (s *Service) checkUsageAuditInstance(ctx context.Context, id uint, req UsageAuditRequest, initial bool) (*storage.SiteOpsInstance, error) {
-	if err := context.Cause(ctx); err != nil {
-		return nil, err
-	}
-	inst, err := s.deps.Store.GetInstance(ctx, id)
-	if cause := context.Cause(ctx); cause != nil {
-		return nil, cause
-	}
-	if c, ok := s.deps.Client.(*Client); ok {
-		c.mu.Lock()
-		valid := c.usageAuditScopeValidLocked(ctx)
-		c.mu.Unlock()
-		if !valid {
-			return nil, ErrGenerationMismatch
-		}
-	}
-	if err != nil {
-		if !initial && errors.Is(err, ErrInstanceNotFound) {
-			return nil, ErrGenerationMismatch
-		}
-		return nil, err
-	}
-	if !inst.Enabled {
-		return nil, ErrUsageAuditInstanceDisabled
-	}
-	if inst.ID != id || inst.Generation != req.Generation || inst.CredGen != req.CredGen {
-		return nil, ErrGenerationMismatch
-	}
-	return inst, nil
-}
-
-// ScanUsageAudit runs an uncached scan. prepare stages the response for delivery;
-// the caller may publish it only once the final scope check succeeds.
-func (s *Service) ScanUsageAudit(ctx context.Context, id uint, req UsageAuditRequest, prepare func(*UsageAuditResponse) error) error {
-	started := time.Now()
-	if !validAnalyticsID(int64(id)) {
-		return ErrInvalidInput
-	}
-	q, err := normalizeUsageAudit(req, s.poller.now())
-	if err != nil {
-		return err
-	}
-	roundCtx, round, budget, err := s.usageAudit.begin(ctx, id)
-	if err != nil {
-		return err
-	}
-	defer s.usageAudit.end(round)
-	if c, ok := s.deps.Client.(*Client); ok {
-		var release func()
-		roundCtx, release = c.watchUsageAudit(roundCtx, id, round.cancel)
-		defer release()
-	}
-	deadline := started.Add(budget)
-	finishCtx, finish := context.WithDeadline(roundCtx, deadline)
-	defer finish()
-	scanCtx, stopScan := context.WithDeadline(finishCtx, deadline.Add(-usageAuditFinishReserve))
-	defer stopScan()
-
-	if _, err := s.checkUsageAuditInstance(scanCtx, id, req, true); err != nil {
-		return err
-	}
-	client, ok := s.deps.Client.(UsageAuditClient)
-	if !ok {
+func (s *Service) auditAccess(ctx context.Context) error {
+	if s.usageAudit.store == nil {
 		return ErrUnsupportedRoute
 	}
-	release, err := s.usageAudit.acquire(scanCtx, id)
-	if err != nil {
-		return err
-	}
-	defer release()
-	inst, err := s.checkUsageAuditInstance(scanCtx, id, req, false)
-	if err != nil {
-		return err
-	}
-	target, err := s.targetForInstance(*inst)
-	if err != nil {
-		return err
-	}
-	result := UsageAuditResponse{
-		InstanceID: id, Generation: req.Generation, CredGen: req.CredGen,
-		StartDate: q.Range.StartDate, EndDate: q.Range.EndDate, Page: q.Page, PageSize: q.PageSize,
-	}
-	records, scanErr := s.scanUsageAuditPages(scanCtx, finishCtx, client, target, req, q, &result)
-	if scanErr != nil {
-		if cause := context.Cause(finishCtx); cause != nil {
-			return cause
+	if ctx.Value(usageAuditLocalKey{}) != nil {
+		if auth, _ := s.AccessPolicy(); auth {
+			return ErrAuthRequired
 		}
-		return scanErr
 	}
-	aggregateUsageAudit(&result, records, q)
-	if err := prepare(&result); err != nil {
-		return err
-	}
-	_, err = s.checkUsageAuditInstance(finishCtx, id, req, false)
-	return err
+	return ctx.Err()
 }
 
-func (s *Service) scanUsageAuditPages(ctx, finishCtx context.Context, client UsageAuditClient, target TargetEndpoint, req UsageAuditRequest, q usageAuditQuery, out *UsageAuditResponse) ([]UsageAuditRecord, error) {
-	seen := make(map[int64]struct{})
-	records := make([]UsageAuditRecord, 0, q.scanPages*q.PageSize)
-	last := min(q.Page+q.scanPages-1, usageAuditMaxPage)
-	for ; q.Page <= last; q.Page++ {
-		page, meta, until, err := s.readUsageAuditPage(ctx, client, target, req, q.UsageAuditPageQuery)
-		if err != nil {
-			switch {
-			case errors.Is(err, ErrRateLimited):
-				if until == nil {
-					until, err = s.persistUsageAuditBackoff(finishCtx, target, meta)
-					if err != nil {
-						return nil, err
-					}
-				}
-				if out.ScannedPages == 0 {
-					return nil, ErrRateLimited
-				}
-				out.BackoffUntil = until
-				out.continueFrom("rate_limited", q.Page)
-			case errors.Is(err, context.DeadlineExceeded) || meta.HTTPStatus == http.StatusGatewayTimeout:
-				if out.ScannedPages == 0 {
-					return nil, context.DeadlineExceeded
-				}
-				out.continueFrom("timeout", q.Page)
-			default:
-				return nil, err
-			}
-			break
-		}
-		out.ScannedPages++
-		if q.UserID != nil && page.Total != nil {
-			out.UpstreamTotal, out.UpstreamTotalExact = page.Total, true
-		}
-		for _, record := range page.Items {
-			if _, exists := seen[record.ID]; !exists {
-				seen[record.ID] = struct{}{}
-				records = append(records, record)
+func (s *Service) auditState(ctx context.Context, epoch storage.UsageAuditEpoch, window *UsageAuditWindow) (storage.UsageAuditStateView, error) {
+	var first, last string
+	if window != nil {
+		first, last = auditDates(*window)
+	}
+	view, err := s.usageAudit.store.UsageAuditState(ctx, epoch, first, last)
+	if err == nil {
+		if binding := s.usageAuditProxyBinding(view.ProxyEnabled); binding != view.Sync.ProxyBinding {
+			err = s.usageAudit.store.InitUsageAudit(ctx, epoch.InstanceID, s.poller.now(), binding)
+			if err == nil {
+				view, err = s.usageAudit.store.UsageAuditState(ctx, epoch, first, last)
 			}
 		}
-		if !page.hasMore(q.Page, q.PageSize) {
-			out.StopReason = "exhausted"
-			break
+	}
+	return view, siteOpsStoreError(err)
+}
+
+func auditBuildCoverage(days []storage.SiteOpsUsageAuditDay, window UsageAuditWindow, cutoff time.Time) UsageAuditCoverage {
+	out := UsageAuditCoverage{CoveredRanges: []UsageAuditWindow{}, MissingRanges: []UsageAuditWindow{}, ExpiredRanges: []UsageAuditWindow{}}
+	cursor := window.From
+	if cursor.Before(cutoff) {
+		end := minTime(cutoff, window.To)
+		out.ExpiredRanges = append(out.ExpiredRanges, UsageAuditWindow{cursor, end})
+		cursor = end
+	}
+	for _, day := range days {
+		if day.VerifiedAt == nil {
+			continue
 		}
-		if q.Page == usageAuditMaxPage {
-			out.StopReason, out.ScanTruncated = "page_limit", true
-			break
+		from := time.Unix(0, day.CoveredFromNS).UTC()
+		to := minTime(time.Unix(0, day.CoveredToNS).UTC(), window.To)
+		if !from.Before(window.To) || !cursor.Before(to) {
+			continue
 		}
-		if q.Page == last {
-			out.continueFrom("scan_limit", q.Page+1)
+		if cursor.Before(from) {
+			out.MissingRanges = append(out.MissingRanges, UsageAuditWindow{cursor, from})
+			cursor = from
 		}
+		last := len(out.CoveredRanges) - 1
+		if last >= 0 && out.CoveredRanges[last].To.Equal(cursor) {
+			out.CoveredRanges[last].To = to
+		} else {
+			out.CoveredRanges = append(out.CoveredRanges, UsageAuditWindow{cursor, to})
+		}
+		cursor = to
 	}
-	return records, nil
+	if cursor.Before(window.To) {
+		out.MissingRanges = append(out.MissingRanges, UsageAuditWindow{cursor, window.To})
+	}
+	out.Complete = len(out.MissingRanges) == 0 && len(out.ExpiredRanges) == 0
+	return out
 }
 
-func (p UsageAuditPage) hasMore(page, size int) bool {
-	if len(p.Items) < size {
-		return false
+func auditDirectory(view storage.UsageAuditStateView) UsageAuditDirectoryStatus {
+	state := "pending"
+	switch {
+	case !view.Enabled:
+		state = "paused"
+	case view.Sync.DirectoryErrorCode != "":
+		state = "retry_wait"
+	case view.Sync.DirectoryReadyAt != nil && view.Sync.DirectoryPage == 1 && view.PendingUsers == 0:
+		state = "ready"
+	case view.Sync.DirectoryScanAt != nil || view.PendingUsers > 0:
+		state = "syncing"
 	}
-	if p.Pages != nil {
-		return int64(page) < *p.Pages
-	}
-	return p.Total == nil || int64(page*size) < *p.Total
+	return UsageAuditDirectoryStatus{State: state, PendingUsers: view.PendingUsers, LastSuccessAt: view.Sync.DirectoryReadyAt, ReasonCode: view.Sync.DirectoryErrorCode}
 }
 
-func (out *UsageAuditResponse) continueFrom(reason string, page int) {
-	out.StopReason, out.ScanTruncated, out.HasMore, out.NextPage = reason, true, true, ptr(page)
-}
-
-func (s *Service) readUsageAuditPage(ctx context.Context, client UsageAuditClient, target TargetEndpoint, req UsageAuditRequest, q UsageAuditPageQuery) (UsageAuditPage, UpstreamFetchMeta, *time.Time, error) {
-	inst, err := s.checkUsageAuditInstance(ctx, target.InstanceID, req, false)
-	if err != nil {
-		return UsageAuditPage{}, UpstreamFetchMeta{}, nil, err
+func (s *Service) auditStatusFrom(view storage.UsageAuditStateView, window UsageAuditWindow, cutoff, now time.Time) UsageAuditStatus {
+	row := view.Sync
+	out := UsageAuditStatus{
+		InstanceID: UsageAuditID(row.InstanceID), UsageAuditEpoch: UsageAuditEpoch{row.Generation, row.CredGen}, Window: window,
+		UsageAuditCoverage: auditBuildCoverage(view.Days, window, cutoff),
+		Status:             row.Status, DataRevision: strconv.FormatInt(row.DataRevision, 10), LastSuccess: row.LastSuccessAt,
+		ReasonCode: row.LastErrorCode, Directory: auditDirectory(view),
 	}
-	if inst.BackoffUntil != nil && inst.BackoffUntil.After(s.poller.now()) {
-		return UsageAuditPage{}, UpstreamFetchMeta{}, inst.BackoffUntil, ErrRateLimited
+	if view.BackoffUntil != nil && view.BackoffUntil.After(now) {
+		out.BackoffUntil = view.BackoffUntil
 	}
-	page, meta, err := client.FetchUsageLogsPage(ctx, target, q)
-	if err != nil && !errors.Is(err, ErrUnauthorized) && !errors.Is(err, ErrForbidden) &&
-		!errors.Is(err, ErrUnsupportedRoute) && !errors.Is(err, ErrRateLimited) && !errors.Is(err, ErrQueueTimeout) &&
-		!errors.Is(err, ErrGenerationMismatch) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		err = ErrUsageAuditUpstream
-	}
-	return page, meta, nil, err
-}
-
-func (s *Service) persistUsageAuditBackoff(ctx context.Context, target TargetEndpoint, meta UpstreamFetchMeta) (*time.Time, error) {
-	now := s.poller.now()
-	delay := 30 * time.Second
-	if meta.RetryAfter != nil {
-		delay = *meta.RetryAfter
-	}
-	until := now.Add(delay).UTC()
 	if client, ok := s.deps.Client.(BackoffAwareClient); ok {
-		if shared, active := client.AdminBackoff(target.InstanceID, target.CredGen); active {
-			until = shared.UTC()
+		if until, active := client.AdminBackoff(row.InstanceID, row.CredGen); active && (out.BackoffUntil == nil || until.After(*out.BackoffUntil)) {
+			out.BackoffUntil = &until
 		}
 	}
-	if err := context.Cause(ctx); err != nil {
-		return nil, err
+	switch {
+	case !view.Enabled:
+		out.Status, out.ReasonCode = storage.AuditPaused, "SITE_OPS_INSTANCE_DISABLED"
+	case out.BackoffUntil != nil && out.Status != storage.AuditBlocked:
+		out.Status, out.ReasonCode = storage.AuditBackoff, ErrCodeRateLimited
+	case out.Status == storage.AuditRunning && row.LeaseUntil != nil && !row.LeaseUntil.After(now):
+		out.Status = storage.AuditQueued
 	}
-	if store := s.deps.AnalyticsStore; store != nil {
-		if err := store.ExtendAdminBackoff(ctx, target.InstanceID, target.Generation, until); err != nil {
-			if errors.Is(err, ErrInstanceNotFound) {
-				return nil, ErrGenerationMismatch
+	if out.ReasonCode == "" {
+		switch {
+		case len(out.MissingRanges) != 0:
+			out.ReasonCode = "SITE_OPS_USAGE_AUDIT_INCOMPLETE"
+		case len(out.ExpiredRanges) != 0:
+			out.ReasonCode = "SITE_OPS_USAGE_AUDIT_EXPIRED"
+		}
+	}
+	out.Progress.CurrentDate = row.CurrentDate
+	for _, day := range view.Days {
+		if day.VerifiedAt != nil {
+			out.Progress.VerifiedDays++
+		}
+		out.Progress.CommittedPages += day.CommittedPages
+		if day.SourceDate == row.CurrentDate {
+			out.Progress.TotalPages = day.TotalPages
+		}
+	}
+	return out
+}
+
+func (s *Service) UsageAuditSyncStatus(ctx context.Context, id uint, req UsageAuditStatusRequest, ensure, recheck bool) (UsageAuditStatus, bool, error) {
+	var out UsageAuditStatus
+	epoch, err := auditEpoch(id, req.UsageAuditEpoch)
+	if err != nil {
+		return out, false, err
+	}
+	window, err := auditWindow(req.Window)
+	if err != nil {
+		return out, false, err
+	}
+	if err := s.auditAccess(ctx); err != nil {
+		return out, false, err
+	}
+	now := s.poller.now().UTC()
+	cutoff, _ := s.usageAudit.cutoff(now)
+	view, err := s.auditState(ctx, epoch, &window)
+	if err != nil {
+		return out, false, err
+	}
+	out = s.auditStatusFrom(view, window, cutoff, now)
+	if !ensure || out.Complete && !recheck {
+		return out, false, s.auditAccess(ctx)
+	}
+	ranges := out.MissingRanges
+	if recheck {
+		ranges = []UsageAuditWindow{window}
+	}
+	var collect *UsageAuditWindow
+	for _, rng := range ranges {
+		if rng.From.Before(cutoff) {
+			rng.From = cutoff
+		}
+		rng.To = minTime(rng.To, now)
+		if !rng.From.Before(rng.To) {
+			continue
+		}
+		if collect == nil {
+			collect = &rng
+		} else {
+			collect.To = rng.To
+		}
+	}
+	if collect == nil {
+		return out, false, s.auditAccess(ctx)
+	}
+	first, last := auditDates(*collect)
+	target := storage.UsageAuditSchedule{FromNS: collect.From.UnixNano(), ToNS: collect.To.UnixNano(), FirstDay: first, LastDay: last, Recheck: recheck}
+	if err := s.usageAudit.store.ScheduleUsageAudit(ctx, epoch, target, now); err != nil {
+		return out, false, siteOpsStoreError(err)
+	}
+	s.usageAudit.signal()
+	view, err = s.auditState(ctx, epoch, &window)
+	if err != nil {
+		return out, false, err
+	}
+	out = s.auditStatusFrom(view, window, cutoff, now)
+	return out, !out.Complete || recheck, s.auditAccess(ctx)
+}
+
+func auditPagination(req UsageAuditPageRequest) (int, int, int, error) {
+	page, size := 1, 50
+	assignInput(&page, req.Page)
+	assignInput(&size, req.PageSize)
+	if page < 1 || size < 1 || size > 200 || int64(page) > MailMaxSafeID || page-1 > math.MaxInt/size {
+		return 0, 0, 0, ErrInvalidInput
+	}
+	return page, size, (page - 1) * size, nil
+}
+
+func auditPage[T any](items []T, page, size, total int) UsageAuditPageData[T] {
+	pages := total / size
+	if total%size != 0 {
+		pages++
+	}
+	if items == nil {
+		items = []T{}
+	}
+	return UsageAuditPageData[T]{Items: items, Page: page, PageSize: size, Total: total, TotalPages: pages}
+}
+
+func auditPageSlice[T any](items []T, page, size, offset int) UsageAuditPageData[T] {
+	first := min(offset, len(items))
+	return auditPage(items[first:first+min(size, len(items)-first)], page, size, len(items))
+}
+
+func auditIDs(ids []UsageAuditID) ([]int64, error) {
+	if len(ids) > 500 {
+		return nil, ErrInvalidInput
+	}
+	var out []int64
+	for _, id := range ids {
+		if id <= 0 {
+			return nil, ErrInvalidInput
+		}
+		out = append(out, int64(id))
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+func auditIPRange(raw string) (uint8, string, string, error) {
+	if raw == "" {
+		return 0, "", "", nil
+	}
+	var prefix netip.Prefix
+	if addr, ok := usageAuditIP(raw); ok {
+		prefix = netip.PrefixFrom(addr, addr.BitLen())
+	} else {
+		var err error
+		prefix, err = netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil {
+			return 0, "", "", ErrInvalidInput
+		}
+		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
+	}
+	prefix = prefix.Masked()
+	last := prefix.Addr().AsSlice()
+	for bit := prefix.Bits(); bit < len(last)*8; bit++ {
+		last[bit/8] |= 1 << (7 - bit%8)
+	}
+	family := uint8(6)
+	if prefix.Addr().Is4() {
+		family = 4
+	}
+	return family, hex.EncodeToString(prefix.Addr().AsSlice()), hex.EncodeToString(last), nil
+}
+
+func auditLogFilter(in UsageAuditFilters) (out storage.UsageAuditLogFilter, err error) {
+	out.UserIDs, err = auditIDs(in.UserIDs)
+	if err != nil {
+		return out, err
+	}
+	if in.BillingType != nil && *in.BillingType != 0 && *in.BillingType != 1 ||
+		in.ClientFamily != "" && !knownUsageAuditClient(in.ClientFamily) {
+		return out, ErrInvalidInput
+	}
+	out.IPFamily, out.IPFrom, out.IPTo, err = auditIPRange(in.IP)
+	if err != nil {
+		return out, err
+	}
+	if in.APIKeyID != nil {
+		out.APIKeyID = ptr(int64(*in.APIKeyID))
+	}
+	if in.GroupID != nil {
+		out.GroupID = ptr(int64(*in.GroupID))
+	}
+	out.BillingType, out.Model, out.ClientFamily = in.BillingType, in.Model, in.ClientFamily
+	out.IPRaw, out.UA, out.UAExact = in.IPRawExact, in.UA, in.UAExact
+	if in.UAExact != nil {
+		digest := sha256.Sum256([]byte(*in.UAExact))
+		out.UAHash = digest[:]
+	}
+	return out, nil
+}
+
+func (s *Service) QueryUsageAudit(ctx context.Context, id uint, req UsageAuditQueryRequest) (UsageAuditQueryResult, error) {
+	var out UsageAuditQueryResult
+	epoch, err := auditEpoch(id, req.UsageAuditEpoch)
+	if err != nil {
+		return out, err
+	}
+	window, err := auditWindow(req.Window)
+	if err != nil {
+		return out, err
+	}
+	filter, err := auditLogFilter(req.Filters)
+	if err != nil {
+		return out, err
+	}
+	page, size, offset, err := auditPagination(req.UsageAuditPageRequest)
+	if err != nil {
+		return out, err
+	}
+	if err := s.auditAccess(ctx); err != nil {
+		return out, err
+	}
+	now := s.poller.now().UTC()
+	if req.Snapshot != "" {
+		snap, err := s.auditSnapshot(ctx, epoch, req.Snapshot, now)
+		if err != nil {
+			return out, err
+		}
+		filter.InstanceID, filter.CacheID, filter.Revision = snap.filter.InstanceID, snap.filter.CacheID, snap.filter.Revision
+		filter.FromNS, filter.ToNS = snap.filter.FromNS, snap.filter.ToNS
+		if window != snap.window || !reflect.DeepEqual(filter, snap.filter) {
+			return out, ErrUsageAuditSnapshot
+		}
+		items := make([]UsageAuditItem, 0, size)
+		if offset < snap.first.Total {
+			rows, err := s.usageAudit.store.UsageAuditLogPage(ctx, snap.filter, offset, size)
+			if err != nil {
+				return out, err
 			}
+			for _, row := range rows {
+				items = append(items, auditItem(row))
+			}
+		}
+		out = snap.first
+		out.UsageAuditPageData = auditPage(items, page, size, snap.first.Total)
+		return out, s.checkAuditSnapshot(ctx, snap)
+	}
+
+	cutoff, policy := s.usageAudit.cutoff(now)
+	view, err := s.auditState(ctx, epoch, &window)
+	if err != nil {
+		return out, err
+	}
+	from := window.From
+	if from.Before(cutoff) {
+		from = minTime(cutoff, window.To)
+	}
+	filter.InstanceID, filter.CacheID, filter.Revision = id, view.Sync.CacheID, view.Sync.DataRevision
+	filter.FromNS, filter.ToNS = from.UnixNano(), window.To.UnixNano()
+	snap := &usageAuditSnapshot{
+		token: uuid.NewString(), expires: now.Add(storage.UsageAuditSnapshotTTL), policy: policy, epoch: epoch,
+		window: window, filter: filter, coverage: auditBuildCoverage(view.Days, window, cutoff),
+	}
+	buckets, items, err := s.readAuditAggregation(ctx, snap, offset, size)
+	if err != nil {
+		return out, err
+	}
+	snap.users, err = auditUsersByID(ctx, s.usageAudit.store, filter, slices.Sorted(maps.Keys(buckets.users)))
+	if err != nil {
+		return out, err
+	}
+	data := buckets.rank(snap.coverage.Complete, snap.users)
+	out = UsageAuditQueryResult{
+		UsageAuditPageData: auditPage(items, page, size, buckets.summary.Requests),
+		InstanceID:         UsageAuditID(id), UsageAuditEpoch: req.UsageAuditEpoch, Window: window,
+		DataRevision: strconv.FormatInt(filter.Revision, 10), Snapshot: snap.token, Coverage: snap.coverage, Summary: buckets.summary,
+		IPBuckets: auditPageSlice(data.ips, 1, auditFirstBuckets, 0), UABuckets: auditPageSlice(data.uas, 1, auditFirstBuckets, 0),
+		ClientBuckets: auditPageSlice(data.clients, 1, auditFirstBuckets, 0), UserBuckets: auditPageSlice(data.users, 1, auditFirstBuckets, 0),
+		Clues: auditPageSlice(data.clues, 1, auditFirstBuckets, 0),
+	}
+	if err := s.checkAuditSnapshot(ctx, snap); err != nil {
+		return out, err
+	}
+	snap.first = out
+	snap.first.Items = nil
+	// Copy the visible slices so their backing arrays do not retain the full rankings.
+	snap.first.IPBuckets.Items = slices.Clone(out.IPBuckets.Items)
+	snap.first.UABuckets.Items = slices.Clone(out.UABuckets.Items)
+	snap.first.ClientBuckets.Items = slices.Clone(out.ClientBuckets.Items)
+	snap.first.UserBuckets.Items = slices.Clone(out.UserBuckets.Items)
+	snap.first.Clues.Items = slices.Clone(out.Clues.Items)
+	if !s.usageAudit.saveSnapshot(snap, s.poller.now()) {
+		return out, ErrUsageAuditSnapshot
+	}
+	return out, nil
+}
+
+func auditUsersByID(ctx context.Context, store *storage.SiteOpsStore, filter storage.UsageAuditLogFilter, ids []int64) (map[int64]UsageAuditUser, error) {
+	users := make(map[int64]UsageAuditUser, len(ids))
+	for chunk := range slices.Chunk(ids, 500) {
+		rows, _, err := store.SearchUsageAuditUsers(ctx, filter.InstanceID, filter.CacheID, "", chunk, 0, 0)
+		if err != nil {
 			return nil, err
 		}
-	}
-	return &until, nil
-}
-
-func (q usageAuditQuery) matches(record UsageAuditRecord) bool {
-	if q.ip.IsValid() {
-		ip, ok := usageAuditIP(record.IPAddress)
-		if record.IPAmbiguous || !ok || !q.ip.Contains(ip) {
-			return false
+		for _, row := range rows {
+			users[row.UserID] = auditUser(row)
 		}
 	}
-	return (q.uaExact == "" || record.UserAgent == q.uaExact) &&
-		(q.ua == "" || strings.Contains(strings.ToLower(record.UserAgent), q.ua) || strings.Contains(record.ClientFamily, q.ua)) &&
-		(q.clientFamily == "" || record.ClientFamily == q.clientFamily)
+	return users, nil
 }
 
-type usageAuditKeyStats struct {
+func (a *usageAuditCoordinator) saveSnapshot(snap *usageAuditSnapshot, now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if snap.policy != a.policy || !now.Before(snap.expires) {
+		return false
+	}
+	var oldest *usageAuditSnapshot
+	for token, previous := range a.snapshots {
+		if !now.Before(previous.expires) {
+			delete(a.snapshots, token)
+			continue
+		}
+		if oldest == nil || previous.expires.Before(oldest.expires) {
+			oldest = previous
+		}
+	}
+	if len(a.snapshots) >= auditMaxSnapshots {
+		delete(a.snapshots, oldest.token)
+	}
+	a.snapshots[snap.token] = snap
+	return true
+}
+
+func (s *Service) auditSnapshot(ctx context.Context, epoch storage.UsageAuditEpoch, token string, now time.Time) (*usageAuditSnapshot, error) {
+	a := &s.usageAudit
+	a.mu.Lock()
+	snap := a.snapshots[token]
+	a.mu.Unlock()
+	if snap == nil || snap.epoch != epoch || !now.Before(snap.expires) {
+		inst, err := s.deps.Store.GetInstance(ctx, epoch.InstanceID)
+		if err != nil {
+			return nil, err
+		}
+		if inst.Generation != epoch.Generation || inst.CredGen != epoch.CredGen {
+			return nil, ErrGenerationMismatch
+		}
+		return nil, ErrUsageAuditSnapshot
+	}
+	return snap, s.checkAuditSnapshot(ctx, snap)
+}
+
+func (s *Service) checkAuditSnapshot(ctx context.Context, snap *usageAuditSnapshot) error {
+	inst, err := s.deps.Store.GetInstance(ctx, snap.epoch.InstanceID)
+	if err != nil {
+		return err
+	}
+	if inst.Generation != snap.epoch.Generation || inst.CredGen != snap.epoch.CredGen {
+		return ErrGenerationMismatch
+	}
+	cacheID, err := s.usageAudit.store.UsageAuditCacheID(ctx, snap.epoch.InstanceID)
+	if err != nil || cacheID != snap.filter.CacheID {
+		return ErrUsageAuditSnapshot
+	}
+	now := s.poller.now()
+	_, policy := s.usageAudit.cutoff(now)
+	if policy != snap.policy || !now.Before(snap.expires) {
+		return ErrUsageAuditSnapshot
+	}
+	return s.auditAccess(ctx)
+}
+
+func (s *Service) BreakdownUsageAudit(ctx context.Context, id uint, req UsageAuditBreakdownRequest) (any, error) {
+	epoch, err := auditEpoch(id, req.UsageAuditEpoch)
+	if err != nil {
+		return nil, err
+	}
+	page, size, offset, err := auditPagination(req.UsageAuditPageRequest)
+	if err != nil {
+		return nil, err
+	}
+	if req.Snapshot == "" || !slices.Contains([]string{"ip", "ua", "client", "user", "clues"}, req.Dimension) {
+		return nil, ErrInvalidInput
+	}
+	if err := s.auditAccess(ctx); err != nil {
+		return nil, err
+	}
+	snap, err := s.auditSnapshot(ctx, epoch, req.Snapshot, s.poller.now())
+	if err != nil {
+		return nil, err
+	}
+	buckets, _, err := s.readAuditAggregation(ctx, snap, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	data := buckets.rank(snap.coverage.Complete, snap.users)
+	if err := s.checkAuditSnapshot(ctx, snap); err != nil {
+		return nil, err
+	}
+	switch req.Dimension {
+	case "ip":
+		return auditPageSlice(data.ips, page, size, offset), nil
+	case "ua":
+		return auditPageSlice(data.uas, page, size, offset), nil
+	case "client":
+		return auditPageSlice(data.clients, page, size, offset), nil
+	case "user":
+		return auditPageSlice(data.users, page, size, offset), nil
+	default:
+		return auditPageSlice(data.clues, page, size, offset), nil
+	}
+}
+
+func (s *Service) SearchUsageAuditUsers(ctx context.Context, id uint, req UsageAuditUserRequest) (UsageAuditUserResult, error) {
+	var out UsageAuditUserResult
+	epoch, err := auditEpoch(id, req.UsageAuditEpoch)
+	if err != nil {
+		return out, err
+	}
+	page, size, offset, err := auditPagination(req.UsageAuditPageRequest)
+	if err != nil {
+		return out, err
+	}
+	ids, err := auditIDs(req.UserIDs)
+	if err != nil {
+		return out, err
+	}
+	if err := s.auditAccess(ctx); err != nil {
+		return out, err
+	}
+	view, err := s.auditState(ctx, epoch, nil)
+	if err != nil {
+		return out, err
+	}
+	if len(ids) != 0 || view.Sync.DirectoryReadyAt == nil {
+		schedule := storage.UsageAuditSchedule{DirectoryUserIDs: ids, RequestDirectory: true}
+		if err := s.usageAudit.store.ScheduleUsageAudit(ctx, epoch, schedule, s.poller.now().UTC()); err != nil {
+			return out, siteOpsStoreError(err)
+		}
+		s.usageAudit.signal()
+		view, err = s.auditState(ctx, epoch, nil)
+		if err != nil {
+			return out, err
+		}
+	}
+	rows, total, err := s.usageAudit.store.SearchUsageAuditUsers(ctx, id, view.Sync.CacheID, strings.ToLower(req.Q), ids, offset, size)
+	if err != nil {
+		return out, err
+	}
+	items := make([]UsageAuditUser, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, auditUser(row))
+	}
+	out = UsageAuditUserResult{UsageAuditPageData: auditPage(items, page, size, int(total)), Directory: auditDirectory(view)}
+	if _, err = s.auditState(ctx, epoch, nil); err != nil {
+		return out, err
+	}
+	return out, s.auditAccess(ctx)
+}
+
+func auditUser(row storage.SiteOpsUsageAuditUser) UsageAuditUser {
+	return UsageAuditUser{UserID: UsageAuditID(row.UserID), Email: string(row.Email), State: row.State}
+}
+
+func auditUserOrPending(users map[int64]UsageAuditUser, id int64) UsageAuditUser {
+	user, ok := users[id]
+	if !ok {
+		user = UsageAuditUser{UserID: UsageAuditID(id), State: storage.AuditUserPending}
+	}
+	return user
+}
+
+func auditItem(row storage.SiteOpsUsageAuditLog) UsageAuditItem {
+	item := UsageAuditItem{
+		ID: UsageAuditID(row.UpstreamLogID), UserID: UsageAuditID(row.UserID), APIKeyID: UsageAuditID(row.APIKeyID), AccountID: UsageAuditID(row.AccountID),
+		CreatedAt: time.Unix(0, row.CreatedAtNS).UTC(), Model: string(row.Model), UpstreamModel: string(row.UpstreamModel),
+		InboundEndpoint: string(row.InboundEndpoint), BillingType: row.BillingType, IPRaw: string(row.IPRaw),
+		IPAmbiguous: row.IPAmbiguous, IPFamily: row.IPFamily, UARaw: string(row.UARaw), ClientFamily: row.ClientFamily, ClientVersion: row.ClientVersion,
+		InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, CacheCreationTokens: row.CacheCreationTokens,
+		CacheReadTokens: row.CacheReadTokens, TotalTokens: row.TotalTokens, ActualCost: row.ActualCost,
+	}
+	if row.GroupID != nil {
+		item.GroupID = ptr(UsageAuditID(*row.GroupID))
+	}
+	return item
+}
+
+func (s *Service) readAuditAggregation(ctx context.Context, snap *usageAuditSnapshot, offset, size int) (auditAggregation, []UsageAuditItem, error) {
+	agg := auditAggregation{
+		ips: make(map[string]UsageAuditIPBucket), uas: make(map[string]UsageAuditUABucket), clients: make(map[string]UsageAuditClientBucket),
+		users: make(map[int64]UsageAuditUserBucket), ipUsers: make(map[string]map[int64]struct{}), keys: make(map[int64]*auditKeyStats),
+	}
+	var items []UsageAuditItem
+	err := s.usageAudit.store.ReadUsageAuditLogs(ctx, snap.filter, func(row storage.SiteOpsUsageAuditLog) {
+		index := agg.summary.Requests
+		if size > 0 && index >= offset && index-offset < size {
+			items = append(items, auditItem(row))
+		}
+		agg.add(row)
+	})
+	return agg, items, err
+}
+
+type auditKeyStats struct {
 	ips, families map[string]struct{}
-	userIDs       map[int64]struct{}
+	users         map[int64]struct{}
 	requests      int
 }
 
-func (c *UsageAuditCounts) add(record UsageAuditRecord) {
-	c.Requests++
-	c.TotalTokens += record.TotalTokens
-	c.ActualCost += record.ActualCost
+type auditAggregation struct {
+	summary UsageAuditSummary
+	ips     map[string]UsageAuditIPBucket
+	uas     map[string]UsageAuditUABucket
+	clients map[string]UsageAuditClientBucket
+	users   map[int64]UsageAuditUserBucket
+	ipUsers map[string]map[int64]struct{}
+	keys    map[int64]*auditKeyStats
 }
 
-func aggregateUsageAudit(out *UsageAuditResponse, records []UsageAuditRecord, q usageAuditQuery) {
-	out.ScannedRecords = len(records)
-	out.Records = make([]UsageAuditRecord, 0, min(q.limit, len(records)))
-	out.Clues = []UsageAuditClue{}
-	ips := make(map[string]UsageAuditIPBucket)
-	agents := make(map[string]UsageAuditUABucket)
-	clients := make(map[string]UsageAuditClientBucket)
-	users := make(map[int64]UsageAuditUserBucket)
-	ipUsers := make(map[string]map[int64]struct{})
-	keys := make(map[int64]*usageAuditKeyStats)
-	var total UsageAuditCounts
-	missing := 0
-	for _, record := range records {
-		if out.CoveredFrom == nil || record.CreatedAt.Before(*out.CoveredFrom) {
-			out.CoveredFrom = ptr(record.CreatedAt)
-		}
-		if out.CoveredTo == nil || record.CreatedAt.After(*out.CoveredTo) {
-			out.CoveredTo = ptr(record.CreatedAt)
-		}
-		if !q.matches(record) {
-			continue
-		}
-		total.add(record)
-		out.Records = append(out.Records, record)
-		if record.IPAddress == "" {
-			out.Summary.MissingIPRecords++
-		}
-		if record.UserAgent == "" {
-			out.Summary.MissingUARecords++
-		}
-		if record.IPAddress == "" || record.UserAgent == "" {
-			missing++
-		}
-		if record.IPAmbiguous {
-			out.Summary.AmbiguousIPRecords++
-		}
-		if record.IPAddress != "" && !record.IPAmbiguous {
-			ip := ips[record.IPAddress]
-			ip.IPAddress = record.IPAddress
-			ip.add(record)
-			ips[record.IPAddress] = ip
-			if record.UserID > 0 {
-				if ipUsers[record.IPAddress] == nil {
-					ipUsers[record.IPAddress] = make(map[int64]struct{})
-				}
-				ipUsers[record.IPAddress][record.UserID] = struct{}{}
-			}
-		}
-		if record.UserAgent != "" {
-			ua := agents[record.UserAgent]
-			ua.UserAgent, ua.ClientFamily, ua.ClientVersion = record.UserAgent, record.ClientFamily, record.ClientVersion
-			ua.add(record)
-			agents[record.UserAgent] = ua
-		}
-		client := clients[record.ClientFamily]
-		client.ClientFamily = record.ClientFamily
-		client.add(record)
-		clients[record.ClientFamily] = client
-		if record.UserID > 0 {
-			user := users[record.UserID]
-			user.UserID = record.UserID
-			user.add(record)
-			users[record.UserID] = user
-		}
-		if record.APIKeyID > 0 {
-			key := keys[record.APIKeyID]
-			if key == nil {
-				key = &usageAuditKeyStats{make(map[string]struct{}), make(map[string]struct{}), make(map[int64]struct{}), 0}
-				keys[record.APIKeyID] = key
-			}
-			key.requests++
-			if record.UserID > 0 {
-				key.userIDs[record.UserID] = struct{}{}
-			}
-			if record.IPAddress != "" && !record.IPAmbiguous {
-				key.ips[record.IPAddress] = struct{}{}
-			}
-			if record.UserAgent != "" {
-				key.families[record.ClientFamily] = struct{}{}
-			}
+func (counts *UsageAuditCounts) add(row storage.SiteOpsUsageAuditLog) {
+	counts.Requests++
+	counts.TotalTokens += row.TotalTokens
+	counts.ActualCost += row.ActualCost
+}
+
+func (a *auditAggregation) add(row storage.SiteOpsUsageAuditLog) {
+	a.summary.add(row)
+	if len(row.IPRaw) == 0 {
+		a.summary.MissingIPRecords++
+	}
+	if len(row.UARaw) == 0 {
+		a.summary.MissingUARecords++
+	}
+	if len(row.IPRaw) == 0 || len(row.UARaw) == 0 {
+		a.summary.MissingTelemetryRecords++
+	}
+	if row.IPAmbiguous {
+		a.summary.AmbiguousIPRecords++
+	}
+
+	var ip string
+	if row.IPFamily != 0 {
+		if addr, ok := usageAuditIP(string(row.IPRaw)); ok {
+			ip = addr.String()
 		}
 	}
-	out.MatchedRecords = total.Requests
-	out.Summary.Requests, out.Summary.TotalTokens, out.Summary.ActualCost = total.Requests, total.TotalTokens, total.ActualCost
-	out.Summary.UniqueIPs, out.Summary.UniqueUserAgents = len(ips), len(agents)
-	out.Summary.UniqueClientFamilies, out.Summary.UniqueUsers = len(clients), len(users)
-	out.IPBuckets = usageAuditBuckets(ips, func(b UsageAuditIPBucket) int { return b.Requests }, 50)
-	out.UABuckets = usageAuditBuckets(agents, func(b UsageAuditUABucket) int { return b.Requests }, 50)
-	out.ClientBuckets = usageAuditBuckets(clients, func(b UsageAuditClientBucket) int { return b.Requests }, len(clients))
-	out.UserBuckets = usageAuditBuckets(users, func(b UsageAuditUserBucket) int { return b.Requests }, 50)
+	if ip != "" {
+		bucket := a.ips[ip]
+		if bucket.Requests == 0 {
+			bucket.IP, bucket.IPRaw = ip, string(row.IPRaw)
+		}
+		bucket.add(row)
+		a.ips[ip] = bucket
+		if row.UserID > 0 {
+			if a.ipUsers[ip] == nil {
+				a.ipUsers[ip] = make(map[int64]struct{})
+			}
+			a.ipUsers[ip][row.UserID] = struct{}{}
+		}
+	}
+	if len(row.UARaw) != 0 {
+		ua := string(row.UARaw)
+		bucket := a.uas[ua]
+		bucket.UARaw, bucket.ClientFamily, bucket.ClientVersion = ua, row.ClientFamily, row.ClientVersion
+		bucket.add(row)
+		a.uas[ua] = bucket
+	}
+	client := a.clients[row.ClientFamily]
+	client.ClientFamily = row.ClientFamily
+	client.add(row)
+	a.clients[row.ClientFamily] = client
+	if row.UserID > 0 {
+		user := a.users[row.UserID]
+		user.add(row)
+		a.users[row.UserID] = user
+	}
+	if row.APIKeyID > 0 {
+		key := a.keys[row.APIKeyID]
+		if key == nil {
+			key = &auditKeyStats{ips: make(map[string]struct{}), families: make(map[string]struct{}), users: make(map[int64]struct{})}
+			a.keys[row.APIKeyID] = key
+		}
+		key.requests++
+		if row.UserID > 0 {
+			key.users[row.UserID] = struct{}{}
+		}
+		if ip != "" {
+			key.ips[ip] = struct{}{}
+		}
+		if len(row.UARaw) != 0 {
+			key.families[row.ClientFamily] = struct{}{}
+		}
+	}
+}
 
-	for _, id := range slices.Sorted(maps.Keys(keys)) {
-		key := keys[id]
+type auditRankings struct {
+	ips     []UsageAuditIPBucket
+	uas     []UsageAuditUABucket
+	clients []UsageAuditClientBucket
+	users   []UsageAuditUserBucket
+	clues   []UsageAuditClue
+}
+
+func (a *auditAggregation) rank(complete bool, users map[int64]UsageAuditUser) auditRankings {
+	a.summary.UniqueIPs, a.summary.UniqueUserAgents = len(a.ips), len(a.uas)
+	a.summary.UniqueClientFamilies, a.summary.UniqueUsers = len(a.clients), len(a.users)
+	for id, bucket := range a.users {
+		bucket.UsageAuditUser = auditUserOrPending(users, id)
+		a.users[id] = bucket
+	}
+	userClues := func(ids map[int64]struct{}) []UsageAuditUser {
+		out := make([]UsageAuditUser, 0, len(ids))
+		for _, id := range slices.Sorted(maps.Keys(ids)) {
+			out = append(out, auditUserOrPending(users, id))
+		}
+		return out
+	}
+	var clues []UsageAuditClue
+	for _, id := range slices.Sorted(maps.Keys(a.keys)) {
+		key := a.keys[id]
 		if len(key.ips) > 1 {
-			out.Clues = append(out.Clues, UsageAuditClue{Kind: "multi_ip_key", APIKeyID: id, Requests: key.requests,
-				IPAddresses: slices.Sorted(maps.Keys(key.ips)), UserIDs: slices.Sorted(maps.Keys(key.userIDs))})
+			clues = append(clues, UsageAuditClue{Kind: "multi_ip_key", APIKeyID: UsageAuditID(id), Requests: key.requests,
+				IPAddresses: slices.Sorted(maps.Keys(key.ips)), Users: userClues(key.users)})
 		}
 		if len(key.families) > 1 {
-			out.Clues = append(out.Clues, UsageAuditClue{Kind: "multi_client_family_key", APIKeyID: id, Requests: key.requests,
-				ClientFamilies: slices.Sorted(maps.Keys(key.families)), UserIDs: slices.Sorted(maps.Keys(key.userIDs))})
+			clues = append(clues, UsageAuditClue{Kind: "multi_client_family_key", APIKeyID: UsageAuditID(id), Requests: key.requests,
+				ClientFamilies: slices.Sorted(maps.Keys(key.families)), Users: userClues(key.users)})
 		}
 	}
-	for _, ip := range slices.Sorted(maps.Keys(ipUsers)) {
-		if len(ipUsers[ip]) > 1 {
-			out.Clues = append(out.Clues, UsageAuditClue{Kind: "shared_ip_users", IPAddresses: []string{ip},
-				Requests: ips[ip].Requests, UserIDs: slices.Sorted(maps.Keys(ipUsers[ip]))})
+	for _, ip := range slices.Sorted(maps.Keys(a.ipUsers)) {
+		if ids := a.ipUsers[ip]; len(ids) > 1 {
+			clues = append(clues, UsageAuditClue{Kind: "shared_ip_users", IPAddresses: []string{ip}, Requests: a.ips[ip].Requests, Users: userClues(ids)})
 		}
 	}
-	if missing > 0 {
-		out.Clues = append(out.Clues, UsageAuditClue{Kind: "missing_telemetry", Requests: missing})
+	missing := a.summary.MissingTelemetryRecords
+	if complete && missing > a.summary.Requests-missing {
+		clues = append(clues, UsageAuditClue{Kind: "missing_telemetry", Requests: missing})
 	}
-	out.RecordsTruncated = len(out.Records) > q.limit
-	out.Records = out.Records[:min(len(out.Records), q.limit)]
+	return auditRankings{
+		ips:     auditRank(a.ips, func(b UsageAuditIPBucket) int { return b.Requests }),
+		uas:     auditRank(a.uas, func(b UsageAuditUABucket) int { return b.Requests }),
+		clients: auditRank(a.clients, func(b UsageAuditClientBucket) int { return b.Requests }),
+		users:   auditRank(a.users, func(b UsageAuditUserBucket) int { return b.Requests }),
+		clues:   clues,
+	}
 }
 
-func usageAuditBuckets[K cmp.Ordered, V any](buckets map[K]V, count func(V) int, limit int) []V {
-	keys := slices.SortedFunc(maps.Keys(buckets), func(a, b K) int {
-		if byCount := cmp.Compare(count(buckets[b]), count(buckets[a])); byCount != 0 {
-			return byCount
+func auditRank[K cmp.Ordered, T any](items map[K]T, count func(T) int) []T {
+	keys := slices.SortedFunc(maps.Keys(items), func(a, b K) int {
+		if sorted := cmp.Compare(count(items[b]), count(items[a])); sorted != 0 {
+			return sorted
 		}
 		return cmp.Compare(a, b)
 	})
-	keys = keys[:min(len(keys), limit)]
-	ranked := make([]V, 0, len(keys))
+	out := make([]T, 0, len(keys))
 	for _, key := range keys {
-		ranked = append(ranked, buckets[key])
+		out = append(out, items[key])
 	}
-	return ranked
+	return out
 }

@@ -122,9 +122,10 @@ type privateRequest struct {
 }
 
 type requestSlots struct {
-	analytics int
-	active    int
-	queued    int
+	analytics        int
+	active           int
+	queued           int
+	foregroundQueued int
 }
 
 type Client struct {
@@ -228,6 +229,9 @@ func (c *Client) signalSlots() {
 }
 
 func (c *Client) tryAcquire(slots *requestSlots, p2 bool) bool {
+	if p2 && slots.foregroundQueued > 0 {
+		return false
+	}
 	if p2 && slots.analytics >= max(1, min(3, c.runtime.site.PerInstanceMaxConcurrency-1)) {
 		return false
 	}
@@ -244,12 +248,13 @@ func (c *Client) tryAcquire(slots *requestSlots, p2 bool) bool {
 
 func (c *Client) acquire(ctx context.Context, instanceID uint, wait time.Duration, analytics ...bool) error {
 	p2 := len(analytics) > 0 && analytics[0]
+	auditIdleSlot := len(analytics) > 1 && analytics[1]
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if p2 && c.runtime.site.PerInstanceMaxConcurrency == 1 {
+	if p2 && c.runtime.site.PerInstanceMaxConcurrency == 1 && !auditIdleSlot {
 		return ErrQueueTimeout
 	}
 	slots := c.slots[instanceID]
@@ -260,12 +265,23 @@ func (c *Client) acquire(ctx context.Context, instanceID uint, wait time.Duratio
 	if c.tryAcquire(slots, p2) {
 		return nil
 	}
+	if p2 && c.runtime.site.PerInstanceMaxConcurrency == 1 {
+		c.removeEmptySlots(instanceID, slots)
+		return ErrQueueTimeout
+	}
 	if slots.queued >= c.runtime.site.PerInstanceQueueLimit {
 		return ErrQueueTimeout
 	}
 	slots.queued++
+	if !p2 {
+		slots.foregroundQueued++
+	}
 	defer func() {
 		slots.queued--
+		if !p2 {
+			slots.foregroundQueued--
+			c.signalSlots()
+		}
 		c.removeEmptySlots(instanceID, slots)
 	}()
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
@@ -339,10 +355,6 @@ func (c *Client) fetchShared(ctx context.Context, inst TargetEndpoint, spec requ
 		return failedFetch(meta, err)
 	}
 	c.mu.Lock()
-	if spec.endpoint == EndpointUsageLogs && !c.usageAuditScopeValidLocked(ctx) {
-		c.mu.Unlock()
-		return failedFetch(meta, ErrGenerationMismatch)
-	}
 	baseURL, err := c.guard.ValidateBaseURL(inst.BaseURL)
 	if err != nil {
 		c.mu.Unlock()
@@ -502,11 +514,15 @@ func failedFetch(meta UpstreamFetchMeta, err error) fetchResult {
 
 func (c *Client) execute(ctx context.Context, runtime clientRuntime, key flightKey, inst TargetEndpoint, cached observation, body []byte, project projection) fetchResult {
 	meta := UpstreamFetchMeta{Endpoint: key.endpoint}
-	if err := c.acquire(ctx, inst.InstanceID, time.Duration(runtime.site.QueueWaitTimeoutSeconds)*time.Second, key.lowPriority); err != nil {
+	if err := c.acquire(ctx, inst.InstanceID, time.Duration(runtime.site.QueueWaitTimeoutSeconds)*time.Second, key.lowPriority, isUsageAuditEndpoint(key.endpoint)); err != nil {
 		return failedFetch(meta, err)
 	}
 	defer c.release(inst.InstanceID, key.lowPriority)
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(runtime.site.RequestTimeoutSeconds)*time.Second)
+	timeout := time.Duration(runtime.site.RequestTimeoutSeconds) * time.Second
+	if isUsageAuditEndpoint(key.endpoint) && runtime.site.PerInstanceMaxConcurrency == 1 {
+		timeout = min(timeout, auditPageTimeout)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, key.method, key.baseURL+key.path, bytes.NewReader(body))
 	if err != nil {
@@ -712,7 +728,7 @@ func readAdminResponse(ctx context.Context, resp *http.Response, meta UpstreamFe
 		return failedFetch(meta, ErrRedirectBlocked)
 	}
 	if project == nil || (resp.StatusCode != http.StatusNotFound && (resp.StatusCode < 200 || resp.StatusCode >= 300)) {
-		if project != nil && resp.Body != nil && meta.Endpoint != EndpointUsageLogs {
+		if project != nil && resp.Body != nil && !isUsageAuditEndpoint(meta.Endpoint) {
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			if msg := extractUpstreamErrorSummary(snippet, key); msg != "" {
 				res := failedFetch(meta, errUpstreamStatus)
@@ -742,7 +758,10 @@ func readAdminResponse(ctx context.Context, resp *http.Response, meta UpstreamFe
 		}
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		if meta.Endpoint == EndpointUsageLogs || routeNotFound(body) {
+		if meta.Endpoint == endpointAuditUser {
+			return failedFetch(meta, errAuditUserMissing)
+		}
+		if isUsageAuditEndpoint(meta.Endpoint) || routeNotFound(body) {
 			return failedFetch(meta, ErrUnsupportedRoute)
 		}
 		res := failedFetch(meta, errUpstreamStatus)
@@ -753,12 +772,15 @@ func readAdminResponse(ctx context.Context, resp *http.Response, meta UpstreamFe
 	}
 	projected, err := project(body)
 	if err != nil {
+		if meta.Endpoint == EndpointUsageLogs && errors.Is(err, errAuditPageDrift) {
+			return failedFetch(meta, errAuditPageDrift)
+		}
 		return failedFetch(meta, errInvalidPayload)
 	}
 	if err := ctx.Err(); err != nil {
 		return failedFetch(meta, err)
 	}
-	if tag := resp.Header.Get("ETag"); meta.Endpoint != EndpointUsageLogs && len(tag) <= 200 && etagFormat.MatchString(tag) &&
+	if tag := resp.Header.Get("ETag"); !isUsageAuditEndpoint(meta.Endpoint) && len(tag) <= 200 && etagFormat.MatchString(tag) &&
 		!strings.Contains(tag, key) && SanitizeErrorText(tag, 200) == tag {
 		meta.ETag = tag
 	}

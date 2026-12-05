@@ -90,9 +90,11 @@ func (s *SiteOpsStore) CreateInstance(ctx context.Context, inst *SiteOpsInstance
 		// GORM applies the model's true default to a zero-value Enabled field.
 		if !inst.Enabled {
 			created.Enabled = false
-			return tx.Model(&created).UpdateColumn("enabled", false).Error
+			if err := tx.Model(&created).UpdateColumn("enabled", false).Error; err != nil {
+				return err
+			}
 		}
-		return nil
+		return reconcileAuditState(tx, nil, &created, time.Now().UTC())
 	})
 	if err == nil {
 		*inst = created
@@ -102,12 +104,15 @@ func (s *SiteOpsStore) CreateInstance(ctx context.Context, inst *SiteOpsInstance
 
 func (s *SiteOpsStore) UpdateInstance(ctx context.Context, inst *SiteOpsInstance) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		current, err := findSiteOpsInstance(tx.Clauses(clause.Locking{Strength: "UPDATE"}), inst.ID)
+		current, err := lockSiteOpsInstanceForWrite(tx, inst.ID)
 		if err != nil {
 			return err
 		}
 		if inst.Generation != current.Generation+1 {
 			return ErrSiteOpsGenerationMismatch
+		}
+		if err := reconcileAuditState(tx, current, inst, time.Now().UTC()); err != nil {
+			return err
 		}
 		if inst.BaseURL != current.BaseURL {
 			if err := tx.Where("instance_id = ?", inst.ID).Delete(&SiteOpsMailSMTP{}).Error; err != nil {
@@ -138,7 +143,13 @@ func (s *SiteOpsStore) UpdateInstance(ctx context.Context, inst *SiteOpsInstance
 
 func (s *SiteOpsStore) DeleteInstance(ctx context.Context, id uint) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if _, err := findSiteOpsInstance(tx.Clauses(clause.Locking{Strength: "UPDATE"}), id); err != nil {
+		if _, err := lockSiteOpsInstanceForWrite(tx, id); err != nil {
+			return err
+		}
+		if err := tx.Where("instance_id = ?", id).Delete(&SiteOpsUsageAuditSync{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("instance_id = ?", id).Delete(&SiteOpsUsageAuditAnomalyConfig{}).Error; err != nil {
 			return err
 		}
 		if err := deleteInstanceMail(tx, id); err != nil {

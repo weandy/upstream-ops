@@ -4,55 +4,88 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"strings"
 )
 
 var _ UsageAuditClient = (*Client)(nil)
 
-type usageAuditClientKey struct{}
-
-type usageAuditClientScope struct {
-	epoch   uint64
-	request *privateRequest
-}
-
-func (c *Client) watchUsageAudit(ctx context.Context, id uint, cancel context.CancelCauseFunc) (context.Context, func()) {
-	c.mu.Lock()
-	request := c.trackPrivateLocked(id, func() { cancel(ErrGenerationMismatch) })
-	scope := usageAuditClientScope{c.policyEpoch, request}
-	c.mu.Unlock()
-	return context.WithValue(ctx, usageAuditClientKey{}, scope), func() { c.untrackPrivate(request) }
-}
-
-func (c *Client) usageAuditScopeValidLocked(ctx context.Context) bool {
-	scope, ok := ctx.Value(usageAuditClientKey{}).(usageAuditClientScope)
-	if !ok {
-		return true
-	}
-	_, tracked := c.privateRequests[scope.request]
-	return tracked && scope.epoch == c.policyEpoch
+func isUsageAuditEndpoint(endpoint string) bool {
+	return endpoint == EndpointUsageLogs || endpoint == endpointAuditUser || endpoint == endpointAuditUsers
 }
 
 func (c *Client) FetchUsageLogsPage(ctx context.Context, target TargetEndpoint, q UsageAuditPageQuery) (UsageAuditPage, UpstreamFetchMeta, error) {
 	params := dateParams(q.Range)
 	params.Set("page", strconv.Itoa(q.Page))
 	params.Set("page_size", strconv.Itoa(q.PageSize))
-	params.Set("sort_by", "created_at")
-	params.Set("sort_order", "desc")
-	params.Set("exact_total", "false")
-	for name, id := range map[string]*int64{"user_id": q.UserID, "api_key_id": q.APIKeyID, "group_id": q.GroupID} {
-		if id != nil {
-			params.Set(name, strconv.FormatInt(*id, 10))
+	params.Set("sort_by", "id")
+	order := "asc"
+	if q.Descending {
+		order = "desc"
+	}
+	params.Set("sort_order", order)
+	params.Set("exact_total", strconv.FormatBool(q.ExactTotal))
+	spec := requestSpec{endpoint: EndpointUsageLogs, method: http.MethodGet, path: adminPath + "/usage?" + params.Encode(),
+		policy: cachePolicyNoCache, lowPriority: true, bypassFlight: true}
+	return fetchSpec(c, ctx, target, spec, func(raw []byte) (UsageAuditPage, error) {
+		page, err := parseUsageAuditPage(raw, q)
+		if err != nil {
+			return page, err
+		}
+		for _, row := range page.Items {
+			if auditCredentialEcho(target.APIKey, row.IPAddress, row.UserAgent, row.Model, row.UpstreamModel, row.InboundEndpoint) {
+				return UsageAuditPage{}, errInvalidPayload
+			}
+		}
+		return page, nil
+	})
+}
+
+func auditCredentialEcho(key string, values ...string) bool {
+	if key != "" {
+		for _, v := range values {
+			if strings.Contains(v, key) {
+				return true
+			}
 		}
 	}
-	if q.Model != "" {
-		params.Set("model", q.Model)
+	return false
+}
+
+func auditUserProjection(w userWire, key string) (usageAuditUserRecord, error) {
+	if w.ID <= 0 || auditCredentialEcho(key, w.Email) {
+		return usageAuditUserRecord{}, errInvalidPayload
 	}
-	if q.BillingType != nil {
-		params.Set("billing_type", strconv.Itoa(*q.BillingType))
+	state := "active"
+	if strings.EqualFold(w.Status, "deleted") {
+		state = "deleted"
+	} else if w.Email == "" {
+		state = "missing"
 	}
-	spec := requestSpec{endpoint: EndpointUsageLogs, method: http.MethodGet, path: adminPath + "/usage?" + params.Encode(),
-		parserTag: EndpointUsageLogs, policy: cachePolicyNoCache, lowPriority: true, bypassFlight: true}
-	return fetchSpec(c, ctx, target, spec, func(raw []byte) (UsageAuditPage, error) {
-		return parseUsageAuditPage(raw, q)
+	return usageAuditUserRecord{ID: w.ID, Email: w.Email, State: state}, nil
+}
+
+func (c *Client) FetchUsageAuditUsers(ctx context.Context, t TargetEndpoint, page int) (MailDirectoryPage[usageAuditUserRecord], UpstreamFetchMeta, error) {
+	spec := mailRequestSpec(endpointAuditUsers, "/users", page)
+	return fetchSpec(c, ctx, t, spec, func(raw []byte) (MailDirectoryPage[usageAuditUserRecord], error) {
+		out, err := mailPage(raw, "users", func(w userWire) (usageAuditUserRecord, error) {
+			return auditUserProjection(w, t.APIKey)
+		})
+		if err == nil && (out.Truncated || (out.Page != nil && *out.Page != page) ||
+			(out.PageSize != nil && (*out.PageSize < 1 || *out.PageSize > 100 || len(out.Items) > *out.PageSize))) {
+			err = errInvalidPayload
+		}
+		return out, err
+	})
+}
+
+func (c *Client) FetchUsageAuditUser(ctx context.Context, t TargetEndpoint, id int64) (usageAuditUserRecord, UpstreamFetchMeta, error) {
+	spec := requestSpec{endpoint: endpointAuditUser, method: http.MethodGet, path: adminPath + "/users/" + strconv.FormatInt(id, 10),
+		policy: cachePolicyNoCache, lowPriority: true, bypassFlight: true}
+	return fetchSpec(c, ctx, t, spec, func(raw []byte) (usageAuditUserRecord, error) {
+		var wire userWire
+		if err := decodeProjection(raw, &wire); err != nil || wire.ID != id {
+			return usageAuditUserRecord{}, errInvalidPayload
+		}
+		return auditUserProjection(wire, t.APIKey)
 	})
 }

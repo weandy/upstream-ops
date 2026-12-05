@@ -114,9 +114,6 @@ func TestMailConcurrentSlotsAndReplay(t *testing.T) {
 	for i := 0; i < cap(ch); i++ {
 		p := f.p
 		p.RequestID = fmt.Sprint(i % 3)
-		if i%3 == 0 {
-			p.Mode = "test"
-		}
 		go func() { <-start; r, err := f.CreateMailBatch(f.ctx, p); ch <- result{p, r, err} }()
 	}
 	close(start)
@@ -224,9 +221,13 @@ func TestMailAddressChangeRecoveryAndCascade(t *testing.T) {
 	if _, err := f.SaveMailSMTP(f.ctx, k, 0, SiteOpsMailSMTP{}); err != nil {
 		t.Fatal(err)
 	}
-	test := f.p
-	test.Mode, test.Scope, test.RequestID = "test", k, "another"
-	if out, err := f.CreateMailBatch(f.ctx, test); !errors.Is(err, ErrMailActiveBatchExists) || out.ActiveBatchID != w.BatchID {
+	tpl, err := f.SaveMailTemplate(f.ctx, k, 0, SiteOpsMailTemplate{Name: "next-template"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := f.p
+	next.Scope, next.RequestID, next.TemplateID, next.TemplateRevision = k, "another", tpl.ID, tpl.Revision
+	if out, err := f.CreateMailBatch(f.ctx, next); !errors.Is(err, ErrMailActiveBatchExists) || out.ActiveBatchID != w.BatchID {
 		t.Fatal(out, err)
 	}
 	for _, tc := range []struct {
@@ -240,7 +241,7 @@ func TestMailAddressChangeRecoveryAndCascade(t *testing.T) {
 		}
 	}
 	f.checkItems(t, w.BatchID, "uncertain", "cancelled")
-	if _, err := f.CreateMailBatch(f.ctx, test); err != nil {
+	if _, err := f.CreateMailBatch(f.ctx, next); err != nil {
 		t.Fatal(err)
 	}
 	f.inst.BaseURL = oldURL
@@ -367,44 +368,54 @@ func TestMailPreparationLeaseAndDeadline(t *testing.T) {
 	}
 }
 
-func TestMailTestBatchRateLimit(t *testing.T) {
+func TestMailSettleLegacyTests(t *testing.T) {
 	f := newMailFixture(t)
 	p := f.p
 	p.Mode = "test"
-	r, err := f.CreateMailBatch(f.ctx, p)
-	if err != nil {
+	if _, err := f.CreateMailBatch(f.ctx, p); !errors.Is(err, errMailBatchMode) {
 		t.Fatal(err)
 	}
-	if _, err = f.CancelMailBatch(f.ctx, p.Scope, r.Batch.ID, p.Now); err != nil {
-		t.Fatal(err)
+	for i, tc := range []struct{ phase, status, batchStatus string }{
+		{"envelope", "cancelled", "cancelled"}, {"data", "uncertain", "failed"},
+	} {
+		batch := SiteOpsMailBatch{InstanceID: f.inst.ID, TargetBinding: p.Scope.TargetBinding,
+			ActiveSlot: &f.inst.ID, Mode: "test", RequestID: fmt.Sprint(i), Status: "running", Owner: "old-worker",
+			SnapshotJSON: "old snapshot", AudienceJSON: "old audience", LeaseUntil: &p.PrepareBy}
+		if err := f.db.Create(&batch).Error; err != nil {
+			t.Fatal(err)
+		}
+		cipher := "test item ciphertext"
+		item := SiteOpsMailItem{BatchID: batch.ID, InstanceID: f.inst.ID, Status: "sending", Phase: tc.phase, PayloadCipher: &cipher, ClaimToken: "old"}
+		if err := f.db.Create(&item).Error; err != nil {
+			t.Fatal(err)
+		}
+		if leased, err := f.LeaseMailBatch(f.ctx, "new-worker", p.Now, p.PrepareBy); err != nil || leased != nil {
+			t.Fatal(leased, err)
+		}
+		for _, at := range []time.Time{p.Now, p.Now.Add(time.Hour)} {
+			if err := f.SettleLegacyMailTests(f.ctx, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.checkItems(t, batch.ID, tc.status)
+		var settled SiteOpsMailBatch
+		if err := f.db.Take(&settled, batch.ID).Error; err != nil || settled.Status != tc.batchStatus || settled.ActiveSlot != nil || settled.Owner != "" ||
+			settled.LeaseUntil != nil || settled.FinishedAt == nil || !settled.FinishedAt.Equal(p.Now) || settled.SnapshotJSON != "" {
+			t.Fatal(settled, err)
+		}
 	}
-	if replay, err := f.CreateMailBatch(f.ctx, p); err != nil || !replay.IdempotentReplay {
-		t.Fatal(replay, err)
-	}
-	p.RequestID = "second"
-	p.Now = p.Now.Add(59 * time.Second)
-	if limited, err := f.CreateMailBatch(f.ctx, p); !errors.Is(err, ErrMailTestRateLimited) || limited.RetryAfterSeconds != 1 {
-		t.Fatal(limited, err)
-	}
-	p.Now = p.Now.Add(time.Second)
-	if _, err = f.CreateMailBatch(f.ctx, p); err != nil {
+	if _, err := f.CreateMailBatch(f.ctx, f.p); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestMailFinishPreparationZeroRecipientsAndListExcludesTest(t *testing.T) {
 	f := newMailFixture(t)
-	testParams := f.p
-	testParams.Mode = "test"
-	testParams.RequestID = "test-excluded"
-	tb, err := f.CreateMailBatch(f.ctx, testParams)
-	if err != nil {
+	tb := SiteOpsMailBatch{InstanceID: f.inst.ID, TargetBinding: f.p.Scope.TargetBinding, Mode: "test", Status: "cancelled", RequestID: "test-excluded"}
+	if err := f.db.Create(&tb).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.CancelMailBatch(f.ctx, testParams.Scope, tb.Batch.ID, testParams.Now); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := f.ListMailBatches(f.ctx, MailListParams{Scope: testParams.Scope, Limit: 20})
+	rows, err := f.ListMailBatches(f.ctx, MailListParams{Scope: f.p.Scope, Limit: 20})
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("expected test batch excluded from ListMailBatches, got %+v err=%v", rows, err)
 	}

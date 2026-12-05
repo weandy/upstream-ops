@@ -30,3 +30,23 @@ func TestSiteOpsMailRetentionConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestSiteOpsUsageAuditRetentionConfig(t *testing.T) {
+	for _, tc := range []struct {
+		yaml string
+		want int
+	}{
+		{"scheduler: {}", 90},
+		{"scheduler:\n  retention:\n    siteOpsUsageAuditDays: 0", 0},
+		{"scheduler:\n  retention:\n    siteOpsUsageAuditDays: 7", 7},
+	} {
+		path := filepath.Join(t.TempDir(), "settings.yaml")
+		if err := os.WriteFile(path, []byte(tc.yaml), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadFile(path)
+		if err != nil || cfg.Scheduler.Retention.SiteOpsUsageAuditDays != tc.want {
+			t.Fatal(tc, err)
+		}
+	}
+}

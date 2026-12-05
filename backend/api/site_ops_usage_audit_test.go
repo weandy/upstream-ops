@@ -7,9 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,10 +21,14 @@ import (
 	"gorm.io/gorm"
 )
 
-const usageAuditTestBody = `{"generation":1,"cred_gen":1,"page_size":20}`
+const usageAuditTestBody = `{"generation":1,"cred_gen":1,"window":{"from":"2026-11-24T00:00:00Z","to":"2026-11-24T01:00:00Z"}}`
 
 func usageAuditHTTP(id uint, body string) *http.Request {
-	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("http://localhost:8418/api/site-ops/instances/%d/analytics/usage-audit", id), strings.NewReader(body))
+	return usageAuditHTTPRoute(id, "/query", body)
+}
+
+func usageAuditHTTPRoute(id uint, suffix, body string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("http://localhost:8418/api/site-ops/instances/%d/analytics/usage-audit%s", id, suffix), strings.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:40100"
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", "http://localhost:3010")
@@ -154,7 +156,7 @@ func TestSiteOpsUsageAuditPanicBeforeAuthentication(t *testing.T) {
 	r := gin.New()
 	r.Use(usageAuditResponseGuard)
 	r.Use(func(*gin.Context) { panic("private panic details") })
-	r.POST("/api/site-ops/instances/:id/analytics/usage-audit", func(*gin.Context) {})
+	r.POST("/api/site-ops/instances/:id/analytics/usage-audit/query", func(*gin.Context) {})
 	out := auditRequest(t, r, usageAuditHTTP(1, usageAuditTestBody), 500, "SITE_OPS_INTERNAL_ERROR")
 	if out.Body.String() != `{"code":"SITE_OPS_INTERNAL_ERROR","error":"site-ops internal error"}` {
 		t.Fatal("unexpected panic response", out.Body.String())
@@ -163,253 +165,153 @@ func TestSiteOpsUsageAuditPanicBeforeAuthentication(t *testing.T) {
 
 func TestSiteOpsUsageAuditStrictInput(t *testing.T) {
 	r, _, _ := setupUsageAuditHTTP(t, config.SiteOpsConfig{})
-	for _, fields := range []string{
-		`"missing_field":true`,
-		`"api_key_id":1`,
-		`"user_id":9007199254740992`,
-		`"group_id":-1`,
-		`"billing_type":2`,
-		`"start_date":"2026-11-24"`,
-		`"start_date":"2026-11-24","end_date":"2026-12-01"`,
-		`"start_date":"2026-11-25","end_date":"2026-11-24"`,
-		`"start_date":"2026-11-1","end_date":"2026-11-2"`,
-		`"ua":"prefix","ua_exact":"exact"`,
-		`"ip":"1.2.3.256"`,
-		`"ip":"fe80::1%eth0"`,
-		`"ip":"fe80::1%eth0/64"`,
-		`"ip":"192.0.2.0/33"`,
-		`"client_family":"unknown"`,
-		`"page":0`,
-		`"page":51`,
-		`"page_size":201`,
-		`"scan_pages":6`,
-		`"limit":19`,
+	for _, extra := range []string{
+		`"unknown":true`, `"page":0`, `"page_size":201`, `"filters":{"user_ids":[10000000000000000000]}`,
+		`"filters":{"group_id":-1}`, `"filters":{"billing_type":2}`, `"filters":{"ip":"1.2.3.256"}`,
+		`"filters":{"ip":"fe80::1%eth0"}`, `"filters":{"ip":"192.0.2.0/33"}`, `"filters":{"client_family":"unknown"}`,
+		`"filters":{"user_ids":[1.0]}`, `"filters":{"user_ids":["1e2"]}`,
 	} {
-		t.Run(fields, func(t *testing.T) {
-			auditRequest(t, r, usageAuditHTTP(1, `{"generation":1,"cred_gen":1,`+fields+`}`), 400, "SITE_OPS_INVALID_INPUT")
-		})
+		body := strings.TrimSuffix(usageAuditTestBody, "}") + "," + extra + "}"
+		auditRequest(t, r, usageAuditHTTP(1, body), 400, "SITE_OPS_INVALID_INPUT")
 	}
-	for _, body := range []string{"null", "{}", usageAuditTestBody + " {}", usageAuditTestBody + " trailing", strings.Repeat(" ", 16<<10) + usageAuditTestBody} {
+	for _, body := range []string{"null", "{}", usageAuditTestBody + " {}", usageAuditTestBody + " trailing", strings.Repeat(" ", 64<<10) + usageAuditTestBody} {
 		auditRequest(t, r, usageAuditHTTP(1, body), 400, "SITE_OPS_INVALID_INPUT")
 	}
 	req := usageAuditHTTP(1, usageAuditTestBody)
 	req.URL.RawQuery = "ip=192.0.2.1"
 	auditRequest(t, r, req, 400, "SITE_OPS_INVALID_INPUT")
-}
-
-func writeUsageAuditPage(w http.ResponseWriter, n, page int) {
-	items := make([]map[string]any, n)
-	for i := range items {
-		items[i] = map[string]any{
-			"id": (page-1)*20 + i + 1, "created_at": "2026-11-24T01:00:00Z",
-			"user_id": 1, "api_key_id": 3, "user_agent": "Codex_CLI/0.9", "ip_address": "192.0.2.1",
-		}
+	for _, route := range []string{"", "/sync/status", "/sync/ensure", "/users/search", "/query", "/breakdown"} {
+		req := usageAuditHTTPRoute(1, route, usageAuditTestBody)
+		req.RemoteAddr = "192.0.2.1:40500"
+		auditRequest(t, r, req, 403, "SITE_OPS_AUTH_REQUIRED")
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
-		"items": items, "pages": 2, "total": 21, "page": page, "page_size": 20,
-	}})
+	auditRequest(t, r, usageAuditHTTPRoute(1, "", usageAuditTestBody), 410, "SITE_OPS_USAGE_AUDIT_MOVED")
 }
 
-func TestSiteOpsUsageAuditPageFailures(t *testing.T) {
-	for _, tc := range []struct {
-		name, code, reason         string
-		page, upstream, httpStatus int
-	}{
-		{"first 429", "SITE_OPS_RATE_LIMITED", "", 1, 429, 429},
-		{"second 429", "", "rate_limited", 2, 429, 200},
-		{"first timeout", "SITE_OPS_UPSTREAM_TIMEOUT", "", 1, 0, 504},
-		{"second timeout", "", "timeout", 2, 0, 200},
-		{"second 403", "SITE_OPS_FORBIDDEN", "", 2, 403, 403},
-		{"second 401", "SITE_OPS_UNAUTHORIZED", "", 2, 401, 502},
-		{"invalid second response", "SITE_OPS_UPSTREAM_ERROR", "", 2, 200, 502},
-		{"missing route", "SITE_OPS_UNSUPPORTED_ROUTE", "", 1, 404, 501},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var outbound atomic.Int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				outbound.Add(1)
-				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-				if page != tc.page {
-					writeUsageAuditPage(w, 20, page)
-					return
-				}
-				switch tc.upstream {
-				case 0:
-					<-r.Context().Done()
-				case 200:
-					fmt.Fprint(w, `{"code":0,"data":{"items":[{}]}}`)
-				default:
-					w.Header().Set("Retry-After", "8")
-					w.WriteHeader(tc.upstream)
-				}
-			}))
-			defer upstream.Close()
-			r, svc, db := setupUsageAuditHTTP(t, config.SiteOpsConfig{RequestTimeoutSeconds: 1})
-			inst := createUsageAuditHTTPInstance(t, svc, upstream)
-			rec := auditRequest(t, r, usageAuditHTTP(inst.ID, usageAuditTestBody), tc.httpStatus, tc.code)
-			if outbound.Load() != int32(tc.page) {
-				t.Fatalf("expected %d outbound calls, got %d", tc.page, outbound.Load())
-			}
-			if tc.reason != "" {
-				var result struct{ Data siteops.UsageAuditResponse }
-				if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-					t.Fatal(err)
-				}
-				data := result.Data
-				if data.StopReason != tc.reason || !data.HasMore || !data.ScanTruncated || data.RecordsTruncated ||
-					data.NextPage == nil || *data.NextPage != 2 || data.ScannedPages != 1 || len(data.Records) != 20 ||
-					(data.BackoffUntil != nil) != (tc.upstream == 429) {
-					t.Fatalf("invalid partial scan: %+v", data)
-				}
-			}
-			if tc.upstream == 429 {
-				var row storage.SiteOpsInstance
-				if err := db.First(&row, inst.ID).Error; err != nil || row.BackoffUntil == nil || !row.BackoffUntil.After(time.Now()) {
-					t.Fatalf("did not persist shared backoff: %v, %v", row.BackoffUntil, err)
-				}
-				auditRequest(t, r, usageAuditHTTP(inst.ID, usageAuditTestBody), 429, "SITE_OPS_RATE_LIMITED")
-				if outbound.Load() != int32(tc.page) {
-					t.Fatal("scan ignored shared backoff")
-				}
-			}
-			var count int64
-			if err := db.Model(&storage.SiteOpsAnalyticsSnapshot{}).Count(&count).Error; err != nil || count != 0 {
-				t.Fatalf("audit wrote analytics snapshots: %d, %v", count, err)
-			}
-		})
-	}
-}
-
-func TestSiteOpsUsageAuditSameInstanceSlot(t *testing.T) {
-	for _, blocked := range []bool{false, true} {
-		t.Run(fmt.Sprintf("busy=%t", blocked), func(t *testing.T) {
-			entered := make(chan struct{})
-			release := make(chan struct{})
-			var calls atomic.Int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if calls.Add(1) == 1 {
-					close(entered)
-					select {
-					case <-release:
-					case <-r.Context().Done():
-						return
-					}
-				}
-				writeUsageAuditPage(w, 1, 1)
-			}))
-			defer upstream.Close()
-			r, svc, _ := setupUsageAuditHTTP(t, config.SiteOpsConfig{})
-			inst := createUsageAuditHTTPInstance(t, svc, upstream)
-			first := httptest.NewRecorder()
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				r.ServeHTTP(first, usageAuditHTTP(inst.ID, usageAuditTestBody))
-			}()
-			select {
-			case <-entered:
-			case <-time.After(2 * time.Second):
-				t.Fatal("first scan did not start")
-			}
-			second := httptest.NewRecorder()
-			secondDone := make(chan struct{})
-			go func() {
-				defer close(secondDone)
-				r.ServeHTTP(second, usageAuditHTTP(inst.ID, usageAuditTestBody))
-			}()
-			if blocked {
-				select {
-				case <-secondDone:
-				case <-time.After(3 * time.Second):
-					t.Fatal("audit slot did not time out")
-				}
-				if second.Code != 429 || second.Header().Get("Retry-After") != "1" ||
-					!strings.Contains(second.Body.String(), "SITE_OPS_USAGE_AUDIT_BUSY") || calls.Load() != 1 {
-					t.Errorf("expected busy without another upstream request: %d, %s", second.Code, second.Body)
-				}
-			} else {
-				select {
-				case <-secondDone:
-					t.Error("second scan skipped the wait")
-				case <-time.After(75 * time.Millisecond):
-				}
-			}
-			close(release)
-			for _, finished := range []chan struct{}{done, secondDone} {
-				select {
-				case <-finished:
-				case <-time.After(2 * time.Second):
-					t.Fatal("scan did not resume")
-				}
-			}
-			if first.Code != 200 || (!blocked && (second.Code != 200 || calls.Load() != 2)) {
-				t.Fatalf("expected wake with completed result: %d, %d, %d calls", first.Code, second.Code, calls.Load())
-			}
-		})
-	}
-}
-
-func TestSiteOpsUsageAuditCancelsInFlightOnPolicyChange(t *testing.T) {
-	secondPage := make(chan struct{})
-	pageCanceled := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("page") == "1" {
-			writeUsageAuditPage(w, 20, 1)
-			return
-		}
-		close(secondPage)
-		<-r.Context().Done()
-		close(pageCanceled)
+func TestSiteOpsUsageAuditCachedRoutes(t *testing.T) {
+	r, svc, db := setupUsageAuditHTTP(t, config.SiteOpsConfig{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		t.Error("local query performed outbound I/O")
+		w.WriteHeader(http.StatusInternalServerError)
 	}))
-	defer server.Close()
-	r, svc, _ := setupUsageAuditHTTP(t, config.SiteOpsConfig{})
-	inst := createUsageAuditHTTPInstance(t, svc, server)
-	rec := httptest.NewRecorder()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		r.ServeHTTP(rec, usageAuditHTTP(inst.ID, usageAuditTestBody))
-	}()
-	select {
-	case <-secondPage:
-	case <-time.After(3 * time.Second):
-		t.Fatal("second page was not requested")
-	}
-	svc.ApplyRuntimeConfig(false, svc.CurrentConfig(), config.ProxyConfig{}, config.UpstreamConfig{})
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("scan did not stop")
-	}
-	select {
-	case <-pageCanceled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("upstream did not receive cancellation")
-	}
-	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "SITE_OPS_GENERATION_MISMATCH") ||
-		strings.Contains(rec.Body.String(), "\"data\"") {
-		t.Fatalf("expected stale page to be discarded: %d %s", rec.Code, rec.Body)
-	}
-}
-
-func TestSiteOpsUsageAuditRoundBudgetPreservesCompletePage(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("page") == "1" {
-			writeUsageAuditPage(w, 20, 1)
-			return
+	defer upstream.Close()
+	inst := createUsageAuditHTTPInstance(t, svc, upstream)
+	scope := siteops.UsageAuditEpoch{Generation: inst.Generation, CredGen: inst.CredGen}
+	utc := time.Now().UTC()
+	day := utc.In(time.FixedZone("Shanghai", 8*60*60)).Format(time.DateOnly)
+	window := siteops.UsageAuditWindow{From: utc.Add(-time.Hour), To: utc}
+	req := siteops.UsageAuditStatusRequest{UsageAuditEpoch: scope, Window: window}
+	request := func(route string, body any, status int, code string) []byte {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
 		}
-		<-r.Context().Done()
-	}))
-	defer server.Close()
-	r, svc, _ := setupUsageAuditHTTP(t, config.SiteOpsConfig{BatchTimeoutSeconds: 1})
-	inst := createUsageAuditHTTPInstance(t, svc, server)
-	rec := auditRequest(t, r, usageAuditHTTP(inst.ID, usageAuditTestBody), 200, "")
-	var result struct{ Data siteops.UsageAuditResponse }
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		res := auditRequest(t, r, usageAuditHTTPRoute(inst.ID, route, string(raw)), status, code)
+		return res.Body.Bytes()
+	}
+	request("/sync/ensure", siteops.UsageAuditEnsureRequest{UsageAuditStatusRequest: req}, 202, "")
+	store := storage.NewSiteOpsStore(db)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	lease, err := store.LeaseUsageAudit(ctx, inst.ID, "fixture", now, now.Add(time.Minute))
+	if err != nil || lease == nil {
+		t.Fatal(lease, err)
+	}
+	const rawUA = "  Tool; multi (unicode 中) / v1  "
+	const rawIP = "  2001:0DB8::A  "
+	const user = int64(9007199254740993)
+	taken := now.Add(-time.Minute)
+	// Make the covered window stay within one Shanghai day, independent of the wall clock.
+	window.From = taken.Add(-time.Second)
+	window.To = taken.Add(time.Second)
+	req.Window = window
+	day = taken.In(time.FixedZone("Shanghai", 8*60*60)).Format(time.DateOnly)
+	err = store.CommitUsageAudit(ctx, *lease, storage.UsageAuditCommit{Now: now, Status: storage.AuditIdle, Next: now.Add(time.Minute),
+		Day:   &storage.SiteOpsUsageAuditDay{SourceDate: day, Phase: storage.AuditDayVerified, CoveredFromNS: window.From.UnixNano(), CoveredToNS: window.To.UnixNano(), VerifiedAt: &now},
+		Logs:  []storage.SiteOpsUsageAuditLog{{UpstreamLogID: user + 1, UserID: user, CreatedAtNS: taken.UnixNano(), UARaw: []byte(rawUA), IPRaw: []byte(rawIP), IPFamily: 6, IPKey: "20010db800000000000000000000000a", UAHash: []byte("digest"), ClientFamily: "other"}},
+		Users: []storage.SiteOpsUsageAuditUser{{UserID: user, Email: []byte(" Person@EXAMPLE.COM "), EmailFold: []byte(" person@example.com "), State: storage.AuditUserActive}},
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Data.StopReason != "timeout" || result.Data.ScannedRecords != 20 || result.Data.NextPage == nil ||
-		*result.Data.NextPage != 2 || !result.Data.HasMore {
-		t.Fatalf("whole-round timeout lost the complete page: %+v", result.Data)
+	request("/sync/ensure", siteops.UsageAuditEnsureRequest{UsageAuditStatusRequest: req}, 200, "")
+	request("/sync/ensure", siteops.UsageAuditEnsureRequest{UsageAuditStatusRequest: req, Recheck: true}, 202, "")
+	query := siteops.UsageAuditQueryRequest{UsageAuditStatusRequest: req}
+	raw := request("/query", query, 200, "")
+	for _, part := range []string{
+		`"id":"9007199254740994"`, `"user_id":"9007199254740993"`, `"ua_raw":"` + rawUA + `"`, `"ip_raw":"` + rawIP + `"`,
+		`"data_revision":"1"`, `"complete":true`, `"email":" Person@EXAMPLE.COM "`,
+	} {
+		if !strings.Contains(string(raw), part) {
+			t.Fatalf("missing %s in %s", part, raw)
+		}
+	}
+	var envelope struct{ Data struct{ Snapshot string } }
+	if err := json.Unmarshal(raw, &envelope); err != nil || envelope.Data.Snapshot == "" {
+		t.Fatal(err)
+	}
+	request("/breakdown", siteops.UsageAuditBreakdownRequest{UsageAuditEpoch: scope, Snapshot: envelope.Data.Snapshot, Dimension: "user"}, 200, "")
+	query.Snapshot = envelope.Data.Snapshot
+	query.Filters.Model = "changed"
+	request("/query", query, 409, "SITE_OPS_USAGE_AUDIT_SNAPSHOT_EXPIRED")
+	auditRequest(t, r, usageAuditHTTPRoute(inst.ID, "/users/search", `{"generation":1,"cred_gen":1,"user_ids":[9007199254740993,"9007199254740993"]}`), 200, "")
+}
+
+func TestSiteOpsUsageAuditInitialSyncRunsInBackground(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Hour)
+	date := at.In(time.FixedZone("Shanghai", 8*60*60)).Format(time.DateOnly)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/api/v1/admin/usage":
+			q := req.URL.Query()
+			items := []siteops.UsageAuditRecord{}
+			if q.Get("start_date") == date && q.Get("end_date") == date && q.Get("page") == "1" {
+				items = append(items, siteops.UsageAuditRecord{ID: 101, UserID: 7, CreatedAt: at, UserAgent: "  Agent/5.0  ", IPAddress: "192.0.2.17"})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "total": len(items)})
+		case "/api/v1/admin/users":
+			fmt.Fprint(w, `{"items":[{"id":7,"email":"  Name@Example.COM  ","status":"active"}],"has_more":false}`)
+		case "/api/v1/admin/users/7":
+			fmt.Fprint(w, `{"id":7,"email":"  Name@Example.COM  ","status":"active"}`)
+		default:
+			fmt.Fprint(w, "{}")
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	r, svc, _ := setupUsageAuditHTTP(t, config.SiteOpsConfig{PerInstanceMaxConcurrency: 1})
+	if err := svc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	inst := createUsageAuditHTTPInstance(t, svc, upstream)
+	statusIn := siteops.UsageAuditStatusRequest{UsageAuditEpoch: siteops.UsageAuditEpoch{Generation: inst.Generation, CredGen: inst.CredGen},
+		Window: siteops.UsageAuditWindow{From: at.Add(-time.Second), To: at.Add(time.Second)}}
+	statusBody, err := json.Marshal(statusIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		res := auditRequest(t, r, usageAuditHTTPRoute(inst.ID, "/sync/status", string(statusBody)), 200, "")
+		var out struct{ Data siteops.UsageAuditStatus }
+		if err = json.Unmarshal(res.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Data.Complete && out.Data.Directory.State == "ready" {
+			break
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal("background ingestion did not complete", out.Data)
+		}
+	}
+	res := auditRequest(t, r, usageAuditHTTP(inst.ID, string(statusBody)), 200, "")
+	for _, want := range []string{`"id":"101"`, `"ua_raw":"  Agent/5.0  "`, `"email":"  Name@Example.COM  "`} {
+		if !strings.Contains(res.Body.String(), want) {
+			t.Fatal(res.Body.String())
+		}
 	}
 }

@@ -24,19 +24,28 @@ type smtpSender struct {
 func NewMailSMTPSender(g SMTPOutboundValidator) MailSMTPSender { return &smtpSender{guard: g} }
 
 type smtpSession struct {
-	client *smtp.Client
-	conn   net.Conn
-	once   sync.Once
+	client     *smtp.Client
+	conn       net.Conn
+	once       sync.Once
+	release    func()
+	directTest bool
 }
 
 func (s *smtpSession) Close() error {
 	var err error
-	s.once.Do(func() { err = s.conn.Close(); <-smtpConnectionSlots })
+	s.once.Do(func() {
+		err = s.conn.Close()
+		if s.release != nil {
+			s.release()
+		}
+	})
 	return err
 }
 
 func smtpFailure(stage MailSMTPStage, err error) *MailSMTPFailure {
 	f := &MailSMTPFailure{Stage: stage, Code: ErrCodeMailSMTPUnavailable}
+	var networkError net.Error
+	f.Timeout = errors.Is(err, context.DeadlineExceeded) || errors.As(err, &networkError) && networkError.Timeout()
 	var reply *textproto.Error
 	if errors.As(err, &reply) && reply.Code >= 400 && reply.Code < 600 {
 		f.SMTPCode = reply.Code
@@ -124,23 +133,33 @@ func (s *smtpSender) Connect(ctx context.Context, cfg MailSMTPConnectionConfig) 
 	if cfg.TLSMode != MailTLSModeImplicit && cfg.TLSMode != MailTLSModeStarttls {
 		return nil, smtpFailure(MailSMTPStageConfig, ErrMailSMTPConfigBlocked)
 	}
-	ctx, cancel := context.WithTimeout(ctx, MailDialTimeout)
-	defer cancel()
-	select {
-	case smtpConnectionSlots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, smtpFailure(MailSMTPStageDial, ctx.Err())
+	dialCtx, cancelDial := context.WithTimeout(ctx, MailDialTimeout)
+	defer cancelDial()
+	var release func()
+	if !cfg.directTest {
+		select {
+		case smtpConnectionSlots <- struct{}{}:
+			release = func() { <-smtpConnectionSlots }
+		case <-dialCtx.Done():
+			return nil, smtpFailure(MailSMTPStageDial, dialCtx.Err())
+		}
+		ctx = dialCtx
 	}
-	conn, err := s.guard.DialSMTPContext(ctx, cfg.Host, cfg.Port)
+	conn, err := s.guard.DialSMTPContext(dialCtx, cfg.Host, cfg.Port)
 	if err != nil {
-		<-smtpConnectionSlots
+		if release != nil {
+			release()
+		}
+		if dialCtx.Err() != nil {
+			return nil, smtpFailure(MailSMTPStageDial, dialCtx.Err())
+		}
 		stage := MailSMTPStageDial
 		if errors.Is(err, ErrMailSMTPConfigBlocked) {
 			stage = MailSMTPStageGuard
 		}
 		return nil, smtpFailure(stage, err)
 	}
-	session := &smtpSession{conn: conn}
+	session := &smtpSession{conn: conn, release: release, directTest: cfg.directTest}
 	good := false
 	defer func() {
 		if !good {
@@ -204,11 +223,15 @@ func (s *smtpSession) bound(ctx context.Context) (func(), error) {
 	return func() { stop() }, nil
 }
 func (s *smtpSession) Envelope(ctx context.Context, from, to string) error {
-	from, err := NormalizeBareEmail(from)
+	validate := NormalizeBareEmail
+	if s.directTest {
+		validate = validateSMTPMailbox
+	}
+	from, err := validate(from)
 	if err != nil {
 		return smtpFailure(MailSMTPStageConfig, err)
 	}
-	to, err = NormalizeBareEmail(to)
+	to, err = validate(to)
 	if err != nil {
 		return smtpFailure(MailSMTPStageConfig, err)
 	}

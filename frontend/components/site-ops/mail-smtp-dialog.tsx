@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
   AlertTriangle,
-  ArrowUpRight,
   CheckCircle2,
   Copy,
   Eye,
@@ -28,15 +27,16 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { copyScope, mailErrorDetails, useMailAction, useMailRead, type MailContext } from "@/lib/site-ops-mail-api"
-import { activeMailBatch, confirmMailDiscard, leaveMailDraft, mailRequestId } from "@/lib/site-ops-mail-state"
+import { confirmMailDiscard, leaveMailDraft, mailRequestId } from "@/lib/site-ops-mail-state"
 import type {
   ErrorCode,
-  MailBatchStatus,
   MailCopySource,
   MailSMTPStage,
   MailSMTPView,
   MailTLSMode,
+  MailTestDraft,
   MailTestResult,
+  MailTestStatus,
   SaveMailSMTPInput,
 } from "@/lib/site-ops-mail-types"
 
@@ -85,23 +85,20 @@ const stageLabels: Record<MailSMTPStage, string> = {
   data_commit: "投递确认",
 }
 
-const batchStatusLabels: Record<MailBatchStatus, string> = {
-  preparing: "准备中",
-  queued: "排队中",
-  running: "发送中",
-  cancelling: "取消中",
-  cancelled: "已取消",
-  completed: "已接收",
-  completed_with_errors: "部分异常",
-  failed: "发送失败",
+const testStatusLabels: Record<MailTestStatus, string> = {
+  accepted: "服务商已接收",
+  failed: "测试发送失败",
+  uncertain: "投递结果未知",
 }
 
 const testErrorHints: Partial<Record<ErrorCode, string>> = {
   MAIL_SMTP_CONFIG_BLOCKED: "认证、TLS 证书或出站策略被拦截，请核对主机、端口、用户名与 API Key。",
-  MAIL_SMTP_REJECTED: "发信服务商拒收，请检查 From 域名是否已在 Resend Domains 完成 DNS 验证，或收件地址是否有效。",
-  MAIL_SMTP_UNAVAILABLE: "暂时无法连接到发信服务器，请检查网络或稍后重试。",
-  MAIL_DELIVERY_UNCERTAIN: "正文提交阶段连接中断，结果未知，请前往发送批次核实。",
-  MAIL_TEST_RATE_LIMITED: "每站点每分钟仅允许发起一次测试发信，请稍后再试。",
+  MAIL_SMTP_CREDENTIALS_REQUIRED: "发信主机、端口、加密方式或用户名已变化，请重新填写完整的认证凭据。",
+  MAIL_SMTP_REJECTED: "发信服务商拒收，请检查 From 域名是否已在服务商完成验证，或测试收件邮箱是否有效。",
+  MAIL_SMTP_UNAVAILABLE: "暂时无法连接到发信服务器，请检查网络、端口或稍后重试。",
+  MAIL_DELIVERY_UNCERTAIN: "正文提交阶段连接中断，无法确认服务商是否入队，请检查目标邮箱是否收到测试信。",
+  MAIL_SMTP_TEST_TIMEOUT: "本次测试超过 20 秒超时，请检查发信服务器连通性或 TLS / 端口设置。",
+  MAIL_SMTP_TEST_CANCELLED: "本次测试已被取消。",
 }
 
 function isResendHost(host: string) {
@@ -113,7 +110,6 @@ type Props = MailContext & {
   onClose: () => void
   onChanged: () => void
   onDirty: (dirty: boolean) => void
-  onOpenBatch?: (batchId: number) => void
 }
 
 export function MailSMTPDialog(props: Props) {
@@ -205,8 +201,6 @@ function SMTPForm({
   sources,
   onChanged,
   onDirty,
-  onClose,
-  onOpenBatch,
 }: Props & {
   initial: MailSMTPView
   guard: { current: () => boolean }
@@ -218,11 +212,11 @@ function SMTPForm({
   const [password, setPassword] = useState("")
   const [showPassword, setShowPassword] = useState(false)
   const [from, setFrom] = useState("")
+  const [recipientEmail, setRecipientEmail] = useState("")
   const [sourceId, setSourceId] = useState(0)
   const [savedNotice, setSavedNotice] = useState("")
-  const [testResult, setTestResult] = useState<MailTestResult | null>(null)
+  const [testRun, setTestRun] = useState<{ result: MailTestResult; targetLabel: string; usedDraft: boolean } | null>(null)
   const action = useMailAction()
-  const requestId = useRef("")
 
   const resendMode = isResendHost(form.host)
   const auth = form.auth_mode !== "none"
@@ -233,12 +227,27 @@ function SMTPForm({
     !!password ||
     !!from
 
-  const passwordRequired =
+  const serverBindingChanged =
+    saved.revision === 0 ||
+    form.host.trim().toLowerCase() !== saved.host.trim().toLowerCase() ||
+    form.port !== saved.port ||
+    form.tls_mode !== saved.tls_mode ||
+    form.auth_mode !== saved.auth_mode
+  const passwordRequired = auth && (!saved.has_password || serverBindingChanged || !!username.trim())
+  const needsFreshCredsForTest =
     auth &&
-    (!saved.has_password ||
-      !!username.trim() ||
-      form.host.trim().toLowerCase() !== saved.host.toLowerCase() ||
-      form.port !== saved.port)
+    (saved.revision === 0
+      ? !username.trim() || !password
+      : serverBindingChanged && (!username.trim() || !password))
+  const hasFromForTest = saved.revision > 0 || !!from.trim()
+  const canRunTest =
+    !action.busy &&
+    !!form.host.trim() &&
+    form.port >= 1 &&
+    form.port <= 65535 &&
+    hasFromForTest &&
+    !needsFreshCredsForTest
+
   const source = sources.find((item) => item.instance_id === sourceId)
   const copyableSources = sources.filter((item) => item.smtp_revision > 0)
 
@@ -257,7 +266,6 @@ function SMTPForm({
     setUsername("")
     setPassword("")
     setFrom("")
-    requestId.current = ""
     setSavedNotice(message)
     onChanged()
   }
@@ -312,14 +320,39 @@ function SMTPForm({
   }
 
   function runTest() {
-    requestId.current ||= mailRequestId()
+    if (!canRunTest) return
     setSavedNotice("")
+    const useDraft = effectiveDirty || saved.revision === 0
+    const customRecipient = recipientEmail.trim()
+    const targetLabel = customRecipient || from.trim() || saved.from_masked || "当前发件邮箱"
+    const draft: MailTestDraft | undefined = useDraft
+      ? {
+          host: form.host.trim(),
+          port: form.port,
+          tls_mode: form.tls_mode,
+          auth_mode: form.auth_mode,
+          username: auth ? username.trim() || undefined : undefined,
+          password: auth && password ? password : undefined,
+          from_email: from.trim() || undefined,
+          from_name: form.from_name,
+          reply_to: form.reply_to,
+        }
+      : undefined
+
     void action.run(
-      (signal) => api.testSMTP({ ...scope, expected_revision: saved.revision, request_id: requestId.current }, signal),
+      (signal) =>
+        api.testSMTP(
+          {
+            ...scope,
+            expected_revision: saved.revision,
+            request_id: mailRequestId(),
+            recipient_email: customRecipient || undefined,
+            draft,
+          },
+          signal,
+        ),
       (result) => {
-        requestId.current = ""
-        setTestResult(result)
-        onChanged()
+        setTestRun({ result, targetLabel, usedDraft: useDraft })
       },
     )
   }
@@ -699,27 +732,48 @@ function SMTPForm({
           </div>
         </section>
 
-        {/* 动作与测试栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-muted/25 px-4 py-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" type="submit" disabled={action.busy}>
-              {action.busy ? <Loader2 className="size-3.5 animate-spin" /> : <CheckCircle2 className="size-3.5" />}
-              保存通道配置
-            </Button>
+        {/* 动作与直连测试栏 */}
+        <div className="space-y-3 rounded-xl border bg-muted/25 p-4">
+          <div className="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end">
+            <label className="grid gap-1.5">
+              <span className="text-xs font-medium text-foreground">
+                测试收件邮箱 <span className="font-normal text-muted-foreground">（可选，支持任意可收信邮箱）</span>
+              </span>
+              <Input
+                type="email"
+                autoComplete="off"
+                className="font-mono text-xs"
+                placeholder={`留空默认发往当前发件邮箱（${from.trim() || saved.from_masked || "From"}）`}
+                value={recipientEmail}
+                onChange={(e) => setRecipientEmail(e.target.value)}
+              />
+            </label>
             <Button
               size="sm"
               variant="outline"
               type="button"
-              disabled={effectiveDirty || !saved.revision || action.busy}
+              className="h-9 bg-background"
+              disabled={!canRunTest}
               onClick={runTest}
             >
-              <Send className="size-3.5" />
-              测试发信至 {saved.from_masked || "已保存 From"}
+              {action.busy ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
+              {effectiveDirty || saved.revision === 0 ? "测试当前草稿" : "发送测试邮件"}
             </Button>
           </div>
-          <span className="text-[11px] text-muted-foreground">
-            {effectiveDirty ? "有未保存修改，保存后可测试发信" : "每分钟限测 1 次"}
-          </span>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+            <Button size="sm" type="submit" disabled={action.busy}>
+              {action.busy ? <Loader2 className="size-3.5 animate-spin" /> : <CheckCircle2 className="size-3.5" />}
+              保存通道配置
+            </Button>
+            <span className="text-[11px] text-muted-foreground">
+              {needsFreshCredsForTest
+                ? "首次配置或修改服务器/端口/加密后，请填写用户名与密码再测试"
+                : !hasFromForTest
+                  ? "请先填写发件邮箱（From）再发起测试"
+                  : "支持未保存直接测试、随时连续测试，且不影响正在进行的群发批次"}
+            </span>
+          </div>
         </div>
       </form>
 
@@ -738,63 +792,69 @@ function SMTPForm({
         </div>
       )}
 
-      {testResult && (
+      {testRun && (
         <div
           role="status"
           className={`space-y-2 rounded-xl border px-4 py-3 text-xs ${
-            testResult.status === "completed"
+            testRun.result.status === "accepted"
               ? "border-emerald-500/35 bg-emerald-500/[0.07]"
-              : activeMailBatch(testResult.status)
-                ? "border-sky-500/35 bg-sky-500/[0.07]"
+              : testRun.result.status === "uncertain"
+                ? "border-amber-500/40 bg-amber-500/[0.07]"
                 : "border-destructive/40 bg-destructive/5"
           }`}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-semibold">测试批次 #{testResult.batch_id}</span>
+              <span className="font-semibold">直连 SMTP 测试结果</span>
               <Badge
                 variant="outline"
                 className={
-                  testResult.status === "completed"
+                  testRun.result.status === "accepted"
                     ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                    : activeMailBatch(testResult.status)
-                      ? "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                    : testRun.result.status === "uncertain"
+                      ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
                       : "border-destructive/40 bg-destructive/10 text-destructive"
                 }
               >
-                {batchStatusLabels[testResult.status]}
+                {testStatusLabels[testRun.result.status]}
               </Badge>
-              <span className="font-mono text-muted-foreground">{testResult.from_masked}</span>
+              {testRun.usedDraft && (
+                <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
+                  未保存草稿
+                </Badge>
+              )}
             </div>
-            {onOpenBatch && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-7 gap-1 px-2.5 text-xs"
-                onClick={() => {
-                  onClose()
-                  onOpenBatch(testResult.batch_id)
-                }}
-              >
-                查看批次进度
-                <ArrowUpRight className="size-3" />
-              </Button>
-            )}
+            <span className="font-mono text-muted-foreground">
+              {testRun.result.recipient_source === "custom" ? "自填收件人：" : "发件邮箱："}
+              {testRun.targetLabel}
+            </span>
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground tabular-nums">
-            <span>阶段：{stageLabels[testResult.smtp_stage]}</span>
-            {testResult.smtp_code > 0 && <span>SMTP 响应码：<code className="font-mono font-medium text-foreground">{testResult.smtp_code}</code></span>}
-            {testResult.error_code && <span>错误码：<code className="font-mono text-destructive">{testResult.error_code}</code></span>}
+            <span>阶段：{stageLabels[testRun.result.smtp_stage]}</span>
+            {testRun.result.smtp_code > 0 && (
+              <span>
+                SMTP 响应码：<code className="font-mono font-medium text-foreground">{testRun.result.smtp_code}</code>
+              </span>
+            )}
+            {testRun.result.error_code && (
+              <span>
+                错误码：<code className="font-mono text-destructive">{testRun.result.error_code}</code>
+              </span>
+            )}
           </div>
-          {testResult.status === "completed" && (
-            <p className="text-muted-foreground">服务商已接受该测试信（SMTP 250），请前往目标邮箱查收验证送达。</p>
+          {testRun.result.status === "accepted" && (
+            <p className="text-muted-foreground">
+              服务商已接收该测试邮件（SMTP 250），请前往目标邮箱查收验证送达。
+              {testRun.usedDraft ? " 当前表单草稿未自动保存，确认无误后请点击「保存通道配置」。" : ""}
+            </p>
           )}
-          {activeMailBatch(testResult.status) && (
-            <p className="text-muted-foreground">测试任务仍在后台投递中，可点击右上角「查看批次进度」跟踪最终状态。</p>
+          {testRun.result.status === "uncertain" && (
+            <p className="text-amber-700 dark:text-amber-300">
+              正文提交阶段连接中断，无法确认服务商是否已入队，请检查目标邮箱是否收到测试信。
+            </p>
           )}
-          {testResult.error_code && testErrorHints[testResult.error_code] && (
-            <p className="text-destructive">{testErrorHints[testResult.error_code]}</p>
+          {testRun.result.error_code && testErrorHints[testRun.result.error_code] && (
+            <p className="text-destructive">{testErrorHints[testRun.result.error_code]}</p>
           )}
         </div>
       )}
