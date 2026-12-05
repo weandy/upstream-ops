@@ -311,7 +311,7 @@ func (s *Service) collectUsageAudit(ctx context.Context, client UsageAuditClient
 	if err != nil {
 		return out, meta, err
 	}
-	day, scanFrom, scanTo, force := pickUsageAuditDay(days, from, now, lease.InstanceID)
+	day, scanFrom, scanTo, force := pickUsageAuditDay(days, from, now, lease.InstanceID, lease.DesiredToNS)
 	if day != nil && lease.FenceToken%3 != 0 {
 		return syncUsageAuditDay(ctx, client, target, out, *day, scanFrom, scanTo, now, force)
 	}
@@ -338,7 +338,7 @@ func (s *Service) collectUsageAudit(ctx context.Context, client UsageAuditClient
 	return out, meta, nil
 }
 
-func pickUsageAuditDay(days []storage.SiteOpsUsageAuditDay, from, now time.Time, id uint) (*storage.SiteOpsUsageAuditDay, time.Time, time.Time, bool) {
+func pickUsageAuditDay(days []storage.SiteOpsUsageAuditDay, from, now time.Time, id uint, desiredToNS int64) (*storage.SiteOpsUsageAuditDay, time.Time, time.Time, bool) {
 	byDate := make(map[string]storage.SiteOpsUsageAuditDay, len(days))
 	for _, day := range days {
 		byDate[day.SourceDate] = day
@@ -364,9 +364,11 @@ func pickUsageAuditDay(days []storage.SiteOpsUsageAuditDay, from, now time.Time,
 		forced := day.RecheckRequestedAt != nil && (day.ScanStartedAt == nil || day.ScanStartedAt.Before(*day.RecheckRequestedAt))
 		missing := day.VerifiedAt == nil || day.CoveredFromNS > lo.UnixNano() || (!start.Equal(today) && day.CoveredToNS < hi.UnixNano())
 		dueToday := start.Equal(today) && day.VerifiedAt != nil && !now.Before(nextAuditPoll(*day.VerifiedAt, id))
+		// 显式 /sync/ensure 将 desired_to_ns 推前时，允许立刻对当天做一次轻量增量同步，不受 60 秒轮询冷却阻塞。
+		desiredToday := start.Equal(today) && day.VerifiedAt != nil && min(desiredToNS, hi.UnixNano()) > day.CoveredToNS
 		recent := !start.Before(today.AddDate(0, 0, -2)) && start.Before(today)
 		dueRecent := recent && day.VerifiedAt != nil && now.Sub(*day.VerifiedAt) >= auditRecheckEvery
-		if forced || missing || dueToday || dueRecent {
+		if forced || missing || dueToday || desiredToday || dueRecent {
 			return &day, lo, hi, forced || missing || dueRecent
 		}
 	}

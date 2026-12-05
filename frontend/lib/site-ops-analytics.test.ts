@@ -214,3 +214,50 @@ test("上游账号角标排除手动调度关闭，仅统计真实异常与开�
   )
 })
 
+test("常规 2 分钟内实时尾差不误报缺失时段，历史缺口与同步停滞正常识别", async () => {
+  const { hasMeaningfulUsageAuditGap } = await import(
+    new URL("./site-ops-analytics.ts", import.meta.url).href
+  )
+  const win = { from: "2026-12-04T17:21:40Z", to: "2026-12-05T17:21:40Z" }
+
+  // 7 秒实时尾差 + 7 秒前刚同步完成 -> 正常已同步
+  assert.equal(
+    hasMeaningfulUsageAuditGap(
+      { complete: false, missing_ranges: [{ from: "2026-12-05T17:21:33Z", to: "2026-12-05T17:21:40Z" }] },
+      win,
+      "2026-12-05T17:21:33Z",
+    ),
+    false,
+  )
+
+  // 历史天数缺失（5 天前）-> 真正缺失
+  assert.equal(
+    hasMeaningfulUsageAuditGap(
+      { complete: false, missing_ranges: [{ from: "2026-11-30T00:00:00Z", to: "2026-12-04T00:00:00Z" }] },
+      { from: "2026-11-30T00:00:00Z", to: "2026-12-05T17:21:40Z" },
+      "2026-12-05T17:21:33Z",
+    ),
+    true,
+  )
+
+  // 停滞超过 2 分钟（10 分钟未同步）-> 真正缺失
+  assert.equal(
+    hasMeaningfulUsageAuditGap(
+      { complete: false, missing_ranges: [{ from: "2026-12-05T17:11:40Z", to: "2026-12-05T17:21:40Z" }] },
+      win,
+      "2026-12-05T17:11:40Z",
+    ),
+    true,
+  )
+
+  // 中间出现缺口（不紧贴窗口右端）-> 真正缺失
+  assert.equal(
+    hasMeaningfulUsageAuditGap(
+      { complete: false, missing_ranges: [{ from: "2026-12-05T10:00:00Z", to: "2026-12-05T10:00:30Z" }] },
+      win,
+      "2026-12-05T17:21:33Z",
+    ),
+    true,
+  )
+})
+

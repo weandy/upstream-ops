@@ -25,7 +25,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { ApiError } from "@/lib/api"
 import { money } from "@/lib/format"
-import { usageAuditUserDisplay } from "@/lib/site-ops-analytics"
+import { hasMeaningfulUsageAuditGap, usageAuditUserDisplay } from "@/lib/site-ops-analytics"
 import {
   analyzeSiteOpsUsageAuditAnomalies,
   fetchSiteOpsUsageAuditAnomalyConfig,
@@ -870,9 +870,9 @@ export function UsageAuditAnomaliesPanel({
                 </span>
               </p>
               <p className="text-[11px] text-muted-foreground">
-                {result.coverage.complete
-                  ? "基于完整缓存区间分析"
-                  : "窗口尚有未同步区间，补齐后自动刷新"}
+                {!hasMeaningfulUsageAuditGap(result.coverage, result.window)
+                  ? "基于已同步本地缓存分析"
+                  : "后台补齐历史时段中，完成后自动刷新"}
               </p>
             </div>
           </div>

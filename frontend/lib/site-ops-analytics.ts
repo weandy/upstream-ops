@@ -4,6 +4,7 @@ import type {
   SiteOpsAnalyticsMeta,
   SiteOpsOverviewResponse,
   SiteOpsUsageAuditClientFamily,
+  SiteOpsUsageAuditCoverage,
   SiteOpsUsageAuditFilters,
   SiteOpsUsageAuditUser,
   SiteOpsUsageAuditWindow,
@@ -292,4 +293,45 @@ export function matchesUsageAuditDraft(
       draft.generation === instance.generation &&
       draft.credGen === instance.cred_gen,
   )
+}
+
+/** 常规每分钟增量同步允许的实时尾差容忍窗口（2 分钟）。 */
+export const USAGE_AUDIT_LIVE_TAIL_GRACE_MS = 2 * 60 * 1000
+
+/**
+ * 判断覆盖缺失是否属于真正需要提示/回填的缺口。
+ * 若缺失区间仅有一段、紧贴查询窗口右端（window.to），且时长与上次同步距今均在 2 分钟容忍窗口内，
+ * 则属于常规每分钟后台增量同步的实时尾差，不误报「存在未缓存时段」。
+ */
+export function hasMeaningfulUsageAuditGap(
+  coverage: Pick<SiteOpsUsageAuditCoverage, "complete" | "missing_ranges"> | undefined,
+  windowRange: SiteOpsUsageAuditWindow,
+  lastSuccessAt?: string | null,
+): boolean {
+  if (!coverage || coverage.complete) return false
+  const missing = coverage.missing_ranges
+  if (missing.length === 0) return false
+  if (missing.length > 1) return true
+
+  const only = missing[0]
+  const missFrom = Date.parse(only.from)
+  const missTo = Date.parse(only.to)
+  const winTo = Date.parse(windowRange.to)
+  if (!Number.isFinite(missFrom) || !Number.isFinite(missTo) || !Number.isFinite(winTo)) {
+    return true
+  }
+
+  const touchesWindowEnd = Math.abs(winTo - missTo) <= 1000
+  const gapDuration = missTo - missFrom
+  if (!touchesWindowEnd || gapDuration > USAGE_AUDIT_LIVE_TAIL_GRACE_MS) {
+    return true
+  }
+
+  if (lastSuccessAt) {
+    const syncedAt = Date.parse(lastSuccessAt)
+    if (Number.isFinite(syncedAt) && winTo - syncedAt > USAGE_AUDIT_LIVE_TAIL_GRACE_MS) {
+      return true
+    }
+  }
+  return false
 }

@@ -48,6 +48,7 @@ import { decimal, formatTokens, money } from "@/lib/format"
 import {
   buildUsageAuditFilters,
   countUsageAuditAdvancedFilters,
+  hasMeaningfulUsageAuditGap,
   matchesUsageAuditDraft,
   newUsageAuditFilterState,
   resolveUsageAuditWindow,
@@ -507,13 +508,6 @@ export function AnalyticsUsageAudit({
               }
             : prev,
         )
-        return
-      }
-
-      const wKey = windowKeyOf(activeSpec.window)
-      if (enabled && res.coverage.missing_ranges.length > 0 && ensuredWindowKeyRef.current !== wKey) {
-        ensuredWindowKeyRef.current = wKey
-        void triggerEnsure(activeSpec.window, false, false)
       }
     }
 
@@ -533,9 +527,9 @@ export function AnalyticsUsageAudit({
     return () => {
       controller.abort()
     }
-  }, [viewMode, activeSpec, id, generation, cred_gen, enabled, triggerEnsure])
+  }, [viewMode, activeSpec, id, generation, cred_gen])
 
-  // Initial sync status check whenever active window changes (or explicit re-check)
+  // Check sync status whenever active window changes; only auto-ensure for real missing gaps (not <=2m live tail)
   const activeWindowFrom = activeSpec.window.from
   const activeWindowTo = activeSpec.window.to
   useEffect(() => {
@@ -554,7 +548,8 @@ export function AnalyticsUsageAudit({
       lastDirStateRef.current = res.directory.state
       setSyncStatus(res)
 
-      if (enabled && res.missing_ranges.length > 0 && ensuredWindowKeyRef.current !== wKey) {
+      const hasRealGap = hasMeaningfulUsageAuditGap(res, win, res.last_success_at)
+      if (enabled && hasRealGap && ensuredWindowKeyRef.current !== wKey) {
         ensuredWindowKeyRef.current = wKey
         const ensured = await ensureSiteOpsUsageAuditSync(
           id,
@@ -831,7 +826,7 @@ export function AnalyticsUsageAudit({
     commitFilters(nextState, { reanchorWindow: false })
   }
 
-  function handleRefreshLatest() {
+  function handleSyncNow() {
     const shouldReanchor = filterState.preset !== "custom"
     const resolved = shouldReanchor
       ? resolveUsageAuditWindow(filterState.preset, filterState.customStartDate, filterState.customEndDate, new Date())
@@ -840,33 +835,37 @@ export function AnalyticsUsageAudit({
       setError(resolved.error)
       return
     }
-    const built = buildUsageAuditFilters(filterState)
-    if ("error" in built) {
-      setError(built.error)
-      return
-    }
     const nextWin = resolved.window
     ensuredWindowKeyRef.current = windowKeyOf(nextWin)
     setError("")
-    setActiveSpec((prev) => ({
-      window: nextWin,
-      filters: built.filters,
-      page: 1,
-      pageSize: prev.pageSize,
-      snapshot: undefined,
-      seq: prev.seq + 1,
-    }))
+    if (viewMode === "explore") {
+      const built = buildUsageAuditFilters(filterState)
+      if ("error" in built) {
+        setError(built.error)
+        return
+      }
+      setActiveSpec((prev) => ({
+        window: nextWin,
+        filters: built.filters,
+        page: 1,
+        pageSize: prev.pageSize,
+        snapshot: undefined,
+        seq: prev.seq + 1,
+      }))
+    } else {
+      setActiveSpec((prev) => ({
+        ...prev,
+        window: nextWin,
+        page: 1,
+        snapshot: undefined,
+        seq: prev.seq + 1,
+      }))
+    }
     if (enabled) {
       void triggerEnsure(nextWin, false, true)
     } else {
       setSyncCheckTick((t) => t + 1)
     }
-  }
-
-  function handleRecheckWindow() {
-    if (!enabled) return
-    ensuredWindowKeyRef.current = windowKeyOf(activeSpec.window)
-    void triggerEnsure(activeSpec.window, true, true)
   }
 
   function handlePageChange(nextPage: number) {
@@ -1088,139 +1087,151 @@ export function AnalyticsUsageAudit({
     filterState.billingType !== ""
 
   const effectiveCoverage = syncStatus ?? queryData?.coverage
+  const hasRealMissingGap = hasMeaningfulUsageAuditGap(
+    effectiveCoverage,
+    activeSpec.window,
+    syncStatus?.last_success_at,
+  )
+  const isEffectivelySynced = Boolean(effectiveCoverage && !hasRealMissingGap)
 
   return (
     <div className="min-w-0 space-y-3.5 text-sm">
-      {/* 顶部缓存覆盖与同步状态栏（双视图共享） */}
-      <AuditCoverageBar
-        enabled={enabled}
-        windowRange={activeSpec.window}
-        status={syncStatus}
-        coverage={effectiveCoverage}
-        refreshing={refreshing || queryBusy}
-        syncActionBusy={syncActionBusy}
-        onRefreshLatest={handleRefreshLatest}
-        onEnsureMissing={() => void triggerEnsure(activeSpec.window, false, true)}
-        onRecheck={handleRecheckWindow}
-      />
+      {/* 统一顶部栏：视图切换 + 时间窗 + 单一「立即同步」按钮 + 精简状态条 */}
+      <section aria-label="调用排查控制栏" className="space-y-2.5 rounded-xl border bg-card px-3.5 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="inline-flex rounded-lg bg-muted p-0.5"
+              role="tablist"
+              aria-label="调用排查视图切换"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "explore"}
+                onClick={() => setViewMode("explore")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-all ${
+                  viewMode === "explore"
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <Search className="size-3.5" />
+                全量分布与明细
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "anomalies"}
+                onClick={() => setViewMode("anomalies")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-all ${
+                  viewMode === "anomalies"
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <ShieldAlert className="size-3.5" />
+                异常用户分析
+                {anomalyFlaggedCount !== null && anomalyFlaggedCount > 0 && (
+                  <Badge
+                    variant="outline"
+                    className="ml-0.5 h-4 border-destructive/40 bg-destructive/10 px-1 font-mono text-[10px] text-destructive tabular-nums"
+                  >
+                    {anomalyFlaggedCount}
+                  </Badge>
+                )}
+              </button>
+            </div>
 
-      {/* 双视图切换 + 共享时间窗选择栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border bg-card px-3.5 py-2.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <div
-            className="inline-flex rounded-lg bg-muted p-0.5"
-            role="tablist"
-            aria-label="调用排查视图切换"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === "explore"}
-              onClick={() => setViewMode("explore")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-all ${
-                viewMode === "explore"
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
+            <div
+              className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-muted/70 p-0.5"
+              role="group"
+              aria-label="排查时间窗"
             >
-              <Search className="size-3.5" />
-              全量分布与明细
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === "anomalies"}
-              onClick={() => setViewMode("anomalies")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-all ${
-                viewMode === "anomalies"
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              <ShieldAlert className="size-3.5" />
-              异常用户分析
-              {anomalyFlaggedCount !== null && anomalyFlaggedCount > 0 && (
-                <Badge
-                  variant="outline"
-                  className="ml-0.5 h-4 border-destructive/40 bg-destructive/10 px-1 font-mono text-[10px] text-destructive tabular-nums"
-                >
-                  {anomalyFlaggedCount}
-                </Badge>
-              )}
-            </button>
+              {presets.map((p) => {
+                const active = filterState.preset === p.key
+                return (
+                  <button
+                    key={p.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => handlePresetClick(p.key)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
+                      active
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                )
+              })}
+            </div>
+
+            {filterState.preset === "custom" && (
+              <form
+                onSubmit={handleApplyCustomWindow}
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                <Input
+                  type="date"
+                  aria-label="开始日期"
+                  required
+                  className="h-7 w-36 font-mono text-xs"
+                  value={filterState.customStartDate}
+                  onChange={(e) =>
+                    setFilterState((prev) => ({ ...prev, customStartDate: e.target.value }))
+                  }
+                />
+                <span className="text-xs text-muted-foreground">至</span>
+                <Input
+                  type="date"
+                  aria-label="结束日期"
+                  required
+                  className="h-7 w-36 font-mono text-xs"
+                  value={filterState.customEndDate}
+                  onChange={(e) =>
+                    setFilterState((prev) => ({ ...prev, customEndDate: e.target.value }))
+                  }
+                />
+                <Button type="submit" size="sm" variant="secondary" className="h-7 px-2.5 text-xs">
+                  应用
+                </Button>
+              </form>
+            )}
           </div>
 
-          <div
-            className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-muted/70 p-0.5"
-            role="group"
-            aria-label="排查时间窗"
-          >
-            {presets.map((p) => {
-              const active = filterState.preset === p.key
-              return (
-                <button
-                  key={p.key}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => handlePresetClick(p.key)}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
-                    active
-                      ? "bg-background text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {p.label}
-                </button>
-              )
-            })}
-          </div>
-
-          {filterState.preset === "custom" && (
-            <form
-              onSubmit={handleApplyCustomWindow}
-              className="flex flex-wrap items-center gap-1.5"
-            >
-              <Input
-                type="date"
-                aria-label="开始日期"
-                required
-                className="h-7 w-36 font-mono text-xs"
-                value={filterState.customStartDate}
-                onChange={(e) =>
-                  setFilterState((prev) => ({ ...prev, customStartDate: e.target.value }))
-                }
-              />
-              <span className="text-xs text-muted-foreground">至</span>
-              <Input
-                type="date"
-                aria-label="结束日期"
-                required
-                className="h-7 w-36 font-mono text-xs"
-                value={filterState.customEndDate}
-                onChange={(e) =>
-                  setFilterState((prev) => ({ ...prev, customEndDate: e.target.value }))
-                }
-              />
-              <Button type="submit" size="sm" variant="secondary" className="h-7 px-2.5 text-xs">
-                应用日期
-              </Button>
-            </form>
-          )}
-        </div>
-
-        {viewMode === "explore" && (
           <Button
             type="button"
             size="sm"
-            variant="secondary"
-            className="h-7 gap-1.5 px-2.5 text-xs"
-            onClick={() => setViewMode("anomalies")}
+            variant="outline"
+            className="h-7 gap-1.5 bg-background px-2.5 text-xs"
+            disabled={refreshing || queryBusy || syncActionBusy}
+            onClick={handleSyncNow}
           >
-            <Sparkles className="size-3.5 text-primary" />
-            一键分析当前时段异常用户
+            <RefreshCw
+              className={`size-3.5 ${
+                refreshing ||
+                queryBusy ||
+                syncActionBusy ||
+                syncStatus?.status === "running" ||
+                syncStatus?.status === "queued"
+                  ? "animate-spin"
+                  : ""
+              }`}
+            />
+            立即同步
           </Button>
-        )}
-      </div>
+        </div>
+
+        <AuditSyncStatusStrip
+          enabled={enabled}
+          windowRange={activeSpec.window}
+          status={syncStatus}
+          coverage={effectiveCoverage}
+          hasRealGap={hasRealMissingGap}
+        />
+      </section>
 
       {viewMode === "anomalies" ? (
         <UsageAuditAnomaliesPanel
@@ -1228,7 +1239,7 @@ export function AnalyticsUsageAudit({
           readOnly={readOnly}
           windowRange={activeSpec.window}
           syncDataRevision={syncStatus?.data_revision}
-          coverageComplete={effectiveCoverage?.complete}
+          coverageComplete={isEffectivelySynced}
           onJumpToLogs={handleJumpFromAnomaly}
           onComposeMail={onComposeMail}
           onSummaryChange={setAnomalyFlaggedCount}
@@ -1761,7 +1772,7 @@ export function AnalyticsUsageAudit({
             <div className="overflow-x-auto">
               <AuditRecordsTable
                 items={queryData.items}
-                coverageComplete={effectiveCoverage?.complete ?? true}
+                coverageComplete={isEffectivelySynced}
                 userDir={userDir}
                 copiedKey={copiedKey}
                 onCopy={copy}
@@ -1795,16 +1806,12 @@ export function AnalyticsUsageAudit({
   )
 }
 
-function AuditCoverageBar({
+function AuditSyncStatusStrip({
   enabled,
   windowRange,
   status,
   coverage,
-  refreshing,
-  syncActionBusy,
-  onRefreshLatest,
-  onEnsureMissing,
-  onRecheck,
+  hasRealGap,
 }: {
   enabled: boolean
   windowRange: SiteOpsUsageAuditWindow
@@ -1814,155 +1821,99 @@ function AuditCoverageBar({
     missing_ranges: SiteOpsUsageAuditWindow[]
     expired_ranges: SiteOpsUsageAuditWindow[]
   }
-  refreshing: boolean
-  syncActionBusy: boolean
-  onRefreshLatest: () => void
-  onEnsureMissing: () => void
-  onRecheck: () => void
+  hasRealGap: boolean
 }) {
   const syncState = status?.status
-  const missingCount = coverage?.missing_ranges.length ?? 0
   const expiredCount = coverage?.expired_ranges.length ?? 0
-  const isComplete = coverage?.complete ?? false
 
-  let badgeLabel = "检查缓存覆盖中…"
+  let badgeLabel = "检查中…"
   let badgeCls = "border-border bg-muted text-muted-foreground"
   let spinning = false
+  let ok = false
+  let detailNote = ""
 
   if (!enabled || syncState === "paused") {
-    badgeLabel = "站点已停用（仅查看本地已缓存记录）"
+    badgeLabel = "已停用（仅查看本地缓存）"
     badgeCls = "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
   } else if (syncState === "blocked") {
-    badgeLabel = `采集受阻${status?.reason_code ? `：${reasonText(status.reason_code)}` : ""}`
+    badgeLabel = "同步受阻"
     badgeCls = "border-destructive/40 bg-destructive/10 text-destructive"
+    detailNote = reasonText(status?.reason_code)
   } else if (syncState === "backoff") {
-    badgeLabel = status?.backoff_until
-      ? `上游限流退避至 ${analyticsTime(status.backoff_until)}`
-      : "上游限流退避中"
+    badgeLabel = "上游限流退避"
     badgeCls = "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+    detailNote = status?.backoff_until ? `退避至 ${analyticsTime(status.backoff_until)}` : ""
   } else if (syncState === "running" || syncState === "queued") {
     spinning = true
-    const p = status?.progress
-    const progressParts: string[] = []
-    if (p?.current_date) {
-      progressParts.push(
-        p.total_pages
-          ? `核对 ${p.current_date}（已入库 ${p.committed_pages} / ${p.total_pages} 页）`
-          : `核对 ${p.current_date}（已入库 ${p.committed_pages} 页）`,
-      )
-    } else if (p && (p.verified_days > 0 || p.committed_pages > 0)) {
-      progressParts.push(`已核验 ${p.verified_days} 天 · 已入库 ${p.committed_pages} 页`)
-    }
-    badgeLabel =
-      progressParts.length > 0
-        ? `后台回填中：${progressParts.join(" · ")}`
-        : syncState === "queued"
-          ? "已加入后台同步队列…"
-          : "正在后台拉取并写入缓存…"
+    badgeLabel = "同步中…"
     badgeCls = "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+    const p = status?.progress
+    if (p?.current_date) {
+      detailNote = p.total_pages
+        ? `正在拉取 ${p.current_date}（${p.committed_pages}/${p.total_pages} 页）`
+        : `正在拉取 ${p.current_date}（已入库 ${p.committed_pages} 页）`
+    } else if (p && p.committed_pages > 0) {
+      detailNote = `已入库 ${p.committed_pages} 页`
+    }
   } else if (syncState === "retry_wait") {
-    badgeLabel = `等待自动重试${status?.reason_code ? `：${reasonText(status.reason_code)}` : ""}`
+    badgeLabel = "等待自动重试"
     badgeCls = "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-  } else if (isComplete) {
-    badgeLabel = "完整覆盖"
+    detailNote = reasonText(status?.reason_code)
+  } else if (hasRealGap) {
+    badgeLabel = "有历史时段待补齐"
+    badgeCls = "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+    detailNote = "点击右侧「立即同步」可补齐"
+  } else if (coverage) {
+    ok = true
+    badgeLabel = "已同步"
     badgeCls = "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-  } else if (missingCount > 0) {
-    badgeLabel = "存在未缓存时段"
-    badgeCls = "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-  } else if (expiredCount > 0) {
-    badgeLabel = "部分早于保留期限"
-    badgeCls = "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
   }
 
   return (
-    <section
-      aria-label="缓存覆盖与同步状态"
-      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-muted/25 px-4 py-3 text-xs"
-    >
-      <div className="min-w-0 space-y-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 font-semibold text-foreground tabular-nums">
-            <Clock3 className="size-3.5 text-muted-foreground" />
-            {analyticsTime(windowRange.from)} ~ {analyticsTime(windowRange.to)}
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-[11px] text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-2 tabular-nums">
+        <Badge variant="outline" className={`h-5 gap-1 px-1.5 text-[11px] font-medium ${badgeCls}`}>
+          {spinning ? (
+            <Loader2 className="size-3 animate-spin" />
+          ) : ok ? (
+            <CheckCircle2 className="size-3" />
+          ) : (
+            <Database className="size-3" />
+          )}
+          <span>{badgeLabel}</span>
+        </Badge>
+
+        <span className="inline-flex items-center gap-1 font-mono text-foreground">
+          <Clock3 className="size-3 text-muted-foreground" />
+          {analyticsTime(windowRange.from)} ~ {analyticsTime(windowRange.to)}
+        </span>
+
+        {detailNote && <span className="text-foreground/80">{detailNote}</span>}
+
+        {status?.last_success_at && (
+          <span>
+            最近同步 {analyticsTime(status.last_success_at)}
+            {enabled ? " · 每分钟自动同步" : ""}
           </span>
+        )}
+      </div>
 
-          <Badge variant="outline" className={`gap-1 text-[11px] ${badgeCls}`}>
-            {spinning ? (
-              <Loader2 className="size-3 animate-spin" />
-            ) : isComplete && syncState === "idle" ? (
-              <CheckCircle2 className="size-3" />
-            ) : (
-              <Database className="size-3" />
-            )}
-            <span>{badgeLabel}</span>
-          </Badge>
-
+      {(expiredCount > 0 || status?.directory.state === "syncing") && (
+        <div className="flex flex-wrap items-center gap-2">
           {status?.directory.state === "syncing" && (
-            <Badge
-              variant="outline"
-              className="gap-1 border-sky-500/35 bg-sky-500/10 text-[11px] text-sky-700 dark:text-sky-300"
-            >
+            <span className="inline-flex items-center gap-1 text-sky-700 dark:text-sky-300">
               <Loader2 className="size-3 animate-spin" />
               邮箱目录同步中
-              {status.directory.pending_users > 0 ? `（待补全 ${status.directory.pending_users} 位）` : ""}
-            </Badge>
-          )}
-          {status?.directory.state === "retry_wait" && (
-            <Badge
-              variant="outline"
-              className="border-amber-500/35 bg-amber-500/10 text-[11px] text-amber-700 dark:text-amber-300"
-            >
-              邮箱目录重试等待
-            </Badge>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground tabular-nums">
-          {status?.last_success_at && <span>最近同步：{analyticsTime(status.last_success_at)}</span>}
-          {expiredCount > 0 && (
-            <span className="text-amber-700 dark:text-amber-300">
-              窗口包含早于本地保留期限的时段，已按保留期内数据统计
             </span>
           )}
-          {syncState === "idle" && missingCount > 0 && enabled && (
-            <button
-              type="button"
-              onClick={onEnsureMissing}
-              disabled={syncActionBusy}
-              className="font-medium text-primary underline-offset-2 hover:underline disabled:opacity-50"
-            >
-              立即补齐缺失时段
-            </button>
+          {expiredCount > 0 && (
+            <span className="text-amber-700 dark:text-amber-300">
+              超出保留期的更早时段已清理
+            </span>
           )}
         </div>
-      </div>
-
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          className="h-7 gap-1 bg-background px-2.5 text-xs"
-          disabled={refreshing || syncActionBusy}
-          onClick={onRefreshLatest}
-        >
-          <RefreshCw className={`size-3.5 ${refreshing || syncActionBusy ? "animate-spin" : ""}`} />
-          刷新最新
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          className="h-7 gap-1 px-2 text-xs text-muted-foreground"
-          disabled={!enabled || syncActionBusy}
-          onClick={onRecheck}
-          title="重新向上游核对当前时间窗内的全部缓存页"
-        >
-          <Database className="size-3.5" />
-          重新核对
-        </Button>
-      </div>
-    </section>
+      )}
+    </div>
   )
 }
 

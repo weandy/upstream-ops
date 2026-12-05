@@ -33,7 +33,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import type { ApiError } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
 import { formatTokens, money } from "@/lib/format"
-import { usageAuditClientLabels, usageAuditUserDisplay } from "@/lib/site-ops-analytics"
+import {
+  hasMeaningfulUsageAuditGap,
+  usageAuditClientLabels,
+  usageAuditUserDisplay,
+} from "@/lib/site-ops-analytics"
 import {
   fetchSiteOpsUsageAuditAnomalyUserDetail,
   isSiteOpsAuthRequiredError,
@@ -301,9 +305,9 @@ export function UsageAuditAnomalyDetailDialog({
                     detail.effective_config.preset}
                 </span>
               )}
-              {detail && !detail.coverage.complete && (
+              {detail && hasMeaningfulUsageAuditGap(detail.coverage, detail.window) && (
                 <span className="text-amber-700 dark:text-amber-300">
-                  （当前窗口尚有未完全覆盖时段，基于已缓存日志分析）
+                  （仍有历史时段同步中，当前基于已缓存日志分析）
                 </span>
               )}
             </DialogDescription>

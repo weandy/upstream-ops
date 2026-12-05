@@ -379,3 +379,25 @@ func TestUsageAuditRetentionCoverageAndEmailOrdering(t *testing.T) {
 		t.Fatal(ids, found.Items)
 	}
 }
+
+func TestPickUsageAuditDayHonorsDesiredTodayIncremental(t *testing.T) {
+	todayStart := time.Date(2026, 12, 6, 0, 0, 0, 0, usageAuditLocation)
+	verifiedAt := todayStart.Add(time.Hour + 21*time.Minute + 33*time.Second).UTC()
+	now := verifiedAt.Add(7 * time.Second)
+	days := []storage.SiteOpsUsageAuditDay{{
+		SourceDate:    todayStart.Format(time.DateOnly),
+		Phase:         storage.AuditDayVerified,
+		CoveredFromNS: todayStart.UTC().UnixNano(),
+		CoveredToNS:   verifiedAt.UnixNano(),
+		VerifiedAt:    &verifiedAt,
+	}}
+	// 未主动推进 desiredToNS 且距离上次同步仅 7 秒，不重复拉取。
+	if day, _, _, _ := pickUsageAuditDay(days, todayStart.UTC(), now, 1, verifiedAt.UnixNano()); day != nil {
+		t.Fatalf("expected nil within cooldown when desiredToNS already covered, got %+v", day)
+	}
+	// 显式 /sync/ensure 推进 desiredToNS 到 now 时，应立即触发当天轻量增量同步（full=false）。
+	day, _, hi, full := pickUsageAuditDay(days, todayStart.UTC(), now, 1, now.UnixNano())
+	if day == nil || full || !hi.Equal(now) {
+		t.Fatalf("expected incremental today sync, got day=%+v full=%v hi=%v", day, full, hi)
+	}
+}
