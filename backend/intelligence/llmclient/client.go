@@ -81,6 +81,7 @@ type Response struct {
 	HTTPStatus     int     `json:"http_status"`
 	FirstTokenMS   int64   `json:"first_token_ms"`
 	LatencyMS      int64   `json:"latency_ms"`
+	GenerationMS   int64   `json:"generation_ms"`
 	InputTokens    int     `json:"input_tokens"`
 	OutputTokens   int     `json:"output_tokens"`
 	UsageEstimated bool    `json:"usage_estimated,omitempty"`
@@ -266,7 +267,7 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
 	limited := io.LimitReader(httpResp.Body, MaxCaptureBytes)
 	var res *Response
 	if strings.Contains(contentType, "text/event-stream") {
-		res, err = readSSEStream(limited, proto, started)
+		res, err = readSSEStream(limited, proto, started, false)
 	} else {
 		// 兼容部分上游无视 stream:true 直接返回 JSON，或未声明 text/event-stream 但实际返回 SSE。
 		raw, readErr := io.ReadAll(limited)
@@ -280,7 +281,7 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
 			}, readErr
 		}
 		if looksLikeSSE(raw) {
-			res, err = readSSEStream(bytes.NewReader(raw), proto, started)
+			res, err = readSSEStream(bytes.NewReader(raw), proto, started, true)
 		} else {
 			res = parseNonStreamJSON(raw, proto, started)
 		}

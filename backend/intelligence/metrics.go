@@ -70,6 +70,30 @@ type AvailabilityBucket struct {
 	Tone         string    `json:"tone"` // ok | warn | down | none
 }
 
+type livenessThroughput struct {
+	tokens, milliseconds float64
+}
+
+func (t *livenessThroughput) add(s storage.ProbeLivenessSample) {
+	if s.GenerationMS > 0 && s.OutputTokens > 1 {
+		t.tokens += float64(s.OutputTokens - 1)
+		t.milliseconds += float64(s.GenerationMS)
+	} else if s.GenerationMS == 0 && s.OutputTokens > 0 && s.TPS > 0 && !math.IsInf(s.TPS, 0) &&
+		s.FirstTokenMS > 0 && s.LatencyMS > s.FirstTokenMS {
+		// Legacy rows use the original token count and their saved TPS as an estimate.
+		// A legacy JSON response recorded the same first-token and total latency.
+		t.tokens += float64(s.OutputTokens)
+		t.milliseconds += float64(s.OutputTokens) * 1000 / s.TPS
+	}
+}
+
+func (t livenessThroughput) rate() float64 {
+	if t.milliseconds <= 0 {
+		return 0
+	}
+	return round2(t.tokens * 1000 / t.milliseconds)
+}
+
 // AggregateLiveness 根据样本计算 24h 性能汇总，并按测活间隔把最近 60 格铺成可用率条。
 // 24h 汇总只统计真实采样；空格子表示这一格时间窗里没有采样。纯内存计算，不依赖数据库方言。
 func AggregateLiveness(samples []storage.ProbeLivenessSample, now time.Time, interval time.Duration) (PerformanceSummary, []AvailabilityBucket) {
@@ -109,14 +133,13 @@ func AggregateLiveness(samples []storage.ProbeLivenessSample, now time.Time, int
 	}
 
 	var (
-		total24h       int
-		success24h     int
-		ttftSum        int64
-		ttftCount      int64
-		latencySum     int64
-		latencyCount   int64
-		weightedTokens float64
-		weightedGenSec float64
+		total24h     int
+		success24h   int
+		ttftSum      int64
+		ttftCount    int64
+		latencySum   int64
+		latencyCount int64
+		throughput   livenessThroughput
 	)
 
 	for _, s := range samples {
@@ -133,14 +156,7 @@ func AggregateLiveness(samples []storage.ProbeLivenessSample, now time.Time, int
 					latencySum += s.LatencyMS
 					latencyCount++
 				}
-				if s.OutputTokens > 0 && s.LatencyMS > 0 {
-					genMS := s.LatencyMS - s.FirstTokenMS
-					if genMS <= 0 {
-						genMS = s.LatencyMS
-					}
-					weightedTokens += float64(s.OutputTokens)
-					weightedGenSec += float64(genMS) / 1000.0
-				}
+				throughput.add(s)
 			}
 		}
 
@@ -167,9 +183,7 @@ func AggregateLiveness(samples []storage.ProbeLivenessSample, now time.Time, int
 	if latencyCount > 0 {
 		perf.AvgLatencyMS = latencySum / latencyCount
 	}
-	if weightedGenSec > 0 && weightedTokens > 0 {
-		perf.TPS = round2(weightedTokens / weightedGenSec)
-	}
+	perf.TPS = throughput.rate()
 
 	for i := range buckets {
 		if buckets[i].SampleCount == 0 {
@@ -235,14 +249,13 @@ func AggregatePerformanceTrend(samples []storage.ProbeLivenessSample, windowRaw 
 	startBucket := endBucket.Add(-time.Duration(count-1) * bucketDur)
 
 	type accum struct {
-		samples        int
-		success        int
-		ttftValues     []int64
-		ttftSum        int64
-		latencySum     int64
-		latencyCount   int64
-		weightedTokens float64
-		weightedGenSec float64
+		samples      int
+		success      int
+		ttftValues   []int64
+		ttftSum      int64
+		latencySum   int64
+		latencyCount int64
+		throughput   livenessThroughput
 	}
 	buckets := make([]accum, count)
 
@@ -266,14 +279,7 @@ func AggregatePerformanceTrend(samples []storage.ProbeLivenessSample, windowRaw 
 			b.latencySum += s.LatencyMS
 			b.latencyCount++
 		}
-		if s.OutputTokens > 0 && s.LatencyMS > 0 {
-			genMS := s.LatencyMS - s.FirstTokenMS
-			if genMS <= 0 {
-				genMS = s.LatencyMS
-			}
-			b.weightedTokens += float64(s.OutputTokens)
-			b.weightedGenSec += float64(genMS) / 1000.0
-		}
+		b.throughput.add(s)
 	}
 
 	points := make([]PerformanceTrendPoint, count)
@@ -294,9 +300,7 @@ func AggregatePerformanceTrend(samples []storage.ProbeLivenessSample, windowRaw 
 		if b.latencyCount > 0 {
 			pt.AvgLatencyMS = b.latencySum / b.latencyCount
 		}
-		if b.weightedGenSec > 0 && b.weightedTokens > 0 {
-			pt.TPS = round2(b.weightedTokens / b.weightedGenSec)
-		}
+		pt.TPS = b.throughput.rate()
 		points[i] = pt
 	}
 	return window, int(bucketDur / time.Minute), points

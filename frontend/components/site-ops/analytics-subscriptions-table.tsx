@@ -203,7 +203,7 @@ export function SubscriptionPaceBar({
           {periodLabel} · {subDisplayEmail(row)}
         </span>
         <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
-          已用 {f?.used_usd != null ? money(f.used_usd) : "—"} /{" "}
+          本周期已用 {f?.used_usd != null ? money(f.used_usd) : "—"} /{" "}
           {f?.quota_cap_usd != null ? money(f.quota_cap_usd) : "—"}
           {" → "}
           <strong className={meta.textClass}>

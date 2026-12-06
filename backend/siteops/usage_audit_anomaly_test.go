@@ -28,6 +28,7 @@ func TestUsageAuditAnomalyRulesAndEvidence(t *testing.T) {
 	const rawIP = "  192.0.2.7  "
 	const rawV6 = "  2001:0DB8:ABCD::A  "
 	const rawUA = "  claude-code/2.1 (中)  "
+	const keyName = "  客户端 Key (中)  "
 	const email = "  Person@EXAMPLE.COM  "
 	const peerEmail = "  Peer@EXAMPLE.COM "
 	const chain = "192.0.2.7, 198.51.100.8"
@@ -56,7 +57,9 @@ func TestUsageAuditAnomalyRulesAndEvidence(t *testing.T) {
 	add(73, 8*time.Minute, "192.0.2.99", rawUA, 0)
 	add(0, 8*time.Minute, rawIP, rawUA, 0)
 	midnight := auditLocalDay(start).AddDate(0, 0, 1)
-	f.commit(t, storage.UsageAuditCommit{Logs: logs, Users: []storage.SiteOpsUsageAuditUser{
+	f.commit(t, storage.UsageAuditCommit{Logs: logs, APIKeys: []storage.SiteOpsUsageAuditAPIKey{
+		{APIKeyID: target + 100, UserID: target, Name: []byte(keyName), ObservedAtNS: f.now.UnixNano()},
+	}, Users: []storage.SiteOpsUsageAuditUser{
 		usageAuditStorageUser(usageAuditUserRecord{ID: target, Email: email, State: storage.AuditUserActive}, f.now),
 		usageAuditStorageUser(usageAuditUserRecord{ID: 71, Email: peerEmail, State: storage.AuditUserActive}, f.now),
 	}, Day: &storage.SiteOpsUsageAuditDay{SourceDate: start.In(usageAuditLocation).Format(time.DateOnly), Phase: storage.AuditDayVerified,
@@ -98,7 +101,7 @@ func TestUsageAuditAnomalyRulesAndEvidence(t *testing.T) {
 		t.Fatalf("snapshot list and detail disagree: %+v", detail.UsageAuditAnomalyUser)
 	}
 	if len(detail.CollisionWindows) != 2 || !detail.CollisionWindows[0].StartAt.Equal(start) || detail.CollisionWindows[0].SubnetCount != 2 ||
-		detail.CollisionWindows[0].IPCount != 3 || detail.CollisionWindows[0].Requests != 18 {
+		detail.CollisionWindows[0].IPCount != 3 || detail.CollisionWindows[0].Requests != 18 || detail.CollisionWindows[0].APIKeyName != keyName {
 		t.Fatalf("invalid collision windows %+v", detail.CollisionWindows)
 	}
 	v6 := slices.IndexFunc(detail.CollisionWindows[0].IPs, func(ip UsageAuditAnomalyCollisionIP) bool { return ip.IPRaw == rawV6 })
@@ -122,7 +125,8 @@ func TestUsageAuditAnomalyRulesAndEvidence(t *testing.T) {
 		t.Fatalf("invalid activity %+v %+v", detail.Peak10mWindow, detail.HourlyActivity)
 	}
 	if len(detail.KeyBreakdowns) != 1 || !slices.Equal(detail.KeyBreakdowns[0].TriggeredRules, []string{anomalyConcurrent, anomalyClients, anomalyUAs}) ||
-		len(detail.EvidenceSamples) != 50 || detail.EvidenceSamples[0].IPRaw != chain || detail.TopIPs[0].IPRaw != rawIP ||
+		detail.KeyBreakdowns[0].APIKeyName != keyName || len(detail.EvidenceSamples) != 50 ||
+		detail.EvidenceSamples[0].APIKeyName != keyName || detail.EvidenceSamples[0].IPRaw != chain || detail.TopIPs[0].IPRaw != rawIP ||
 		!slices.ContainsFunc(detail.TopUAs, func(ua UsageAuditUABucket) bool { return ua.UARaw == rawUA }) {
 		t.Fatalf("invalid evidence %+v %+v", detail.KeyBreakdowns, detail.TopUAs)
 	}

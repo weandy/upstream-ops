@@ -335,3 +335,16 @@ export function hasMeaningfulUsageAuditGap(
   }
   return false
 }
+
+export function formatUsageAuditAPIKey(
+  apiKeyId: string,
+  apiKeyName?: string | null,
+): { primary: string; idTag: string; full: string } {
+  if (!apiKeyId || apiKeyId === "0") {
+    return { primary: "未绑定 Key", idTag: "#0", full: "未绑定 Key (#0)" }
+  }
+  if (apiKeyName) {
+    return { primary: apiKeyName, idTag: `#${apiKeyId}`, full: `${apiKeyName} (#${apiKeyId})` }
+  }
+  return { primary: `Key #${apiKeyId}`, idTag: "", full: `Key #${apiKeyId}` }
+}

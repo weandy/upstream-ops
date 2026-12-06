@@ -4,8 +4,11 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  BarChart3,
   CalendarClock,
   Check,
+  ChevronDown,
+  ChevronUp,
   Coins,
   Copy,
   Mail,
@@ -35,7 +38,6 @@ import type {
 } from "@/lib/site-ops-types"
 import {
   PageControls,
-  SubscriptionPaceBar,
   selectClass,
 } from "./analytics-subscriptions-table"
 import { FieldQualityBadge, MetricNote, MetricValue } from "./quality-badge"
@@ -167,6 +169,7 @@ export function AnalyticsUsersTable({
   onDetail,
   onComposeMail,
   onUsageAudit,
+  onOpenSubscriptions,
   disabled,
 }: {
   data: SiteOpsAnalyticsUsersResponse
@@ -175,6 +178,7 @@ export function AnalyticsUsersTable({
   onDetail: (userId: number) => void
   onComposeMail?: (userIds: number[], sourceLabel: string) => void
   onUsageAudit?: (userIds: number[]) => void
+  onOpenSubscriptions?: () => void
   disabled: boolean
 }) {
   const [search, setSearch] = useState("")
@@ -183,6 +187,7 @@ export function AnalyticsUsersTable({
   const [conds, setConds] = useState<Set<QuickCond>>(() => new Set())
   const [sortKey, setSortKey] = useState<SortKey>("d7")
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc")
+  const [showRankings, setShowRankings] = useState(false)
   const [hoverUserId, setHoverUserId] = useState<number | null>(null)
   const [copiedId, setCopiedId] = useState<number | null>(null)
 
@@ -385,10 +390,98 @@ export function AnalyticsUsersTable({
   const currentMetricLabel =
     metricOptions.find((m) => m.key === sortKey)?.label ?? "近7天"
 
+  const hasNarrowedSelection = selectedIds.length > 0 || filtered.length < rawItems.length
+  const hasAnyFilter =
+    search.trim() !== "" || planFilter !== "all" || activityFilter !== "all" || conds.size > 0
+
   return (
     <div className="space-y-3.5">
-      {/* 共享筛选栏：同时驱动 4 KPI + 两张核心图 + 下方全量表 */}
-      <div className="space-y-2.5 rounded-xl border bg-card p-3.5 shadow-xs">
+      {/* 4 格核心 KPI：先看全局汇总，点击「订阅预测重点」直达订阅周期预测 */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="flex flex-col justify-between gap-2 rounded-xl border bg-card p-3.5 shadow-xs">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-muted-foreground">命中客户</p>
+            <span className="flex size-7 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <Users className="size-3.5" />
+            </span>
+          </div>
+          <div>
+            <p className="text-xl font-semibold tracking-tight tabular-nums">{kpis.total} 位</p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+              订阅 {kpis.subUserCount} 位 · 按量 {kpis.paygCount} 位
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-col justify-between gap-2 rounded-xl border bg-card p-3.5 shadow-xs">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-muted-foreground">近 7 天消耗</p>
+            <span className="flex size-7 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+              <Coins className="size-3.5" />
+            </span>
+          </div>
+          <div>
+            <p className="text-xl font-semibold tracking-tight tabular-nums">{money(kpis.sumD7)}</p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+              今日 {money(kpis.sumToday)}（全分组实耗）
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-col justify-between gap-2 rounded-xl border bg-card p-3.5 shadow-xs">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-muted-foreground">并发峰值压力</p>
+            <span
+              className={`flex size-7 items-center justify-center rounded-lg ${
+                kpis.peakHighCnt > 0
+                  ? "bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                  : "bg-primary/10 text-primary"
+              }`}
+            >
+              <Activity className="size-3.5" />
+            </span>
+          </div>
+          <div>
+            <p className="text-xl font-semibold tracking-tight tabular-nums">{kpis.peakHighCnt} 位曾高载</p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+              单户最高峰值 {kpis.maxPeak} 并发
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={onOpenSubscriptions}
+          disabled={!onOpenSubscriptions}
+          className="flex flex-col justify-between gap-2 rounded-xl border bg-card p-3.5 text-left shadow-xs transition-colors hover:border-primary/40 hover:bg-muted/20 disabled:cursor-default"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-muted-foreground">订阅周期预测</p>
+            <span
+              className={`flex size-7 items-center justify-center rounded-lg ${
+                kpis.willHitCnt > 0
+                  ? "bg-destructive/10 text-destructive"
+                  : "bg-primary/10 text-primary"
+              }`}
+            >
+              <CalendarClock className="size-3.5" />
+            </span>
+          </div>
+          <div>
+            <p
+              className={`text-xl font-semibold tracking-tight tabular-nums ${
+                kpis.willHitCnt > 0 ? "text-destructive" : ""
+              }`}
+            >
+              {kpis.willHitCnt > 0 ? `${kpis.willHitCnt} 份提前满` : `${kpis.allSubs.length} 份生效订阅`}
+            </p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+              接近满 {kpis.nearCnt} · 偏低 {kpis.underCnt}
+              {onOpenSubscriptions ? " · 点击查看预测" : ""}
+            </p>
+          </div>
+        </button>
+      </div>
+
+      {/* 精简筛选栏 */}
+      <div className="space-y-2.5 rounded-xl border bg-card p-3 shadow-xs">
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative min-w-44 flex-1 sm:max-w-xs">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -431,29 +524,18 @@ export function AnalyticsUsersTable({
             <option value="low">低频</option>
           </select>
 
-          <select
-            aria-label="排行统计人数"
-            className={selectClass}
-            value={data.top_n}
-            disabled={disabled}
-            onChange={(e) => onTop(Number(e.target.value))}
-          >
-            {[5, 10, 20].map((n) => (
-              <option key={n} value={n}>
-                统计前 {n} 位
-              </option>
-            ))}
-          </select>
+          {hasAnyFilter && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-8 px-2 text-xs text-muted-foreground"
+              onClick={resetFilters}
+            >
+              重置
+            </Button>
+          )}
 
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="h-8 px-2 text-xs text-muted-foreground"
-            onClick={resetFilters}
-          >
-            重置
-          </Button>
           <div className="flex flex-wrap items-center gap-1.5 sm:ml-auto">
             {onComposeMail && (
               <Button
@@ -464,10 +546,12 @@ export function AnalyticsUsersTable({
                 onClick={() => onComposeMail(actionUserIds, `${mailSource} ${actionUserIds.length} 人`)}
               >
                 <Mail className="size-3.5" />
-                给{mailSource}客户发邮件（{actionUserIds.length}）
+                {selectedIds.length > 0
+                  ? `给已勾选发邮件（${selectedIds.length}）`
+                  : `批量发邮件（${actionUserIds.length}）`}
               </Button>
             )}
-            {onUsageAudit && (
+            {onUsageAudit && hasNarrowedSelection && (
               <Button
                 size="sm"
                 variant="outline"
@@ -476,14 +560,14 @@ export function AnalyticsUsersTable({
                 onClick={() => onUsageAudit(actionUserIds)}
               >
                 <Radar className="size-3.5" />
-                排查 UA / IP（{actionUserIds.length}）
+                排查所选客户（{actionUserIds.length}）
               </Button>
             )}
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 border-t pt-2.5">
-          <span className="text-[11px] font-medium text-muted-foreground">快捷条件</span>
+        <div className="flex flex-wrap items-center gap-1.5 border-t pt-2">
+          <span className="text-[11px] font-medium text-muted-foreground">快捷筛选</span>
           {(
             [
               ["will_hit", "预计提前用完", condCounts.will_hit, "danger"],
@@ -517,89 +601,27 @@ export function AnalyticsUsersTable({
         </div>
       </div>
 
-      {/* 随筛选实时重算的 4 个汇总数 */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="flex flex-col justify-between gap-2 rounded-xl border bg-card p-4 shadow-xs transition-colors hover:border-border/80">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-medium text-muted-foreground">命中客户</p>
-            <span className="flex size-7 items-center justify-center rounded-lg bg-primary/10 text-primary">
-              <Users className="size-3.5" />
-            </span>
-          </div>
-          <div>
-            <p className="text-xl font-semibold tracking-tight tabular-nums">{kpis.total} 位</p>
-            <p className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-              订阅 {kpis.subUserCount} 位 · 按量 {kpis.paygCount} 位
-            </p>
-          </div>
-        </div>
-        <div className="flex flex-col justify-between gap-2 rounded-xl border bg-card p-4 shadow-xs transition-colors hover:border-border/80">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-medium text-muted-foreground">近 7 天消耗</p>
-            <span className="flex size-7 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-              <Coins className="size-3.5" />
-            </span>
-          </div>
-          <div>
-            <p className="text-xl font-semibold tracking-tight tabular-nums">{money(kpis.sumD7)}</p>
-            <p className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-              今日 {money(kpis.sumToday)}
-            </p>
-          </div>
-        </div>
-        <div className="flex flex-col justify-between gap-2 rounded-xl border bg-card p-4 shadow-xs transition-colors hover:border-border/80">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-medium text-muted-foreground">并发峰值压力</p>
-            <span
-              className={`flex size-7 items-center justify-center rounded-lg ${
-                kpis.peakHighCnt > 0
-                  ? "bg-amber-500/10 text-amber-600 dark:text-amber-400"
-                  : "bg-primary/10 text-primary"
-              }`}
-            >
-              <Activity className="size-3.5" />
-            </span>
-          </div>
-          <div>
-            <p className="text-xl font-semibold tracking-tight tabular-nums">{kpis.peakHighCnt} 位曾高载</p>
-            <p className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-              单户最高峰值 {kpis.maxPeak} 并发
-            </p>
-          </div>
-        </div>
-        <div className="flex flex-col justify-between gap-2 rounded-xl border bg-card p-4 shadow-xs transition-colors hover:border-border/80">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-medium text-muted-foreground">订阅预测重点</p>
-            <span
-              className={`flex size-7 items-center justify-center rounded-lg ${
-                kpis.willHitCnt > 0
-                  ? "bg-destructive/10 text-destructive"
-                  : "bg-primary/10 text-primary"
-              }`}
-            >
-              <CalendarClock className="size-3.5" />
-            </span>
-          </div>
-          <div>
-            <p
-              className={`text-xl font-semibold tracking-tight tabular-nums ${
-                kpis.willHitCnt > 0 ? "text-destructive" : ""
-              }`}
-            >
-              {kpis.willHitCnt > 0 ? `${kpis.willHitCnt} 份提前满` : `${kpis.nearCnt} 份接近满`}
-            </p>
-            <p className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-              接近用满 {kpis.nearCnt} · 用量偏低 {kpis.underCnt}
-            </p>
-          </div>
-        </div>
-      </div>
-
-      {/* 双核心图：左客户消费排行 + 右订阅周期消耗预测 */}
-      <div className="grid gap-3.5 lg:grid-cols-2">
+      {/* 可按需展开的客户消费排行图（默认收起，避免与下方明细表重复堆砌） */}
+      {showRankings && (
         <div className="flex flex-col overflow-hidden rounded-xl border bg-card shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/25 px-4 py-3">
-            <h3 className="text-sm font-semibold tracking-tight">客户消费排行</h3>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/25 px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              <BarChart3 className="size-4 text-primary" />
+              <h3 className="text-sm font-semibold tracking-tight">客户消费排行</h3>
+              <select
+                aria-label="排行统计人数"
+                className="h-7 rounded-md border border-input bg-background px-2 text-xs shadow-xs outline-none"
+                value={data.top_n}
+                disabled={disabled}
+                onChange={(e) => onTop(Number(e.target.value))}
+              >
+                {[5, 10, 20].map((n) => (
+                  <option key={n} value={n}>
+                    前 {n} 位
+                  </option>
+                ))}
+              </select>
+            </div>
             <div className="inline-flex flex-wrap gap-0.5 rounded-lg border bg-muted/50 p-0.5">
               {metricOptions.map(({ key, label }) => (
                 <button
@@ -619,231 +641,162 @@ export function AnalyticsUsersTable({
           </div>
 
           <div className="flex flex-1 flex-col gap-2.5 p-4">
-
-          {rankRows.length === 0 ? (
-            <p className="rounded-md border border-dashed py-8 text-center text-xs text-muted-foreground">
-              当前筛选条件下无匹配客户
-            </p>
-          ) : (
-            <div className="space-y-1.5">
-              {rankRows.map((item) => {
-                const showDual = sortKey === "today" || sortKey === "d7"
-                const wBg = showDual
-                  ? Math.max(4, Math.round((item.total / maxTotal) * 100))
-                  : 0
-                const primaryVal = sortKey === "cache" ? (item.cache ?? 0) : item[sortKey]
-                const wFg =
-                  sortKey === "peakConc"
-                    ? item.concMax > 0
-                      ? Math.min(100, Math.round((item.peakConc / item.concMax) * 100))
-                      : 0
-                    : primaryVal > 0
-                      ? Math.max(
-                          3,
-                          Math.round(
-                            (primaryVal / maxPrimary) * (sortKey === "cache" ? 100 : 88),
-                          ),
-                        )
-                      : 0
-
-                const fgClass =
-                  item.act === "drop"
-                    ? "bg-destructive"
-                    : sortKey === "peakConc"
-                      ? item.peakHigh
-                        ? "bg-amber-500"
-                        : "bg-violet-500"
-                      : sortKey === "balance"
-                        ? "bg-emerald-500"
-                        : sortKey === "cache" && item.cache != null && item.cache < 30
-                          ? "bg-amber-500"
-                          : "bg-primary"
-
-                const isHi = hoverUserId === item.raw.user_id
-                const lowCache = item.cache != null && item.cache < 30
-
-                return (
-                  <div
-                    key={item.raw.user_id}
-                    onMouseEnter={() => setHoverUserId(item.raw.user_id)}
-                    onMouseLeave={() => setHoverUserId(null)}
-                    className={`space-y-1 rounded-md border px-2 py-1.5 transition-colors ${
-                      isHi
-                        ? "border-primary/40 bg-primary/5"
-                        : "border-transparent hover:bg-muted/40"
-                    }`}
-                  >
-                    <div className="flex items-baseline justify-between gap-2 text-xs">
-                      <span className="inline-flex min-w-0 items-center gap-1.5">
-                        <span className="truncate font-mono font-medium" title={item.email}>
-                          {item.email}
-                        </span>
-                        {item.act === "drop" && (
-                          <span className="shrink-0 rounded bg-destructive/15 px-1.5 py-0 text-[10px] font-semibold text-destructive">
-                            骤降
-                          </span>
-                        )}
-                        {item.act === "idle_balance" && (
-                          <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
-                            闲置
-                          </span>
-                        )}
-                      </span>
-                      {/* 缓存 xx% 永远固定在右侧，绝不被任何标签覆盖 */}
-                      <span
-                        className={`shrink-0 text-[11px] tabular-nums ${
-                          lowCache
-                            ? "font-semibold text-amber-700 dark:text-amber-300"
-                            : "text-muted-foreground"
-                        }`}
-                      >
-                        缓存 {item.cache != null ? `${decimal(item.cache, 0)}%` : "—"}
-                      </span>
-                    </div>
-
-                    <div className="text-[11px] text-muted-foreground tabular-nums">
-                      {sortKey === "peakConc" ? (
-                        <>
-                          峰值 <strong className="text-foreground">{item.peakConc} / {item.concMax || "—"}</strong>
-                          {" · "}当前 {item.raw.live_concurrency?.current_in_use ?? 0}
-                          {item.peakWait > 0 ? ` · 曾排队 ${item.peakWait}` : ""}
-                        </>
-                      ) : sortKey === "cache" ? (
-                        <>
-                          缓存命中{" "}
-                          <strong className={lowCache ? "text-amber-700 dark:text-amber-300" : "text-foreground"}>
-                            {item.cache != null ? `${decimal(item.cache, 1)}%` : "—"}
-                          </strong>
-                          {" · "}近7天 {money(item.d7)}
-                        </>
-                      ) : sortKey === "balance" ? (
-                        <>
-                          余额 <strong className="text-foreground">{money(item.balance)}</strong>
-                          {" · "}累计 {money(item.total)}
-                        </>
-                      ) : showDual ? (
-                        <>
-                          {currentMetricLabel}{" "}
-                          <strong className="text-foreground">{money(primaryVal)}</strong>
-                          {" · "}累计 {money(item.total)}
-                        </>
-                      ) : (
-                        <>
-                          累计 <strong className="text-foreground">{money(item.total)}</strong>
-                          {" · "}近7天 {money(item.d7)}
-                        </>
-                      )}
-                    </div>
-
-                    <div className="relative h-2 w-full overflow-hidden rounded-full bg-muted">
-                      {showDual && (
-                        <div
-                          className="absolute inset-y-0 left-0 rounded-full bg-primary/25"
-                          style={{ width: `${wBg}%` }}
-                        />
-                      )}
-                      <div
-                        className={`absolute inset-y-0 left-0 rounded-full ${fgClass}`}
-                        style={{ width: `${wFg}%` }}
-                      />
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-
-          <div className="mt-auto flex flex-wrap items-center gap-3 pt-1 text-[11px] text-muted-foreground">
-            {sortKey === "today" || sortKey === "d7" ? (
-              <>
-                <span className="inline-flex items-center gap-1">
-                  <span className="size-2 rounded-full bg-primary/30" />
-                  累计
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="size-2 rounded-full bg-primary" />
-                  {currentMetricLabel}
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="size-2 rounded-full bg-destructive" />
-                  骤降
-                </span>
-              </>
-            ) : sortKey === "peakConc" ? (
-              <>
-                <span className="inline-flex items-center gap-1">
-                  <span className="size-2 rounded-full bg-violet-500" />
-                  峰值占上限比例
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="size-2 rounded-full bg-amber-500" />
-                  曾达高载门槛
-                </span>
-              </>
-            ) : (
-              <span className="inline-flex items-center gap-1">
-                <span className="size-2 rounded-full bg-primary" />
-                {currentMetricLabel}
-              </span>
-            )}
-            <span className="ml-auto">
-              {currentMetricLabel}
-              {sortDir === "desc" ? "降序" : "升序"}
-            </span>
-          </div>
-          </div>
-        </div>
-
-        {/* 右图：订阅周期消耗预测 */}
-        <div className="flex flex-col overflow-hidden rounded-xl border bg-card shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/25 px-4 py-3">
-            <h3 className="text-sm font-semibold tracking-tight">订阅周期消耗预测</h3>
-            <span className="text-xs text-muted-foreground tabular-nums">
-              {kpis.allSubs.length} 份订阅
-            </span>
-          </div>
-          <div className="flex flex-1 flex-col gap-2.5 p-4">
-            {kpis.allSubs.length === 0 ? (
-              <p className="rounded-lg border border-dashed bg-muted/15 py-8 text-center text-xs text-muted-foreground">
-                当前筛选结果中无生效订阅
+            {rankRows.length === 0 ? (
+              <p className="rounded-md border border-dashed py-8 text-center text-xs text-muted-foreground">
+                当前筛选条件下无匹配客户
               </p>
             ) : (
-              <div className="space-y-1.5">
-                {kpis.allSubs.slice(0, 6).map((sub) => (
-                  <SubscriptionPaceBar
-                    key={sub.subscription_id}
-                    row={sub}
-                    highlighted={hoverUserId === sub.user_id}
-                    onHover={setHoverUserId}
-                  />
-                ))}
+              <div className="grid gap-2 md:grid-cols-2">
+                {rankRows.map((item) => {
+                  const showDual = sortKey === "today" || sortKey === "d7"
+                  const wBg = showDual
+                    ? Math.max(4, Math.round((item.total / maxTotal) * 100))
+                    : 0
+                  const primaryVal = sortKey === "cache" ? (item.cache ?? 0) : item[sortKey]
+                  const wFg =
+                    sortKey === "peakConc"
+                      ? item.concMax > 0
+                        ? Math.min(100, Math.round((item.peakConc / item.concMax) * 100))
+                        : 0
+                      : primaryVal > 0
+                        ? Math.max(
+                            3,
+                            Math.round(
+                              (primaryVal / maxPrimary) * (sortKey === "cache" ? 100 : 88),
+                            ),
+                          )
+                        : 0
+
+                  const fgClass =
+                    item.act === "drop"
+                      ? "bg-destructive"
+                      : sortKey === "peakConc"
+                        ? item.peakHigh
+                          ? "bg-amber-500"
+                          : "bg-violet-500"
+                        : sortKey === "balance"
+                          ? "bg-emerald-500"
+                          : sortKey === "cache" && item.cache != null && item.cache < 30
+                            ? "bg-amber-500"
+                            : "bg-primary"
+
+                  const isHi = hoverUserId === item.raw.user_id
+                  const lowCache = item.cache != null && item.cache < 30
+
+                  return (
+                    <div
+                      key={item.raw.user_id}
+                      onMouseEnter={() => setHoverUserId(item.raw.user_id)}
+                      onMouseLeave={() => setHoverUserId(null)}
+                      onClick={() => onDetail(item.raw.user_id)}
+                      className={`cursor-pointer space-y-1 rounded-md border px-2.5 py-2 transition-colors ${
+                        isHi
+                          ? "border-primary/40 bg-primary/5"
+                          : "border-border/50 hover:bg-muted/40"
+                      }`}
+                    >
+                      <div className="flex items-baseline justify-between gap-2 text-xs">
+                        <span className="inline-flex min-w-0 items-center gap-1.5">
+                          <span className="truncate font-mono font-medium" title={item.email}>
+                            {item.email}
+                          </span>
+                          {item.act === "drop" && (
+                            <span className="shrink-0 rounded bg-destructive/15 px-1.5 py-0 text-[10px] font-semibold text-destructive">
+                              骤降
+                            </span>
+                          )}
+                          {item.act === "idle_balance" && (
+                            <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                              闲置
+                            </span>
+                          )}
+                        </span>
+                        <span
+                          className={`shrink-0 text-[11px] tabular-nums ${
+                            lowCache
+                              ? "font-semibold text-amber-700 dark:text-amber-300"
+                              : "text-muted-foreground"
+                          }`}
+                        >
+                          缓存 {item.cache != null ? `${decimal(item.cache, 0)}%` : "—"}
+                        </span>
+                      </div>
+
+                      <div className="text-[11px] text-muted-foreground tabular-nums">
+                        {sortKey === "peakConc" ? (
+                          <>
+                            峰值 <strong className="text-foreground">{item.peakConc} / {item.concMax || "—"}</strong>
+                            {" · "}当前 {item.raw.live_concurrency?.current_in_use ?? 0}
+                            {item.peakWait > 0 ? ` · 曾排队 ${item.peakWait}` : ""}
+                          </>
+                        ) : sortKey === "cache" ? (
+                          <>
+                            缓存命中{" "}
+                            <strong className={lowCache ? "text-amber-700 dark:text-amber-300" : "text-foreground"}>
+                              {item.cache != null ? `${decimal(item.cache, 1)}%` : "—"}
+                            </strong>
+                            {" · "}近7天 {money(item.d7)}
+                          </>
+                        ) : sortKey === "balance" ? (
+                          <>
+                            余额 <strong className="text-foreground">{money(item.balance)}</strong>
+                            {" · "}累计 {money(item.total)}
+                          </>
+                        ) : showDual ? (
+                          <>
+                            {currentMetricLabel}{" "}
+                            <strong className="text-foreground">{money(primaryVal)}</strong>
+                            {" · "}累计 {money(item.total)}
+                          </>
+                        ) : (
+                          <>
+                            累计 <strong className="text-foreground">{money(item.total)}</strong>
+                            {" · "}近7天 {money(item.d7)}
+                          </>
+                        )}
+                      </div>
+
+                      <div className="relative h-2 w-full overflow-hidden rounded-full bg-muted">
+                        {showDual && (
+                          <div
+                            className="absolute inset-y-0 left-0 rounded-full bg-primary/25"
+                            style={{ width: `${wBg}%` }}
+                          />
+                        )}
+                        <div
+                          className={`absolute inset-y-0 left-0 rounded-full ${fgClass}`}
+                          style={{ width: `${wFg}%` }}
+                        />
+                      </div>
+                    </div>
+                  )
+                })}
               </div>
             )}
-            <div className="mt-auto flex flex-wrap items-center gap-3 pt-1 text-[11px] text-muted-foreground">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="size-2 rounded-full bg-emerald-500" />
-                深色 本期已用
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="size-2 rounded-full bg-emerald-500/35" />
-                浅色 期末预计
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="inline-block h-2.5 w-0.5 rounded-full bg-foreground/75" />
-                时间进度
-              </span>
-            </div>
           </div>
         </div>
-      </div>
+      )}
 
-      {/* 下方常驻全量客户明细表 */}
+      {/* 核心常驻：全量客户明细表 */}
       <div className="overflow-hidden rounded-xl border bg-card shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/25 px-4 py-3">
-          <h3 className="text-sm font-semibold tracking-tight">客户明细</h3>
-          <span className="text-xs text-muted-foreground tabular-nums">
-            显示 {filtered.length} / {rawItems.length} 位 · 点任意数字列头切换升降序
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/25 px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold tracking-tight">客户明细</h3>
+            <span className="text-xs text-muted-foreground tabular-nums">
+              显示 {filtered.length} / {rawItems.length} 位 · 点列头切换排序
+            </span>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+            onClick={() => setShowRankings((v) => !v)}
+          >
+            <BarChart3 className="size-3.5" />
+            {showRankings ? "收起消费排行" : "展开消费排行"}
+            {showRankings ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+          </Button>
         </div>
         <Table>
           <TableHeader>
@@ -895,13 +848,13 @@ export function AnalyticsUsersTable({
                 <SortIcon k="cache" />
               </TableHead>
               <TableHead className="text-[11px]">活跃度</TableHead>
-              {onComposeMail && <TableHead className="text-[11px]">操作</TableHead>}
+              {(onComposeMail || onUsageAudit) && <TableHead className="text-right text-[11px]">操作</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
             {filtered.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={onComposeMail ? 10 : 8} className="py-6 text-center text-xs text-muted-foreground">
+                <TableCell colSpan={onComposeMail || onUsageAudit ? 10 : 8} className="py-6 text-center text-xs text-muted-foreground">
                   当前筛选条件下无匹配客户
                 </TableCell>
               </TableRow>
@@ -1008,8 +961,33 @@ export function AnalyticsUsersTable({
                         {actMeta.label}
                       </Badge>
                     </TableCell>
-                    {onComposeMail && <TableCell><Button size="sm" variant="ghost" disabled={disabled || !matchedIds.includes(u.user_id)}
-                      onClick={() => onComposeMail([u.user_id], "当前页单个客户")}>发邮件</Button></TableCell>}
+                    {(onComposeMail || onUsageAudit) && (
+                      <TableCell className="text-right">
+                        <div className="inline-flex items-center gap-1">
+                          {onUsageAudit && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => onUsageAudit([u.user_id])}
+                            >
+                              查调用
+                            </Button>
+                          )}
+                          {onComposeMail && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2 text-xs"
+                              disabled={disabled || !matchedIds.includes(u.user_id)}
+                              onClick={() => onComposeMail([u.user_id], "当前页单个客户")}
+                            >
+                              发邮件
+                            </Button>
+                          )}
+                        </div>
+                      </TableCell>
+                    )}
                   </TableRow>
                 )
               })

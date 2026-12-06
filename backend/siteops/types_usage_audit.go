@@ -8,9 +8,10 @@ import (
 )
 
 const (
-	EndpointUsageLogs  = "admin.usage-logs"
-	endpointAuditUsers = "admin.usage-audit.users"
-	endpointAuditUser  = "admin.usage-audit.user"
+	EndpointUsageLogs    = "admin.usage-logs"
+	endpointAuditUsers   = "admin.usage-audit.users"
+	endpointAuditUser    = "admin.usage-audit.user"
+	endpointAuditAPIKeys = "admin.usage-audit.user-api-keys"
 )
 
 var (
@@ -42,6 +43,7 @@ type UsageAuditRecord struct {
 	ID                  int64     `json:"id"`
 	UserID              int64     `json:"user_id"`
 	APIKeyID            int64     `json:"api_key_id"`
+	APIKeyName          string    `json:"api_key_name"`
 	AccountID           int64     `json:"account_id"`
 	GroupID             *int64    `json:"group_id"`
 	CreatedAt           time.Time `json:"created_at"`
@@ -190,6 +192,7 @@ type UsageAuditItem struct {
 	ID                  UsageAuditID  `json:"id"`
 	UserID              UsageAuditID  `json:"user_id"`
 	APIKeyID            UsageAuditID  `json:"api_key_id"`
+	APIKeyName          string        `json:"api_key_name"`
 	AccountID           UsageAuditID  `json:"account_id"`
 	GroupID             *UsageAuditID `json:"group_id"`
 	CreatedAt           time.Time     `json:"created_at"`
@@ -261,6 +264,7 @@ type UsageAuditUserBucket struct {
 type UsageAuditClue struct {
 	Kind           string           `json:"kind"`
 	APIKeyID       UsageAuditID     `json:"api_key_id,omitempty"`
+	APIKeyName     string           `json:"api_key_name"`
 	IPAddresses    []string         `json:"ip_addresses,omitempty"`
 	ClientFamilies []string         `json:"client_families,omitempty"`
 	Users          []UsageAuditUser `json:"users,omitempty"`

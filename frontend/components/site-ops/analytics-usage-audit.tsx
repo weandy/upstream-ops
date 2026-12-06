@@ -48,6 +48,7 @@ import { decimal, formatTokens, money } from "@/lib/format"
 import {
   buildUsageAuditFilters,
   countUsageAuditAdvancedFilters,
+  formatUsageAuditAPIKey,
   hasMeaningfulUsageAuditGap,
   matchesUsageAuditDraft,
   newUsageAuditFilterState,
@@ -2141,15 +2142,16 @@ function FilterChip({
   return (
     <Badge
       variant="outline"
-      className="max-w-sm gap-1 border-primary/35 bg-primary/[0.07] py-0.5 pr-1 pl-2 font-mono text-[11px] text-foreground"
+      title={sub ? `${label} (${sub})` : label}
+      className="max-w-[18rem] gap-1 overflow-hidden border-primary/35 bg-primary/[0.07] py-0.5 pr-1 pl-2 font-mono text-[11px] text-foreground sm:max-w-xs"
     >
-      <span className="truncate">{label}</span>
+      <span className="min-w-0 truncate">{label}</span>
       {sub && <span className="shrink-0 text-[10px] text-muted-foreground">{sub}</span>}
       <button
         type="button"
         aria-label={`移除筛选 ${label}`}
         onClick={onRemove}
-        className="ml-0.5 rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
+        className="ml-0.5 shrink-0 rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
       >
         <X className="size-3" />
       </button>
@@ -2221,9 +2223,9 @@ function AuditCluesSection({
                 >
                   多用户同 IP
                 </Badge>
-                <div className="min-w-0 flex-1 space-y-1">
+                <div className="min-w-0 flex-1 space-y-1 overflow-hidden">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-mono font-semibold text-foreground">{ip}</span>
+                    <span className="break-all font-mono font-semibold text-foreground">{ip}</span>
                     <span className="text-muted-foreground">
                       出现在 {clue.users.length} 位客户记录中：
                     </span>
@@ -2237,7 +2239,7 @@ function AuditCluesSection({
                           key={u.user_id}
                           type="button"
                           onClick={() => onPickUser(resolved)}
-                          className="rounded border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] transition-colors hover:border-primary/50 hover:text-primary"
+                          className="max-w-full truncate rounded border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] transition-colors hover:border-primary/50 hover:text-primary"
                           title={`按客户 ${disp.primary}（U#${u.user_id}）筛选`}
                         >
                           {disp.primary}
@@ -2277,6 +2279,7 @@ function AuditCluesSection({
           }
 
           if (clue.kind === "multi_ip_key") {
+            const keyDisp = formatUsageAuditAPIKey(clue.api_key_id, clue.api_key_name)
             return (
               <li
                 key={key}
@@ -2288,17 +2291,35 @@ function AuditCluesSection({
                 >
                   单 Key 多 IP
                 </Badge>
-                <div className="min-w-0 flex-1 break-all">
-                  <span className="font-mono font-medium">API Key #{clue.api_key_id}</span>
-                  {clue.users?.[0] && (
-                    <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
-                      ({usageAuditUserDisplay(clue.users[0].user_id, userDir[clue.users[0].user_id] ?? clue.users[0]).primary})
+                <div className="min-w-0 flex-1 space-y-1 overflow-hidden">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="break-all font-mono font-medium" title={keyDisp.full}>
+                      {keyDisp.full}
                     </span>
-                  )}
-                  <span className="text-muted-foreground">
-                    {" "}
-                    在所选窗口内出现 {clue.ip_addresses.length} 个独立 IP（{clue.ip_addresses.join("、")}）
-                  </span>
+                    {clue.users?.[0] && (
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        ({usageAuditUserDisplay(clue.users[0].user_id, userDir[clue.users[0].user_id] ?? clue.users[0]).primary})
+                      </span>
+                    )}
+                    <span className="text-muted-foreground">
+                      出现 {clue.ip_addresses.length} 个独立 IP
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {clue.ip_addresses.slice(0, 8).map((addr) => (
+                      <span
+                        key={addr}
+                        className="max-w-full break-all rounded bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                      >
+                        {addr}
+                      </span>
+                    ))}
+                    {clue.ip_addresses.length > 8 && (
+                      <span className="px-1 py-0.5 text-[10px] text-muted-foreground">
+                        等 {clue.ip_addresses.length} 个
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
                   {clue.requests.toLocaleString()} 次
@@ -2307,7 +2328,7 @@ function AuditCluesSection({
                   type="button"
                   size="sm"
                   variant="ghost"
-                  className="h-6 gap-1 px-2 text-[11px]"
+                  className="h-6 shrink-0 gap-1 px-2 text-[11px]"
                   onClick={() => onFilterKey(clue.api_key_id)}
                 >
                   <KeyRound className="size-3" />
@@ -2318,6 +2339,7 @@ function AuditCluesSection({
           }
 
           if (clue.kind === "multi_client_family_key") {
+            const keyDisp = formatUsageAuditAPIKey(clue.api_key_id, clue.api_key_name)
             return (
               <li
                 key={key}
@@ -2329,8 +2351,10 @@ function AuditCluesSection({
                 >
                   单 Key 多客户端
                 </Badge>
-                <div className="min-w-0 flex-1 break-all">
-                  <span className="font-mono font-medium">API Key #{clue.api_key_id}</span>
+                <div className="min-w-0 flex-1 break-words overflow-hidden">
+                  <span className="break-all font-mono font-medium" title={keyDisp.full}>
+                    {keyDisp.full}
+                  </span>
                   {clue.users?.[0] && (
                     <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
                       ({usageAuditUserDisplay(clue.users[0].user_id, userDir[clue.users[0].user_id] ?? clue.users[0]).primary})
@@ -2349,7 +2373,7 @@ function AuditCluesSection({
                   type="button"
                   size="sm"
                   variant="ghost"
-                  className="h-6 gap-1 px-2 text-[11px]"
+                  className="h-6 shrink-0 gap-1 px-2 text-[11px]"
                   onClick={() => onFilterKey(clue.api_key_id)}
                 >
                   <KeyRound className="size-3" />
@@ -2471,34 +2495,49 @@ function RankCard({
                 }`}
               >
                 <div className="flex items-start justify-between gap-2 text-xs">
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 overflow-hidden">
                     {row.onSelect ? (
-                      <button
-                        type="button"
-                        onClick={row.onSelect}
-                        className={`inline-flex max-w-full items-start gap-1.5 text-left transition-colors hover:text-primary ${
-                          row.mono ? "font-mono" : "font-medium"
-                        }`}
-                      >
-                        {row.dotClass && (
-                          <span className={`mt-1.5 size-2 shrink-0 rounded-full ${row.dotClass}`} />
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            onClick={row.onSelect}
+                            className={`flex w-full min-w-0 items-start gap-1.5 text-left transition-colors hover:text-primary ${
+                              row.mono ? "font-mono" : "font-medium"
+                            }`}
+                          >
+                            {row.dotClass && (
+                              <span className={`mt-1.5 size-2 shrink-0 rounded-full ${row.dotClass}`} />
+                            )}
+                            <span className="min-w-0 flex-1 line-clamp-2 break-all leading-snug">
+                              {row.label}
+                            </span>
+                          </button>
+                        </TooltipTrigger>
+                        {row.label.length > 36 && (
+                          <TooltipContent className="max-w-md break-all font-mono text-[11px]">
+                            {row.label}
+                          </TooltipContent>
                         )}
-                        <span className="whitespace-pre-wrap break-all leading-snug">{row.label}</span>
-                      </button>
+                      </Tooltip>
                     ) : (
                       <span
-                        className={`inline-flex items-start gap-1.5 ${
+                        className={`flex min-w-0 items-start gap-1.5 ${
                           row.mono ? "font-mono" : "font-medium"
                         }`}
                       >
                         {row.dotClass && (
                           <span className={`mt-1.5 size-2 shrink-0 rounded-full ${row.dotClass}`} />
                         )}
-                        <span className="whitespace-pre-wrap break-all leading-snug">{row.label}</span>
+                        <span className="min-w-0 flex-1 line-clamp-2 break-all leading-snug">
+                          {row.label}
+                        </span>
                       </span>
                     )}
                     {row.subLabel && (
-                      <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">{row.subLabel}</p>
+                      <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={row.subLabel}>
+                        {row.subLabel}
+                      </p>
                     )}
                   </div>
 
@@ -2688,6 +2727,17 @@ function AuditRecordsTable({
   onFilterIP: (ip: string, rawExact?: boolean) => void
   onFilterUA: (uaRaw: string) => void
 }) {
+  const [expandedUAIds, setExpandedUAIds] = useState<Set<string>>(() => new Set())
+
+  function toggleExpandUA(recordId: string) {
+    setExpandedUAIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(recordId)) next.delete(recordId)
+      else next.add(recordId)
+      return next
+    })
+  }
+
   if (!items.length) {
     return (
       <p className="py-10 text-center text-xs text-muted-foreground">
@@ -2699,15 +2749,15 @@ function AuditRecordsTable({
   }
 
   return (
-    <Table className="min-w-[58rem] table-fixed">
+    <Table className="min-w-[66rem] table-fixed">
       <TableHeader>
         <TableRow>
           <TableHead className="w-36">调用时间</TableHead>
-          <TableHead className="w-48">客户邮箱 / Key</TableHead>
+          <TableHead className="w-56">客户邮箱 / API Key</TableHead>
           <TableHead className="w-40">模型 / 入口</TableHead>
-          <TableHead className="w-40">IP 地址</TableHead>
-          <TableHead className="w-72">客户端 / User-Agent</TableHead>
-          <TableHead className="w-32 text-right">Tokens / 费用</TableHead>
+          <TableHead className="w-48">IP 地址</TableHead>
+          <TableHead className="w-80">客户端 / User-Agent</TableHead>
+          <TableHead className="w-28 text-right">Tokens / 费用</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -2720,64 +2770,77 @@ function AuditRecordsTable({
             state: "pending" as const,
           }
           const userDisplay = usageAuditUserDisplay(record.user_id, resolvedUser)
+          const keyDisplay = formatUsageAuditAPIKey(record.api_key_id, record.api_key_name)
           const famLabel = usageAuditClientLabels[record.client_family] ?? record.client_family
+          const isLongUA = record.ua_raw.length > 68
+          const isUAExpanded = expandedUAIds.has(record.id)
 
           return (
             <TableRow key={record.id} className="group">
-              <TableCell className="align-top font-mono text-[11px] text-muted-foreground tabular-nums">
+              <TableCell className="align-top whitespace-normal overflow-hidden font-mono text-[11px] text-muted-foreground tabular-nums">
                 {analyticsTime(record.created_at)}
               </TableCell>
-              <TableCell className="align-top">
+              <TableCell className="align-top whitespace-normal overflow-hidden">
                 <button
                   type="button"
                   onClick={() => onPickUser(resolvedUser)}
                   title={`点击筛选客户 ${userDisplay.primary}`}
-                  className="block max-w-full truncate text-left font-mono text-xs font-medium text-foreground underline-offset-2 hover:text-primary hover:underline"
+                  className="block w-full truncate text-left font-mono text-xs font-medium text-foreground underline-offset-2 hover:text-primary hover:underline"
                 >
                   {userDisplay.primary}
                 </button>
-                <div className="mt-0.5 flex flex-wrap items-center gap-1 font-mono text-[11px] text-muted-foreground">
-                  {userDisplay.secondary && <span>{userDisplay.secondary}</span>}
-                  {userDisplay.secondary && <span>·</span>}
+                <div className="mt-0.5 flex min-w-0 items-center gap-1 font-mono text-[11px] text-muted-foreground">
+                  {userDisplay.secondary && <span className="shrink-0">{userDisplay.secondary}</span>}
+                  {userDisplay.secondary && <span className="shrink-0">·</span>}
                   <button
                     type="button"
                     onClick={() => onFilterKey(record.api_key_id)}
-                    className="underline-offset-2 hover:text-primary hover:underline"
-                    title={`点击筛选 API Key #${record.api_key_id}`}
+                    className="min-w-0 truncate text-left underline-offset-2 hover:text-primary hover:underline"
+                    title={`点击筛选 ${keyDisplay.full}`}
                   >
-                    Key #{record.api_key_id}
+                    {keyDisplay.primary}
+                    {keyDisplay.idTag ? ` (${keyDisplay.idTag})` : ""}
                   </button>
                 </div>
               </TableCell>
-              <TableCell className="align-top whitespace-pre-wrap break-all">
-                <p className="font-mono text-xs font-medium">{record.model || "—"}</p>
+              <TableCell className="align-top whitespace-normal overflow-hidden break-all">
+                <p className="font-mono text-xs font-medium leading-snug">{record.model || "—"}</p>
                 {record.upstream_model && record.upstream_model !== record.model && (
-                  <p className="mt-0.5 font-mono text-[11px] text-amber-700 dark:text-amber-300">
+                  <p className="mt-0.5 font-mono text-[11px] leading-snug text-amber-700 dark:text-amber-300">
                     上游 {record.upstream_model}
                   </p>
                 )}
                 {record.inbound_endpoint && (
-                  <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                  <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={record.inbound_endpoint}>
                     {record.inbound_endpoint}
                   </p>
                 )}
               </TableCell>
-              <TableCell className="align-top whitespace-pre-wrap break-all">
+              <TableCell className="align-top whitespace-normal overflow-hidden">
                 {record.ip_raw ? (
-                  <div className="flex items-start gap-1">
-                    <button
-                      type="button"
-                      className="text-left font-mono text-xs text-foreground underline-offset-2 hover:text-primary hover:underline"
-                      onClick={() => onFilterIP(record.ip_raw, record.ip_ambiguous)}
-                    >
-                      {record.ip_raw}
-                    </button>
+                  <div className="flex min-w-0 items-start gap-1">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          className="min-w-0 flex-1 break-all text-left font-mono text-xs leading-snug text-foreground underline-offset-2 hover:text-primary hover:underline"
+                          onClick={() => onFilterIP(record.ip_raw, record.ip_ambiguous)}
+                        >
+                          {record.ip_raw}
+                        </button>
+                      </TooltipTrigger>
+                      {record.ip_raw.length > 20 && (
+                        <TooltipContent className="max-w-sm break-all font-mono text-[11px]">
+                          {record.ip_raw}
+                        </TooltipContent>
+                      )}
+                    </Tooltip>
                     <button
                       type="button"
                       title="复制原始 IP"
                       aria-label={`复制 IP ${record.ip_raw}`}
                       onClick={() => onCopy(ipCopyKey, record.ip_raw)}
-                      className="mt-0.5 shrink-0 rounded p-0.5 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:text-foreground"
+                      className="mt-0.5 shrink-0 rounded p-0.5 text-muted-foreground opacity-55 transition-opacity group-hover:opacity-100 hover:bg-muted hover:text-foreground"
                     >
                       {copiedKey === ipCopyKey ? (
                         <Check className="size-3 text-emerald-600" />
@@ -2798,44 +2861,68 @@ function AuditRecordsTable({
                   </Badge>
                 )}
               </TableCell>
-              <TableCell className="align-top whitespace-pre-wrap break-all">
+              <TableCell className="align-top whitespace-normal overflow-hidden">
                 <div className="mb-1 flex flex-wrap items-center gap-1.5">
-                  <Badge variant="outline" className="h-5 gap-1 px-1.5 text-[10px] font-medium">
+                  <Badge variant="outline" className="h-5 max-w-full gap-1 px-1.5 text-[10px] font-medium">
                     <span
-                      className={`size-1.5 rounded-full ${familyDotCls[record.client_family] ?? "bg-primary"}`}
+                      className={`size-1.5 shrink-0 rounded-full ${familyDotCls[record.client_family] ?? "bg-primary"}`}
                     />
-                    {famLabel}
-                    {record.client_version ? ` ${record.client_version}` : ""}
+                    <span className="truncate">
+                      {famLabel}
+                      {record.client_version ? ` ${record.client_version}` : ""}
+                    </span>
                   </Badge>
                 </div>
                 {record.ua_raw ? (
-                  <div className="flex items-start gap-1">
-                    <button
-                      type="button"
-                      className="text-left font-mono text-[11px] leading-relaxed text-muted-foreground underline-offset-2 hover:text-primary hover:underline"
-                      onClick={() => onFilterUA(record.ua_raw)}
-                    >
-                      {record.ua_raw}
-                    </button>
-                    <button
-                      type="button"
-                      title="复制完整 UA"
-                      aria-label="复制完整 UA"
-                      onClick={() => onCopy(uaCopyKey, record.ua_raw)}
-                      className="mt-0.5 shrink-0 rounded p-0.5 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:text-foreground"
-                    >
-                      {copiedKey === uaCopyKey ? (
-                        <Check className="size-3 text-emerald-600" />
-                      ) : (
-                        <Copy className="size-3" />
-                      )}
-                    </button>
+                  <div className="space-y-0.5">
+                    <div className="flex min-w-0 items-start gap-1">
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            className={`min-w-0 flex-1 break-all text-left font-mono text-[11px] leading-relaxed text-muted-foreground underline-offset-2 hover:text-primary hover:underline ${
+                              isLongUA && !isUAExpanded ? "line-clamp-2" : ""
+                            }`}
+                            onClick={() => onFilterUA(record.ua_raw)}
+                          >
+                            {record.ua_raw}
+                          </button>
+                        </TooltipTrigger>
+                        {isLongUA && !isUAExpanded && (
+                          <TooltipContent className="max-w-md break-all font-mono text-[11px]">
+                            {record.ua_raw}
+                          </TooltipContent>
+                        )}
+                      </Tooltip>
+                      <button
+                        type="button"
+                        title="复制完整 UA"
+                        aria-label="复制完整 UA"
+                        onClick={() => onCopy(uaCopyKey, record.ua_raw)}
+                        className="mt-0.5 shrink-0 rounded p-0.5 text-muted-foreground opacity-55 transition-opacity group-hover:opacity-100 hover:bg-muted hover:text-foreground"
+                      >
+                        {copiedKey === uaCopyKey ? (
+                          <Check className="size-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="size-3" />
+                        )}
+                      </button>
+                    </div>
+                    {isLongUA && (
+                      <button
+                        type="button"
+                        onClick={() => toggleExpandUA(record.id)}
+                        className="text-[10px] font-medium text-primary/80 hover:text-primary hover:underline"
+                      >
+                        {isUAExpanded ? "收起完整 UA" : "展开完整 UA"}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <span className="text-[11px] text-muted-foreground">未上报 UA</span>
                 )}
               </TableCell>
-              <TableCell className="align-top text-right tabular-nums">
+              <TableCell className="align-top whitespace-normal overflow-hidden text-right tabular-nums">
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <span className="cursor-help font-mono text-xs font-medium">

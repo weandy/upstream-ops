@@ -1141,6 +1141,7 @@ export interface SiteOpsUsageAuditItem {
   id: SiteOpsUsageAuditID
   user_id: SiteOpsUsageAuditID
   api_key_id: SiteOpsUsageAuditID
+  api_key_name: string
   account_id: SiteOpsUsageAuditID
   group_id: SiteOpsUsageAuditID | null
   created_at: string
@@ -1190,7 +1191,7 @@ export interface SiteOpsUsageAuditClientBucket extends SiteOpsUsageAuditCounts {
 
 export interface SiteOpsUsageAuditUserBucket extends SiteOpsUsageAuditCounts, SiteOpsUsageAuditUser {}
 
-export type SiteOpsUsageAuditClue = { requests: number } & (
+export type SiteOpsUsageAuditClue = { requests: number; api_key_name: string } & (
   | { kind: "multi_ip_key"; api_key_id: SiteOpsUsageAuditID; ip_addresses: string[]; users?: SiteOpsUsageAuditUser[] }
   | {
       kind: "multi_client_family_key"
@@ -1359,6 +1360,7 @@ export interface SiteOpsUsageAuditAnomalyCollisionWindow {
   start_at: string
   end_at: string
   api_key_id: SiteOpsUsageAuditID
+  api_key_name: string
   subnet_count: number
   ip_count: number
   requests: number
@@ -1395,6 +1397,7 @@ export interface SiteOpsUsageAuditAnomalyPeakWindow {
 
 export interface SiteOpsUsageAuditAnomalyKeyBreakdown {
   api_key_id: SiteOpsUsageAuditID
+  api_key_name: string
   requests: number
   actual_cost: number
   unique_ips: number

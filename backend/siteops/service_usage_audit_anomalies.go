@@ -354,12 +354,13 @@ func (s *Service) UsageAuditAnomalyUserDetail(ctx context.Context, id uint, req 
 	if err != nil {
 		return out, err
 	}
-	if err := s.checkAnomalySnapshot(ctx, snap); err != nil {
-		return out, err
-	}
-	return UsageAuditAnomalyDetailResult{
+	out = UsageAuditAnomalyDetailResult{
 		UsageAuditAnomalyResultMeta: snap.meta, UsageAuditAnomalyUser: u.result(auditUserOrPending(directory, int64(req.UserID)), thresholds),
 		CollisionWindows: evidence.collisions, SharedIPs: shared, HourlyActivity: evidence.hours, Peak10mWindow: &u.peak,
 		KeyBreakdowns: evidence.keyBreakdowns(u, thresholds), TopIPs: evidence.topIPs(), TopUAs: evidence.topUAs(), EvidenceSamples: samples,
-	}, nil
+	}
+	if err := s.fillAnomalyDetailKeyNames(ctx, filter, &out); err != nil {
+		return UsageAuditAnomalyDetailResult{}, err
+	}
+	return out, s.checkAnomalySnapshot(ctx, snap)
 }

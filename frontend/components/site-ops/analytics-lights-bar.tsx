@@ -112,6 +112,7 @@ export function AnalyticsLightsBar({
   config,
   busy,
   disabled,
+  compact = false,
   onCheck,
   onOpenRiskControl,
 }: {
@@ -120,6 +121,7 @@ export function AnalyticsLightsBar({
   config?: SiteOpsAnalyticsConfig
   busy: boolean
   disabled: boolean
+  compact?: boolean
   onCheck: () => void
   onOpenRiskControl?: () => void
 }) {
@@ -157,43 +159,51 @@ export function AnalyticsLightsBar({
   const nearPct = config?.near_full_pct ?? 85
   const lowPct = config?.under_use_pct ?? 35
 
+  const pills = (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <StatusPill
+        title="风控"
+        level={riskLevel(risk)}
+        quality={risk?.quality}
+        detail={riskDetail}
+        tooltip={riskTooltip}
+        onClick={onOpenRiskControl}
+      />
+      <StatusPill
+        title="备份"
+        level={backup?.level ?? "unknown"}
+        quality={backup?.quality}
+        detail={backupDetail}
+        tooltip={backupTooltip}
+      />
+      <Button
+        variant="outline"
+        size="sm"
+        className="h-6 rounded-full border-dashed px-2 text-[11px] text-muted-foreground hover:text-foreground"
+        onClick={onCheck}
+        disabled={busy || disabled}
+      >
+        {busy
+          ? "检查通道…"
+          : capability?.state === "supported"
+            ? "通道监控正常"
+            : capability?.state === "ops_disabled"
+              ? "通道监控未开启"
+              : "检查通道监控"}
+      </Button>
+    </div>
+  )
+
+  if (compact) {
+    return pills
+  }
+
   return (
     <section
       aria-label="站点运行状态与预测规则"
       className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border bg-card px-3.5 py-2.5 text-xs shadow-xs"
     >
-      <div className="flex flex-wrap items-center gap-2">
-        <StatusPill
-          title="风控"
-          level={riskLevel(risk)}
-          quality={risk?.quality}
-          detail={riskDetail}
-          tooltip={riskTooltip}
-          onClick={onOpenRiskControl}
-        />
-        <StatusPill
-          title="备份"
-          level={backup?.level ?? "unknown"}
-          quality={backup?.quality}
-          detail={backupDetail}
-          tooltip={backupTooltip}
-        />
-        <Button
-          variant="outline"
-          size="sm"
-          className="h-7 rounded-full border-dashed px-2.5 text-xs text-muted-foreground hover:text-foreground"
-          onClick={onCheck}
-          disabled={busy || disabled}
-        >
-          {busy
-            ? "检查通道监控…"
-            : capability?.state === "supported"
-              ? "通道监控已开启"
-              : capability?.state === "ops_disabled"
-                ? "通道监控未开启"
-                : "检查通道监控"}
-        </Button>
-      </div>
+      {pills}
       <span className="rounded-md bg-muted/45 px-2.5 py-1 text-[11px] text-muted-foreground tabular-nums">
         接近用满 ≥{nearPct}% · 偏低 &lt;{lowPct}% · 峰值并发每分钟采样
       </span>

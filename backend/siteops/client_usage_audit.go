@@ -3,14 +3,17 @@ package siteops
 import (
 	"context"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 )
 
 var _ UsageAuditClient = (*Client)(nil)
 
+var auditNamedSecret = regexp.MustCompile(`(?i)\b(?:app[-_]secret|smtp[-_](?:password|pass|passwd)|admin[-_]key)["']?[ \t]*[:=]`)
+
 func isUsageAuditEndpoint(endpoint string) bool {
-	return endpoint == EndpointUsageLogs || endpoint == endpointAuditUser || endpoint == endpointAuditUsers
+	return endpoint == EndpointUsageLogs || endpoint == endpointAuditUser || endpoint == endpointAuditUsers || endpoint == endpointAuditAPIKeys
 }
 
 func (c *Client) FetchUsageLogsPage(ctx context.Context, target TargetEndpoint, q UsageAuditPageQuery) (UsageAuditPage, UpstreamFetchMeta, error) {
@@ -31,24 +34,53 @@ func (c *Client) FetchUsageLogsPage(ctx context.Context, target TargetEndpoint, 
 		if err != nil {
 			return page, err
 		}
-		for _, row := range page.Items {
+		for i, row := range page.Items {
 			if auditCredentialEcho(target.APIKey, row.IPAddress, row.UserAgent, row.Model, row.UpstreamModel, row.InboundEndpoint) {
 				return UsageAuditPage{}, errInvalidPayload
 			}
+			page.Items[i].APIKeyName = usageAuditAPIKeyName(row.APIKeyName, target.APIKey)
 		}
 		return page, nil
 	})
 }
 
 func auditCredentialEcho(key string, values ...string) bool {
-	if key != "" {
-		for _, v := range values {
-			if strings.Contains(v, key) {
-				return true
-			}
+	for _, v := range values {
+		if (key != "" && strings.Contains(v, key)) || credentialToken.MatchString(v) ||
+			secretHeader.MatchString(v) || secretField.MatchString(v) || bearerToken.MatchString(v) ||
+			urlCredentials.MatchString(v) || auditNamedSecret.MatchString(v) {
+			return true
 		}
 	}
 	return false
+}
+
+const auditAPIKeyPageSize = 100
+
+type usageAuditAPIKeyRecord struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+type usageAuditAPIKeyClient interface {
+	FetchUsageAuditAPIKeys(context.Context, TargetEndpoint, int64, int) (AnalyticsPage[usageAuditAPIKeyRecord], UpstreamFetchMeta, error)
+}
+
+func (c *Client) FetchUsageAuditAPIKeys(ctx context.Context, t TargetEndpoint, userID int64, page int) (AnalyticsPage[usageAuditAPIKeyRecord], UpstreamFetchMeta, error) {
+	path := "/users/" + strconv.FormatInt(userID, 10) + "/api-keys"
+	spec := requestSpec{endpoint: endpointAuditAPIKeys, method: http.MethodGet, path: adminPath + path + "?" + pageParams(page, auditAPIKeyPageSize).Encode(),
+		policy: cachePolicyNoCache, lowPriority: true, bypassFlight: true}
+	return fetchSpec(c, ctx, t, spec, func(raw []byte) (AnalyticsPage[usageAuditAPIKeyRecord], error) {
+		out, err := projectDirectoryPage(raw, page, auditAPIKeyPageSize, []string{"items", "api_keys", "keys", "rows", "list"},
+			func(row usageAuditAPIKeyRecord) (usageAuditAPIKeyRecord, bool) {
+				row.Name = usageAuditAPIKeyName(row.Name, t.APIKey)
+				return row, row.ID > 0
+			})
+		if err == nil && (out.Truncated || out.Page != page || (out.Total != nil && *out.Total < 0)) {
+			err = errInvalidPayload
+		}
+		return out, err
+	})
 }
 
 func auditUserProjection(w userWire, key string) (usageAuditUserRecord, error) {

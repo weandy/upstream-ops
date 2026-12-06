@@ -96,6 +96,7 @@ test("取证摘要原样保留原始邮箱、原始 IP 与原始 UA 不做脱敏
         start_at: "2026-12-05T06:00:00Z",
         end_at: "2026-12-05T06:10:00Z",
         api_key_id: "18",
+        api_key_name: "MacBook-Prod",
         subnet_count: 3,
         ip_count: 3,
         requests: 42,
@@ -154,6 +155,7 @@ test("取证摘要原样保留原始邮箱、原始 IP 与原始 UA 不做脱敏
   const report = buildAnomalyEvidenceReport(detail)
   assert.match(report, /alice\.full@example\.com/)
   assert.match(report, /bob\.partner@example\.com/)
+  assert.match(report, /MacBook-Prod \(#18\)/)
   assert.match(report, /203\.0\.113\.10/)
   assert.match(report, /198\.51\.100\.7/)
   assert.match(report, /claude-cli\/1\.0\.42 \(darwin arm64\)/)

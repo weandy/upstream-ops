@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 import {
   Activity,
   BrainCircuit,
+  Calendar,
+  ChevronDown,
+  ChevronRight,
   Fingerprint,
   Image as ImageIcon,
   Loader2,
@@ -512,51 +515,10 @@ export function HistoryDrawer({
               </TabsContent>
 
               <TabsContent value="pelican" className="mt-0 space-y-2.5">
-                <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                  所有 AI 生成的画鹈鹕 SVG 均在空 sandbox iframe 中隔离渲染，彻底阻断脚本与外链请求。
-                </div>
-                {!runsReady ? (
-                  <PendingHint />
-                ) : visibleRuns.length === 0 ? (
-                  <EmptyHint text="暂无画鹈鹕 SVG 记录。" />
-                ) : (
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    {visibleRuns.slice(0, 12).map((r) => {
-                      const st = statusBadgeProps(r.status)
-                      return (
-                        <div
-                          key={r.id}
-                          className="overflow-hidden rounded-xl border border-border bg-card"
-                        >
-                          {r.status === "normal" ? (
-                            <PelicanSandboxFrame
-                              runUUID={r.run_uuid}
-                              className="rounded-none border-0 border-b"
-                            />
-                          ) : (
-                            <div className="flex aspect-[4/3] items-center justify-center border-b border-border bg-muted/30 p-4 text-center text-xs text-muted-foreground">
-                              {r.error_message || r.summary}
-                            </div>
-                          )}
-                          <div className="space-y-1 p-3 text-xs">
-                            <div className="flex items-center justify-between gap-2">
-                              <Badge variant="outline" className={st.className}>
-                                {st.label}
-                              </Badge>
-                              <span className="font-mono text-[11px] text-muted-foreground">
-                                {formatDurationMS(r.latency_ms)} ·{" "}
-                                {dateTime(r.observed_at)}
-                              </span>
-                            </div>
-                            <p className="truncate font-mono text-[11px] text-muted-foreground">
-                              {r.model_name} · {r.output_tokens} tokens
-                            </p>
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
+                <PelicanDayGroupedGallery
+                  runs={visibleRuns}
+                  runsReady={runsReady}
+                />
               </TabsContent>
 
               <TabsContent value="custom_prompt" className="mt-0 space-y-2.5">
@@ -667,6 +629,269 @@ function EmptyHint({ text }: { text: string }) {
   return (
     <div className="rounded-lg border border-dashed border-border px-4 py-10 text-center text-xs text-muted-foreground">
       {text}
+    </div>
+  )
+}
+
+const pelicanDateFmt = new Intl.DateTimeFormat("en", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+})
+
+const pelicanWeekdayFmt = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  weekday: "short",
+})
+
+function shanghaiDayKey(date: Date): string {
+  const parts = pelicanDateFmt.formatToParts(date)
+  const get = (t: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === t)?.value ?? ""
+  return `${get("year")}-${get("month")}-${get("day")}`
+}
+
+interface PelicanDayGroup {
+  date: string
+  label: string
+  shortLabel: string
+  weekday: string
+  items: ProbeIntelligenceRun[]
+  normalCount: number
+  failedCount: number
+}
+
+function PelicanDayGroupedGallery({
+  runs,
+  runsReady,
+}: {
+  runs: ProbeIntelligenceRun[]
+  runsReady: boolean
+}) {
+  const [selectedDay, setSelectedDay] = useState<string>("all")
+  const [onlyNormal, setOnlyNormal] = useState(false)
+  const [collapsedDays, setCollapsedDays] = useState<Set<string>>(() => new Set())
+
+  const { dayGroups, totalItems, reusedHidden } = useMemo(() => {
+    let reused = 0
+    const nonReused: ProbeIntelligenceRun[] = []
+    for (const r of runs) {
+      if (r.reused_from_run_id != null) {
+        reused++
+        continue
+      }
+      if (onlyNormal && r.status !== "normal") continue
+      nonReused.push(r)
+    }
+
+    const now = new Date()
+    const todayKey = shanghaiDayKey(now)
+    const yesterdayKey = shanghaiDayKey(new Date(now.getTime() - 86_400_000))
+
+    const groups: PelicanDayGroup[] = []
+    const byDate = new Map<string, PelicanDayGroup>()
+
+    for (const r of nonReused) {
+      const ms = Date.parse(r.observed_at)
+      const d = Number.isFinite(ms) ? new Date(ms) : now
+      const dateKey = shanghaiDayKey(d)
+      let g = byDate.get(dateKey)
+      if (!g) {
+        const label = dateKey === todayKey ? "今天" : dateKey === yesterdayKey ? "昨天" : dateKey
+        const shortLabel =
+          dateKey === todayKey ? "今天" : dateKey === yesterdayKey ? "昨天" : dateKey.slice(5)
+        g = {
+          date: dateKey,
+          label,
+          shortLabel,
+          weekday: pelicanWeekdayFmt.format(d),
+          items: [],
+          normalCount: 0,
+          failedCount: 0,
+        }
+        byDate.set(dateKey, g)
+        groups.push(g)
+      }
+      g.items.push(r)
+      if (r.status === "normal") g.normalCount++
+      else g.failedCount++
+    }
+
+    return { dayGroups: groups, totalItems: nonReused.length, reusedHidden: reused }
+  }, [runs, onlyNormal])
+
+  const effectiveDay =
+    selectedDay !== "all" && dayGroups.some((g) => g.date === selectedDay) ? selectedDay : "all"
+
+  const visibleGroups =
+    effectiveDay === "all" ? dayGroups : dayGroups.filter((g) => g.date === effectiveDay)
+
+  function toggleCollapse(date: string) {
+    setCollapsedDays((prev) => {
+      const next = new Set(prev)
+      if (next.has(date)) next.delete(date)
+      else next.add(date)
+      return next
+    })
+  }
+
+  if (!runsReady) return <PendingHint />
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-2">
+          <span>
+            共 <strong className="text-foreground">{totalItems}</strong> 幅 ·{" "}
+            <strong className="text-foreground">{dayGroups.length}</strong> 天（UTC+8 按日分组）
+          </span>
+          {reusedHidden > 0 && (
+            <span className="text-[11px] opacity-80">已隐藏 {reusedHidden} 条缓存复用副本</span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => setOnlyNormal((v) => !v)}
+          className={cn(
+            "rounded-md border px-2 py-0.5 text-[11px] transition-colors",
+            onlyNormal
+              ? "border-primary/50 bg-primary/10 font-medium text-primary"
+              : "border-border bg-background text-muted-foreground hover:text-foreground",
+          )}
+        >
+          {onlyNormal ? "仅看成功画面（已开）" : "仅看成功画面"}
+        </button>
+      </div>
+
+      {dayGroups.length === 0 ? (
+        <EmptyHint text={onlyNormal ? "当前没有成功的画鹈鹕 SVG 记录。" : "暂无画鹈鹕 SVG 记录。"} />
+      ) : (
+        <>
+          {/* 日期快速切换条（对齐公开页 /embed/pelican 设计） */}
+          {dayGroups.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSelectedDay("all")}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] tabular-nums transition-colors",
+                  effectiveDay === "all"
+                    ? "border-primary bg-primary text-primary-foreground font-medium"
+                    : "border-border bg-background text-muted-foreground hover:text-foreground",
+                )}
+              >
+                全部
+                <span className="font-mono text-[10px] opacity-85">{totalItems}</span>
+              </button>
+              {dayGroups.map((g) => {
+                const active = effectiveDay === g.date
+                return (
+                  <button
+                    key={g.date}
+                    type="button"
+                    onClick={() => setSelectedDay(g.date)}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] tabular-nums transition-colors",
+                      active
+                        ? "border-primary bg-primary text-primary-foreground font-medium"
+                        : "border-border bg-background text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <span>{g.shortLabel}</span>
+                    <span className="font-mono text-[10px] opacity-85">{g.items.length}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {/* 按自然日分组的可折叠画廊 */}
+          <div className="space-y-3">
+            {visibleGroups.map((group) => {
+              const collapsed = effectiveDay === "all" && collapsedDays.has(group.date)
+              return (
+                <section
+                  key={group.date}
+                  className="overflow-hidden rounded-xl border border-border bg-card/60"
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleCollapse(group.date)}
+                    className="flex w-full items-center justify-between gap-2 border-b border-border/70 bg-muted/25 px-3.5 py-2 text-left text-xs transition-colors hover:bg-muted/45"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      {collapsed ? (
+                        <ChevronRight className="size-3.5 text-muted-foreground" />
+                      ) : (
+                        <ChevronDown className="size-3.5 text-muted-foreground" />
+                      )}
+                      <Calendar className="size-3.5 text-primary" />
+                      <span className="font-semibold text-foreground">{group.label}</span>
+                      <span className="text-muted-foreground">{group.weekday}</span>
+                      {group.label !== group.date && (
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {group.date}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 tabular-nums">
+                      <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
+                        {group.items.length} 幅
+                      </Badge>
+                      {group.failedCount > 0 && (
+                        <Badge
+                          variant="outline"
+                          className="h-5 border-rose-500/35 bg-rose-500/10 px-1.5 text-[10px] text-rose-700 dark:text-rose-300"
+                        >
+                          {group.failedCount} 异常
+                        </Badge>
+                      )}
+                    </div>
+                  </button>
+
+                  {!collapsed && (
+                    <div className="grid gap-3 p-3 sm:grid-cols-2">
+                      {group.items.map((r) => {
+                        const st = statusBadgeProps(r.status)
+                        return (
+                          <div
+                            key={r.id}
+                            className="overflow-hidden rounded-xl border border-border bg-card"
+                          >
+                            {r.status === "normal" ? (
+                              <PelicanSandboxFrame
+                                runUUID={r.run_uuid}
+                                className="rounded-none border-0 border-b"
+                              />
+                            ) : (
+                              <div className="flex aspect-[4/3] items-center justify-center border-b border-border bg-muted/30 p-4 text-center text-xs text-muted-foreground">
+                                {r.error_message || r.summary}
+                              </div>
+                            )}
+                            <div className="space-y-1 p-3 text-xs">
+                              <div className="flex items-center justify-between gap-2">
+                                <Badge variant="outline" className={st.className}>
+                                  {st.label}
+                                </Badge>
+                                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                                  {formatDurationMS(r.latency_ms)} · {dateTime(r.observed_at)}
+                                </span>
+                              </div>
+                              <p className="truncate font-mono text-[11px] text-muted-foreground">
+                                {r.model_name} · {r.output_tokens} tokens
+                              </p>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </section>
+              )
+            })}
+          </div>
+        </>
+      )}
     </div>
   )
 }

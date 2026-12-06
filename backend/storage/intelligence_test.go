@@ -5,6 +5,33 @@ import (
 	"time"
 )
 
+func TestLivenessGenerationDurationMigration(t *testing.T) {
+	db := openTestDB(t)
+	if err := db.Exec("ALTER TABLE probe_liveness_samples DROP COLUMN generation_ms").Error; err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	err := db.Exec(`INSERT INTO probe_liveness_samples (target_id, success, first_token_ms, latency_ms, output_tokens, tps, observed_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, 1, true, 800, 1200, 20, 50, at).Error
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewProbeLivenessSamples(db)
+	sample := &ProbeLivenessSample{TargetID: 1, Success: true, FirstTokenMS: 500, LatencyMS: 1300,
+		GenerationMS: 200, OutputTokens: 21, TPS: 100, ObservedAt: at.Add(time.Minute)}
+	if err = repo.Append(sample); err != nil {
+		t.Fatal(err)
+	}
+	samples, err := repo.ListByTargetSince(1, at.Add(-time.Second))
+	if err != nil || len(samples) != 2 || samples[0].GenerationMS != 0 || samples[0].TPS != 50 ||
+		samples[1].GenerationMS != 200 || samples[1].TPS != 100 {
+		t.Fatal(samples, err)
+	}
+}
+
 func TestIntelligenceAutoMigrateAndTargetCRUD(t *testing.T) {
 	db := openTestDB(t)
 	// 重复执行 AutoMigrate 必须幂等。

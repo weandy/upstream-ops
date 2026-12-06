@@ -261,3 +261,24 @@ test("常规 2 分钟内实时尾差不误报缺失时段，历史缺口与同�
   )
 })
 
+test("API Key 名称格式化保留原值并兼容无名与未绑定场景", async () => {
+  const { formatUsageAuditAPIKey } = await import(
+    new URL("./site-ops-analytics.ts", import.meta.url).href
+  )
+  assert.deepEqual(formatUsageAuditAPIKey("18", "MacBook Pro "), {
+    primary: "MacBook Pro ",
+    idTag: "#18",
+    full: "MacBook Pro  (#18)",
+  })
+  assert.deepEqual(formatUsageAuditAPIKey("18", ""), {
+    primary: "Key #18",
+    idTag: "",
+    full: "Key #18",
+  })
+  assert.deepEqual(formatUsageAuditAPIKey("0", ""), {
+    primary: "未绑定 Key",
+    idTag: "#0",
+    full: "未绑定 Key (#0)",
+  })
+})
+

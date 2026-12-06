@@ -380,7 +380,12 @@ export function buildAnomalyEvidenceReport(detail: SiteOpsUsageAuditAnomalyDetai
   if (detail.collision_windows.length > 0) {
     lines.push("", `【短时跨网段并发时段（展示前 ${Math.min(detail.collision_windows.length, 5)} 条）】`)
     for (const cw of detail.collision_windows.slice(0, 5)) {
-      const keyTag = cw.api_key_id === "0" ? "无 Key" : `Key #${cw.api_key_id}`
+      const keyTag =
+        cw.api_key_id === "0"
+          ? "无 Key"
+          : cw.api_key_name
+            ? `${cw.api_key_name} (#${cw.api_key_id})`
+            : `Key #${cw.api_key_id}`
       const ipList = cw.ips
         .map((entry) => `${entry.ip_raw || entry.ip}[${entry.subnet}](${entry.requests}次)`)
         .join("、")

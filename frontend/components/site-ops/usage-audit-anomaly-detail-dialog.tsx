@@ -34,6 +34,7 @@ import type { ApiError } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
 import { formatTokens, money } from "@/lib/format"
 import {
+  formatUsageAuditAPIKey,
   hasMeaningfulUsageAuditGap,
   usageAuditClientLabels,
   usageAuditUserDisplay,
@@ -114,6 +115,7 @@ export function UsageAuditAnomalyDetailDialog({
   const [error, setError] = useState("")
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [samplesExpanded, setSamplesExpanded] = useState(false)
+  const [expandedSampleUAIds, setExpandedSampleUAIds] = useState<Set<string>>(() => new Set())
 
   const copyTimerRef = useRef<number | null>(null)
   const authRef = useRef(onAuthRequired)
@@ -134,10 +136,12 @@ export function UsageAuditAnomalyDetailDialog({
     if (open && initialUserId) {
       setHistory([initialUserId])
       setSamplesExpanded(false)
+      setExpandedSampleUAIds(new Set())
     } else if (!open) {
       setHistory([])
       setDetail(null)
       setError("")
+      setExpandedSampleUAIds(new Set())
     }
   }, [open, initialUserId])
 
@@ -214,11 +218,22 @@ export function UsageAuditAnomalyDetailDialog({
     if (!userId || userId === activeUserId) return
     setHistory((prev) => [...prev, userId])
     setSamplesExpanded(false)
+    setExpandedSampleUAIds(new Set())
   }
 
   function stepBack() {
     setHistory((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev))
     setSamplesExpanded(false)
+    setExpandedSampleUAIds(new Set())
+  }
+
+  function toggleSampleUA(id: string) {
+    setExpandedSampleUAIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
   }
 
   const userDisplay = detail
@@ -568,106 +583,138 @@ export function UsageAuditAnomalyDetailDialog({
                   </div>
 
                   <div className="space-y-2">
-                    {detail.collision_windows.map((cw, idx) => (
-                      <div
-                        key={`${cw.api_key_id}:${cw.start_at}:${idx}`}
-                        className="rounded-lg border bg-background p-3 text-xs"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono font-semibold tabular-nums">
-                              {analyticsTime(cw.start_at)} ~ {analyticsTime(cw.end_at)}
-                            </span>
-                            {cw.api_key_id !== "0" ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onJumpToLogs({ userId: detail.user_id, apiKeyId: cw.api_key_id })
-                                  onOpenChange(false)
-                                }}
-                                className="inline-flex items-center gap-1 rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] hover:border-primary/50 hover:text-primary"
-                              >
-                                <KeyRound className="size-3" />
-                                Key #{cw.api_key_id}
-                              </button>
-                            ) : (
-                              <Badge variant="outline" className="font-mono text-[10px]">
-                                无 Key
+                    {detail.collision_windows.map((cw, idx) => {
+                      const keyDisp = formatUsageAuditAPIKey(cw.api_key_id, cw.api_key_name)
+                      return (
+                        <div
+                          key={`${cw.api_key_id}:${cw.start_at}:${idx}`}
+                          className="rounded-lg border bg-background p-3 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                            <div className="flex min-w-0 flex-wrap items-center gap-2">
+                              <span className="font-mono font-semibold tabular-nums">
+                                {analyticsTime(cw.start_at)} ~ {analyticsTime(cw.end_at)}
+                              </span>
+                              {cw.api_key_id !== "0" ? (
+                                <button
+                                  type="button"
+                                  title={`筛选该 Key 明细：${keyDisp.full}`}
+                                  onClick={() => {
+                                    onJumpToLogs({ userId: detail.user_id, apiKeyId: cw.api_key_id })
+                                    onOpenChange(false)
+                                  }}
+                                  className="inline-flex max-w-xs min-w-0 items-center gap-1 rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] hover:border-primary/50 hover:text-primary"
+                                >
+                                  <KeyRound className="size-3 shrink-0" />
+                                  <span className="truncate">{keyDisp.primary}</span>
+                                  {keyDisp.idTag && (
+                                    <span className="shrink-0 text-[10px] text-muted-foreground">
+                                      ({keyDisp.idTag})
+                                    </span>
+                                  )}
+                                </button>
+                              ) : (
+                                <Badge variant="outline" className="font-mono text-[10px]">
+                                  无 Key
+                                </Badge>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 flex-wrap items-center gap-1.5 tabular-nums">
+                              <Badge variant="outline" className="border-destructive/40 bg-destructive/10 text-[10px] text-destructive">
+                                {cw.subnet_count} 网段 / {cw.ip_count} IP
                               </Badge>
-                            )}
+                              <span className="font-mono text-[11px] text-muted-foreground">
+                                {cw.requests} 次
+                              </span>
+                            </div>
                           </div>
-                          <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
-                            <Badge variant="outline" className="border-destructive/40 bg-destructive/10 text-[10px] text-destructive">
-                              {cw.subnet_count} 网段 / {cw.ip_count} IP
-                            </Badge>
-                            <span className="font-mono text-[11px] text-muted-foreground">
-                              {cw.requests} 次
-                            </span>
-                          </div>
-                        </div>
 
-                        <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
-                          {cw.ips.map((entry) => {
-                            const ipKey = `cw-ip:${idx}:${entry.ip}`
-                            return (
-                              <div
-                                key={entry.ip}
-                                className="rounded-md border bg-muted/20 px-2.5 py-2"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <div className="flex min-w-0 items-center gap-1.5">
-                                    <span className="truncate font-mono font-medium">
+                          <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
+                            {cw.ips.map((entry) => {
+                              const ipKey = `cw-ip:${idx}:${entry.ip}`
+                              return (
+                                <div
+                                  key={entry.ip}
+                                  className="min-w-0 overflow-hidden rounded-md border bg-muted/20 px-2.5 py-2"
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <span className="min-w-0 flex-1 break-all font-mono text-[11px] font-medium leading-snug text-foreground">
                                       {entry.ip_raw || entry.ip}
                                     </span>
-                                    <Badge variant="secondary" className="h-4 shrink-0 px-1 font-mono text-[10px]">
+                                    <div className="flex shrink-0 items-center gap-1">
+                                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                                        {entry.requests} 次
+                                      </span>
+                                      <button
+                                        type="button"
+                                        title="复制原始 IP"
+                                        onClick={() => void handleCopy(ipKey, entry.ip_raw || entry.ip)}
+                                        className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
+                                      >
+                                        {copiedKey === ipKey ? (
+                                          <Check className="size-3 text-emerald-600" />
+                                        ) : (
+                                          <Copy className="size-3" />
+                                        )}
+                                      </button>
+                                    </div>
+                                  </div>
+                                  <div className="mt-1 flex flex-wrap items-center gap-1">
+                                    <Badge
+                                      variant="secondary"
+                                      className="h-auto max-w-full break-all px-1 py-0 font-mono text-[10px] leading-4"
+                                    >
                                       {entry.subnet}
                                     </Badge>
-                                  </div>
-                                  <div className="flex shrink-0 items-center gap-1">
-                                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                                      {entry.requests} 次
-                                    </span>
-                                    <button
-                                      type="button"
-                                      title="复制原始 IP"
-                                      onClick={() => void handleCopy(ipKey, entry.ip_raw || entry.ip)}
-                                      className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
-                                    >
-                                      {copiedKey === ipKey ? (
-                                        <Check className="size-3 text-emerald-600" />
-                                      ) : (
-                                        <Copy className="size-3" />
-                                      )}
-                                    </button>
-                                  </div>
-                                </div>
-                                {entry.client_families.length > 0 && (
-                                  <div className="mt-1 flex flex-wrap gap-1">
                                     {entry.client_families.map((fam) => (
                                       <Badge key={fam} variant="outline" className="h-4 px-1 text-[10px]">
                                         {clientFamilyLabel(fam)}
                                       </Badge>
                                     ))}
                                   </div>
-                                )}
-                                {entry.ua_samples.length > 0 && (
-                                  <div className="mt-1 space-y-0.5">
-                                    {entry.ua_samples.map((ua, uIdx) => (
-                                      <p
-                                        key={`${uIdx}:${ua}`}
-                                        className="break-all font-mono text-[10px] leading-snug text-muted-foreground"
-                                      >
-                                        {ua}
-                                      </p>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            )
-                          })}
+                                  {entry.ua_samples.length > 0 && (
+                                    <div className="mt-1.5 space-y-1">
+                                      {entry.ua_samples.map((ua, uIdx) => {
+                                        const uaCopyKey = `cw-ua:${idx}:${entry.ip}:${uIdx}`
+                                        return (
+                                          <div
+                                            key={`${uIdx}:${ua}`}
+                                            className="flex min-w-0 items-start gap-1"
+                                          >
+                                            <Tooltip>
+                                              <TooltipTrigger asChild>
+                                                <p className="min-w-0 flex-1 line-clamp-2 break-all font-mono text-[10px] leading-snug text-muted-foreground">
+                                                  {ua}
+                                                </p>
+                                              </TooltipTrigger>
+                                              <TooltipContent className="max-w-md break-all font-mono text-[11px]">
+                                                {ua}
+                                              </TooltipContent>
+                                            </Tooltip>
+                                            <button
+                                              type="button"
+                                              title="复制原始 UA"
+                                              onClick={() => void handleCopy(uaCopyKey, ua)}
+                                              className="mt-0.5 shrink-0 rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
+                                            >
+                                              {copiedKey === uaCopyKey ? (
+                                                <Check className="size-3 text-emerald-600" />
+                                              ) : (
+                                                <Copy className="size-3" />
+                                              )}
+                                            </button>
+                                          </div>
+                                        )
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              )
+                            })}
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 </section>
               )}
@@ -692,34 +739,36 @@ export function UsageAuditAnomalyDetailDialog({
                     {detail.shared_ips.map((sip) => {
                       const copyId = `sip:${sip.ip}`
                       return (
-                        <div key={sip.ip} className="rounded-lg border bg-muted/15 p-3 text-xs">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-mono font-semibold text-foreground">
-                                {sip.ip_raw || sip.ip}
-                              </span>
-                              <button
-                                type="button"
-                                title="复制 IP"
-                                onClick={() => void handleCopy(copyId, sip.ip_raw || sip.ip)}
-                                className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
-                              >
-                                {copiedKey === copyId ? (
-                                  <Check className="size-3 text-emerald-600" />
-                                ) : (
-                                  <Copy className="size-3" />
-                                )}
-                              </button>
-                              <span className="text-[11px] text-muted-foreground tabular-nums">
+                        <div key={sip.ip} className="min-w-0 overflow-hidden rounded-lg border bg-muted/15 p-3 text-xs">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex min-w-0 items-start gap-1.5">
+                                <span className="min-w-0 break-all font-mono font-semibold leading-snug text-foreground">
+                                  {sip.ip_raw || sip.ip}
+                                </span>
+                                <button
+                                  type="button"
+                                  title="复制 IP"
+                                  onClick={() => void handleCopy(copyId, sip.ip_raw || sip.ip)}
+                                  className="mt-0.5 shrink-0 rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
+                                >
+                                  {copiedKey === copyId ? (
+                                    <Check className="size-3 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="size-3" />
+                                  )}
+                                </button>
+                              </div>
+                              <p className="text-[11px] text-muted-foreground tabular-nums">
                                 本人 {sip.user_requests} 次 / 该 IP 总计 {sip.total_requests} 次 · 关联{" "}
                                 {sip.other_users.length} 位其他客户
-                              </span>
+                              </p>
                             </div>
                             <Button
                               type="button"
                               size="sm"
                               variant="outline"
-                              className="h-6 gap-1 bg-background px-2 text-[11px]"
+                              className="h-6 shrink-0 gap-1 bg-background px-2 text-[11px]"
                               onClick={() => {
                                 onJumpToLogs({ ip: sip.ip })
                                 onOpenChange(false)
@@ -738,18 +787,21 @@ export function UsageAuditAnomalyDetailDialog({
                                   key={peer.user_id}
                                   type="button"
                                   onClick={() => pivotToSibling(peer.user_id)}
-                                  className="flex flex-col rounded-md border bg-background px-2.5 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary/[0.04]"
+                                  className="flex min-w-0 flex-col overflow-hidden rounded-md border bg-background px-2.5 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary/[0.04]"
                                 >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span className="truncate font-mono font-medium text-foreground">
+                                  <div className="flex min-w-0 items-center justify-between gap-2">
+                                    <span
+                                      className="min-w-0 flex-1 truncate font-mono font-medium text-foreground"
+                                      title={disp.primary}
+                                    >
                                       {disp.primary}
                                     </span>
                                     <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
                                       {peer.requests} 次
                                     </span>
                                   </div>
-                                  <div className="mt-0.5 flex items-center justify-between gap-2 font-mono text-[10px] text-muted-foreground">
-                                    <span>{disp.secondary || `U#${peer.user_id}`}</span>
+                                  <div className="mt-0.5 flex min-w-0 items-center justify-between gap-2 font-mono text-[10px] text-muted-foreground">
+                                    <span className="shrink-0">{disp.secondary || `U#${peer.user_id}`}</span>
                                     <span className="truncate">{analyticsTime(peer.last_seen_at)}</span>
                                   </div>
                                 </button>
@@ -766,7 +818,7 @@ export function UsageAuditAnomalyDetailDialog({
               {/* 5. 按 API Key 归属拆分 */}
               {detail.key_breakdowns.length > 0 && (
                 <section className="space-y-2.5 rounded-xl border bg-card p-3.5">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <KeyRound className="size-4 text-muted-foreground" />
                       <h3 className="text-xs font-semibold">按 API Key 拆分归属</h3>
@@ -780,82 +832,127 @@ export function UsageAuditAnomalyDetailDialog({
                   </div>
 
                   <div className="space-y-2">
-                    {detail.key_breakdowns.map((kb) => (
-                      <div key={kb.api_key_id} className="rounded-lg border bg-muted/15 p-3 text-xs">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono font-semibold">
-                              {kb.api_key_id === "0" ? "未绑定 Key (#0)" : `API Key #${kb.api_key_id}`}
-                            </span>
-                            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                              {kb.requests.toLocaleString()} 次 · {money(kb.actual_cost, { precise: true })} ·{" "}
-                              {kb.unique_ips} IP（{kb.unique_subnets} 网段）· {kb.unique_uas} UA
-                            </span>
+                    {detail.key_breakdowns.map((kb) => {
+                      const keyDisp = formatUsageAuditAPIKey(kb.api_key_id, kb.api_key_name)
+                      return (
+                        <div key={kb.api_key_id} className="min-w-0 overflow-hidden rounded-lg border bg-muted/15 p-3 text-xs">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                              <span className="break-all font-mono font-semibold text-foreground">
+                                {kb.api_key_id === "0" ? "未绑定 Key (#0)" : keyDisp.primary}
+                              </span>
+                              {kb.api_key_id !== "0" && keyDisp.idTag && (
+                                <Badge
+                                  variant="outline"
+                                  className="h-4.5 shrink-0 px-1.5 font-mono text-[10px] text-muted-foreground"
+                                >
+                                  {keyDisp.idTag}
+                                </Badge>
+                              )}
+                              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                                {kb.requests.toLocaleString()} 次 · {money(kb.actual_cost, { precise: true })} ·{" "}
+                                {kb.unique_ips} IP（{kb.unique_subnets} 网段）· {kb.unique_uas} UA
+                              </span>
+                            </div>
+                            {kb.api_key_id !== "0" && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                className="h-6 shrink-0 gap-1 px-2 text-[11px]"
+                                onClick={() => {
+                                  onJumpToLogs({ userId: detail.user_id, apiKeyId: kb.api_key_id })
+                                  onOpenChange(false)
+                                }}
+                              >
+                                <ExternalLink className="size-3" />
+                                查此 Key 明细
+                              </Button>
+                            )}
                           </div>
-                          {kb.api_key_id !== "0" && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              className="h-6 gap-1 px-2 text-[11px]"
-                              onClick={() => {
-                                onJumpToLogs({ userId: detail.user_id, apiKeyId: kb.api_key_id })
-                                onOpenChange(false)
-                              }}
-                            >
-                              <ExternalLink className="size-3" />
-                              查此 Key 明细
-                            </Button>
+
+                          {(kb.triggered_rules.length > 0 || kb.client_families.length > 0) && (
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                              {kb.triggered_rules.map((rule) => (
+                                <Badge
+                                  key={rule}
+                                  variant="outline"
+                                  className="h-5 border-destructive/35 bg-destructive/10 px-1.5 text-[10px] text-destructive"
+                                >
+                                  {usageAuditAnomalyRuleMap[rule]?.shortLabel ?? rule}
+                                </Badge>
+                              ))}
+                              {kb.client_families.map((fam) => (
+                                <Badge key={fam} variant="secondary" className="h-5 px-1.5 text-[10px]">
+                                  {clientFamilyLabel(fam)}
+                                </Badge>
+                              ))}
+                            </div>
+                          )}
+
+                          {(kb.top_ips.length > 0 || kb.top_uas.length > 0) && (
+                            <div className="mt-2 grid gap-2 border-t pt-2 lg:grid-cols-2">
+                              <div className="min-w-0 space-y-1">
+                                <p className="text-[10px] font-medium text-muted-foreground">主要 IP</p>
+                                {kb.top_ips.slice(0, 4).map((b) => (
+                                  <div
+                                    key={b.ip}
+                                    className="flex min-w-0 items-start justify-between gap-2 font-mono text-[11px]"
+                                  >
+                                    <span className="min-w-0 flex-1 break-all leading-snug">
+                                      {b.ip_raw || b.ip}
+                                    </span>
+                                    <span className="shrink-0 text-muted-foreground tabular-nums">
+                                      {b.requests} 次
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                              <div className="min-w-0 space-y-1">
+                                <p className="text-[10px] font-medium text-muted-foreground">主要 User-Agent 原值</p>
+                                {kb.top_uas.slice(0, 3).map((b, uaIdx) => {
+                                  const kbUaCopy = `kb-ua:${kb.api_key_id}:${uaIdx}`
+                                  return (
+                                    <div
+                                      key={b.ua_raw}
+                                      className="flex min-w-0 items-start justify-between gap-2 font-mono text-[10px]"
+                                    >
+                                      <Tooltip>
+                                        <TooltipTrigger asChild>
+                                          <span className="min-w-0 flex-1 line-clamp-2 break-all leading-snug text-muted-foreground">
+                                            {b.ua_raw}
+                                          </span>
+                                        </TooltipTrigger>
+                                        <TooltipContent className="max-w-md break-all font-mono text-[11px]">
+                                          {b.ua_raw}
+                                        </TooltipContent>
+                                      </Tooltip>
+                                      <div className="flex shrink-0 items-center gap-1">
+                                        <span className="text-foreground tabular-nums">
+                                          {b.requests} 次
+                                        </span>
+                                        <button
+                                          type="button"
+                                          title="复制原始 UA"
+                                          onClick={() => void handleCopy(kbUaCopy, b.ua_raw)}
+                                          className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
+                                        >
+                                          {copiedKey === kbUaCopy ? (
+                                            <Check className="size-3 text-emerald-600" />
+                                          ) : (
+                                            <Copy className="size-3" />
+                                          )}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            </div>
                           )}
                         </div>
-
-                        {(kb.triggered_rules.length > 0 || kb.client_families.length > 0) && (
-                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                            {kb.triggered_rules.map((rule) => (
-                              <Badge
-                                key={rule}
-                                variant="outline"
-                                className="h-5 border-destructive/35 bg-destructive/10 px-1.5 text-[10px] text-destructive"
-                              >
-                                {usageAuditAnomalyRuleMap[rule]?.shortLabel ?? rule}
-                              </Badge>
-                            ))}
-                            {kb.client_families.map((fam) => (
-                              <Badge key={fam} variant="secondary" className="h-5 px-1.5 text-[10px]">
-                                {clientFamilyLabel(fam)}
-                              </Badge>
-                            ))}
-                          </div>
-                        )}
-
-                        {(kb.top_ips.length > 0 || kb.top_uas.length > 0) && (
-                          <div className="mt-2 grid gap-2 border-t pt-2 lg:grid-cols-2">
-                            <div className="space-y-1">
-                              <p className="text-[10px] font-medium text-muted-foreground">主要 IP</p>
-                              {kb.top_ips.slice(0, 4).map((b) => (
-                                <div key={b.ip} className="flex items-center justify-between gap-2 font-mono text-[11px]">
-                                  <span className="truncate">{b.ip_raw || b.ip}</span>
-                                  <span className="shrink-0 text-muted-foreground tabular-nums">
-                                    {b.requests} 次
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                            <div className="space-y-1">
-                              <p className="text-[10px] font-medium text-muted-foreground">主要 User-Agent 原值</p>
-                              {kb.top_uas.slice(0, 3).map((b) => (
-                                <div key={b.ua_raw} className="flex items-start justify-between gap-2 font-mono text-[10px]">
-                                  <span className="break-all text-muted-foreground">{b.ua_raw}</span>
-                                  <span className="shrink-0 text-foreground tabular-nums">
-                                    {b.requests} 次
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 </section>
               )}
@@ -863,7 +960,7 @@ export function UsageAuditAnomalyDetailDialog({
               {/* 6. Top IP 与 Top UA 原值 */}
               {(detail.top_ips.length > 0 || detail.top_uas.length > 0) && (
                 <div className="grid gap-3 lg:grid-cols-2">
-                  <section className="space-y-2 rounded-xl border bg-card p-3.5">
+                  <section className="min-w-0 space-y-2 overflow-hidden rounded-xl border bg-card p-3.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5">
                         <Network className="size-3.5 text-muted-foreground" />
@@ -879,9 +976,11 @@ export function UsageAuditAnomalyDetailDialog({
                         return (
                           <div
                             key={b.ip}
-                            className="flex items-center justify-between gap-2 rounded-md bg-muted/25 px-2.5 py-1.5 text-xs"
+                            className="flex min-w-0 items-start justify-between gap-2 rounded-md bg-muted/25 px-2.5 py-1.5 text-xs"
                           >
-                            <span className="min-w-0 truncate font-mono">{b.ip_raw || b.ip}</span>
+                            <span className="min-w-0 flex-1 break-all font-mono text-[11px] leading-snug">
+                              {b.ip_raw || b.ip}
+                            </span>
                             <div className="flex shrink-0 items-center gap-1.5 tabular-nums">
                               <span className="font-mono text-[11px] text-muted-foreground">
                                 {b.requests} 次 · {money(b.actual_cost, { precise: true })}
@@ -905,7 +1004,7 @@ export function UsageAuditAnomalyDetailDialog({
                     </div>
                   </section>
 
-                  <section className="space-y-2 rounded-xl border bg-card p-3.5">
+                  <section className="min-w-0 space-y-2 overflow-hidden rounded-xl border bg-card p-3.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5">
                         <Fingerprint className="size-3.5 text-muted-foreground" />
@@ -921,10 +1020,19 @@ export function UsageAuditAnomalyDetailDialog({
                         return (
                           <div
                             key={b.ua_raw}
-                            className="flex items-start justify-between gap-2 rounded-md bg-muted/25 px-2.5 py-1.5 text-xs"
+                            className="flex min-w-0 items-start justify-between gap-2 rounded-md bg-muted/25 px-2.5 py-1.5 text-xs"
                           >
                             <div className="min-w-0 flex-1">
-                              <p className="break-all font-mono text-[11px] leading-snug">{b.ua_raw}</p>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <p className="line-clamp-2 break-all font-mono text-[11px] leading-snug">
+                                    {b.ua_raw}
+                                  </p>
+                                </TooltipTrigger>
+                                <TooltipContent className="max-w-md break-all font-mono text-[11px]">
+                                  {b.ua_raw}
+                                </TooltipContent>
+                              </Tooltip>
                               <p className="mt-0.5 text-[10px] text-muted-foreground">
                                 {clientFamilyLabel(b.client_family)}
                                 {b.client_version ? ` ${b.client_version}` : ""}
@@ -988,14 +1096,14 @@ export function UsageAuditAnomalyDetailDialog({
                   </div>
 
                   <div className="overflow-x-auto">
-                    <Table className="min-w-[50rem] table-fixed">
+                    <Table className="min-w-[64rem] table-fixed">
                       <TableHeader>
                         <TableRow>
                           <TableHead className="w-36">时间</TableHead>
-                          <TableHead className="w-24">Key</TableHead>
+                          <TableHead className="w-36">Key</TableHead>
                           <TableHead className="w-36">模型</TableHead>
-                          <TableHead className="w-36">原始 IP</TableHead>
-                          <TableHead className="w-64">原始 User-Agent</TableHead>
+                          <TableHead className="w-48">原始 IP</TableHead>
+                          <TableHead className="w-72">原始 User-Agent</TableHead>
                           <TableHead className="w-28 text-right">费用</TableHead>
                         </TableRow>
                       </TableHeader>
@@ -1006,26 +1114,42 @@ export function UsageAuditAnomalyDetailDialog({
                         ).map((row) => {
                           const ipKey = `ev-ip:${row.id}`
                           const uaKey = `ev-ua:${row.id}`
+                          const keyDisp = formatUsageAuditAPIKey(row.api_key_id, row.api_key_name)
+                          const uaExpanded = expandedSampleUAIds.has(row.id)
+                          const isLongUA = Boolean(row.ua_raw && row.ua_raw.length > 68)
                           return (
                             <TableRow key={row.id} className="text-xs">
-                              <TableCell className="align-top font-mono text-[11px] text-muted-foreground tabular-nums">
+                              <TableCell className="align-top whitespace-normal overflow-hidden font-mono text-[11px] text-muted-foreground tabular-nums">
                                 {analyticsTime(row.created_at)}
                               </TableCell>
-                              <TableCell className="align-top font-mono text-[11px]">
-                                #{row.api_key_id}
+                              <TableCell className="align-top whitespace-normal overflow-hidden font-mono text-[11px]">
+                                {row.api_key_id && row.api_key_id !== "0" ? (
+                                  <div className="min-w-0 space-y-0.5">
+                                    <p className="truncate font-medium text-foreground" title={keyDisp.full}>
+                                      {keyDisp.primary}
+                                    </p>
+                                    {keyDisp.idTag && (
+                                      <p className="text-[10px] text-muted-foreground">{keyDisp.idTag}</p>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className="text-muted-foreground">—</span>
+                                )}
                               </TableCell>
-                              <TableCell className="align-top break-all font-mono text-[11px]">
+                              <TableCell className="align-top whitespace-normal overflow-hidden break-all font-mono text-[11px]">
                                 {row.model || "—"}
                               </TableCell>
-                              <TableCell className="align-top break-all font-mono text-[11px]">
+                              <TableCell className="align-top whitespace-normal overflow-hidden font-mono text-[11px]">
                                 {row.ip_raw ? (
-                                  <div className="flex items-start gap-1">
-                                    <span>{row.ip_raw}</span>
+                                  <div className="flex min-w-0 items-start gap-1">
+                                    <span className="min-w-0 flex-1 break-all leading-snug">
+                                      {row.ip_raw}
+                                    </span>
                                     <button
                                       type="button"
                                       title="复制 IP"
                                       onClick={() => void handleCopy(ipKey, row.ip_raw)}
-                                      className="mt-0.5 shrink-0 text-muted-foreground hover:text-foreground"
+                                      className="mt-0.5 shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                                     >
                                       {copiedKey === ipKey ? (
                                         <Check className="size-3 text-emerald-600" />
@@ -1046,31 +1170,59 @@ export function UsageAuditAnomalyDetailDialog({
                                   </Badge>
                                 )}
                               </TableCell>
-                              <TableCell className="align-top break-all font-mono text-[10px] leading-relaxed text-muted-foreground">
-                                <span className="mr-1.5 inline-block rounded border px-1 py-0 text-[9px] text-foreground">
-                                  {clientFamilyLabel(row.client_family)}
-                                </span>
-                                {row.ua_raw ? (
-                                  <>
-                                    <span>{row.ua_raw}</span>
-                                    <button
-                                      type="button"
-                                      title="复制 UA"
-                                      onClick={() => void handleCopy(uaKey, row.ua_raw)}
-                                      className="ml-1 inline-block align-middle text-muted-foreground hover:text-foreground"
-                                    >
-                                      {copiedKey === uaKey ? (
-                                        <Check className="size-3 text-emerald-600" />
-                                      ) : (
-                                        <Copy className="size-3" />
+                              <TableCell className="align-top whitespace-normal overflow-hidden font-mono text-[10px] leading-snug text-muted-foreground">
+                                <div className="flex min-w-0 flex-col gap-1">
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="inline-block max-w-full truncate rounded border px-1 py-0 text-[9px] text-foreground">
+                                      {clientFamilyLabel(row.client_family)}
+                                    </span>
+                                    {row.ua_raw && (
+                                      <button
+                                        type="button"
+                                        title="复制原始 UA"
+                                        onClick={() => void handleCopy(uaKey, row.ua_raw)}
+                                        className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                                      >
+                                        {copiedKey === uaKey ? (
+                                          <Check className="size-3 text-emerald-600" />
+                                        ) : (
+                                          <Copy className="size-3" />
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
+                                  {row.ua_raw ? (
+                                    <div className="min-w-0">
+                                      <Tooltip>
+                                        <TooltipTrigger asChild>
+                                          <p
+                                            className={`break-all leading-snug ${
+                                              uaExpanded ? "" : "line-clamp-2"
+                                            }`}
+                                          >
+                                            {row.ua_raw}
+                                          </p>
+                                        </TooltipTrigger>
+                                        <TooltipContent className="max-w-md break-all font-mono text-[11px]">
+                                          {row.ua_raw}
+                                        </TooltipContent>
+                                      </Tooltip>
+                                      {isLongUA && (
+                                        <button
+                                          type="button"
+                                          onClick={() => toggleSampleUA(row.id)}
+                                          className="mt-0.5 font-sans text-[10px] text-primary hover:underline"
+                                        >
+                                          {uaExpanded ? "收起完整 UA" : "展开完整 UA"}
+                                        </button>
                                       )}
-                                    </button>
-                                  </>
-                                ) : (
-                                  <span>未上报 UA</span>
-                                )}
+                                    </div>
+                                  ) : (
+                                    <span>未上报 UA</span>
+                                  )}
+                                </div>
                               </TableCell>
-                              <TableCell className="align-top text-right font-mono text-[11px] tabular-nums">
+                              <TableCell className="align-top whitespace-normal overflow-hidden text-right font-mono text-[11px] tabular-nums">
                                 <div>{money(row.actual_cost, { precise: true })}</div>
                                 <div className="text-[10px] text-muted-foreground">
                                   {formatTokens(row.total_tokens)}

@@ -1036,7 +1036,7 @@ export function UsageAuditAnomaliesPanel({
                           onClick={() => openUserDetail(user.user_id)}
                           className={`cursor-pointer border-l-3 transition-colors hover:bg-muted/45 ${sevMeta.rowBorderCls}`}
                         >
-                          <TableCell className="align-top">
+                          <TableCell className="align-top whitespace-normal overflow-hidden">
                             <p className="truncate font-mono text-xs font-semibold text-foreground" title={disp.primary}>
                               {disp.primary}
                             </p>
@@ -1059,7 +1059,7 @@ export function UsageAuditAnomaliesPanel({
                             </div>
                           </TableCell>
 
-                          <TableCell className="align-top">
+                          <TableCell className="align-top whitespace-normal overflow-hidden">
                             <Badge variant="outline" className={`text-[11px] font-semibold ${sevMeta.badgeCls}`}>
                               {sevMeta.label}
                             </Badge>
@@ -1068,7 +1068,7 @@ export function UsageAuditAnomaliesPanel({
                             </p>
                           </TableCell>
 
-                          <TableCell className="align-top">
+                          <TableCell className="align-top whitespace-normal overflow-hidden">
                             <div className="flex flex-wrap gap-1.5">
                               {user.reasons.map((reason) => {
                                 const rMeta = usageAuditAnomalyRuleMap[reason.kind]
@@ -1093,13 +1093,13 @@ export function UsageAuditAnomaliesPanel({
                               })}
                             </div>
                             {user.reasons[0] && (
-                              <p className="mt-1.5 line-clamp-2 text-[11px] leading-snug text-muted-foreground">
+                              <p className="mt-1.5 line-clamp-2 break-words text-[11px] leading-snug text-muted-foreground">
                                 {user.reasons.map((r) => r.summary).join("；")}
                               </p>
                             )}
                           </TableCell>
 
-                          <TableCell className="align-top font-mono text-[11px] tabular-nums">
+                          <TableCell className="align-top whitespace-normal overflow-hidden font-mono text-[11px] tabular-nums">
                             <p className="text-foreground">
                               {user.unique_ips} IP · {user.unique_subnets} 网段
                             </p>
@@ -1108,7 +1108,7 @@ export function UsageAuditAnomaliesPanel({
                             </p>
                           </TableCell>
 
-                          <TableCell className="align-top font-mono text-[11px] tabular-nums">
+                          <TableCell className="align-top whitespace-normal overflow-hidden font-mono text-[11px] tabular-nums">
                             <p className="font-medium text-foreground">
                               {user.requests.toLocaleString()} 次 · {money(user.actual_cost, { precise: true })}
                             </p>
@@ -1118,7 +1118,7 @@ export function UsageAuditAnomaliesPanel({
                           </TableCell>
 
                           <TableCell
-                            className="align-top text-right"
+                            className="align-top whitespace-normal overflow-hidden text-right"
                             onClick={(e) => e.stopPropagation()}
                           >
                             <Button

@@ -154,6 +154,7 @@ func TestLivenessProbeExecution(t *testing.T) {
 			HTTPStatus:   200,
 			FirstTokenMS: 900,
 			LatencyMS:    1900,
+			GenerationMS: 950,
 			OutputTokens: 20,
 			TPS:          20.0,
 			ErrorClass:   llmclient.ErrorClassOK,
@@ -167,7 +168,7 @@ func TestLivenessProbeExecution(t *testing.T) {
 		Model:    "gpt-6.2-sol",
 	}, 42)
 
-	if !sample.Success || sample.TargetID != 42 || sample.FirstTokenMS != 900 || sample.TPS != 20.0 {
+	if !sample.Success || sample.TargetID != 42 || sample.FirstTokenMS != 900 || sample.GenerationMS != 950 || sample.TPS != 20.0 {
 		t.Fatalf("unexpected liveness sample: %+v", sample)
 	}
 	if len(stub.reqs) != 1 || stub.reqs[0].Prompt == "" {
@@ -199,13 +200,13 @@ func TestAggregatePerformanceTrendWindowsAndP95(t *testing.T) {
 	now := time.Date(2026, 11, 21, 12, 15, 0, 0, time.UTC)
 	samples := []storage.ProbeLivenessSample{
 		// 当前 30 分钟桶（12:00）放入 4 个样本，验证均值与 P95 TTFT。
-		{Success: true, FirstTokenMS: 400, LatencyMS: 1400, OutputTokens: 40, ObservedAt: now.Add(-10 * time.Minute)},
-		{Success: true, FirstTokenMS: 600, LatencyMS: 1600, OutputTokens: 40, ObservedAt: now.Add(-8 * time.Minute)},
-		{Success: true, FirstTokenMS: 800, LatencyMS: 1800, OutputTokens: 40, ObservedAt: now.Add(-6 * time.Minute)},
-		{Success: true, FirstTokenMS: 2200, LatencyMS: 3200, OutputTokens: 40, ObservedAt: now.Add(-4 * time.Minute)},
+		{Success: true, FirstTokenMS: 400, LatencyMS: 1400, OutputTokens: 40, TPS: 40, ObservedAt: now.Add(-10 * time.Minute)},
+		{Success: true, FirstTokenMS: 600, LatencyMS: 1600, OutputTokens: 40, TPS: 40, ObservedAt: now.Add(-8 * time.Minute)},
+		{Success: true, FirstTokenMS: 800, LatencyMS: 1800, OutputTokens: 40, TPS: 40, ObservedAt: now.Add(-6 * time.Minute)},
+		{Success: true, FirstTokenMS: 2200, LatencyMS: 3200, OutputTokens: 40, TPS: 40, ObservedAt: now.Add(-4 * time.Minute)},
 		{Success: false, HTTPStatus: 502, ObservedAt: now.Add(-2 * time.Minute)},
 		// 2 小时前（10:00 桶）放 1 个样本。
-		{Success: true, FirstTokenMS: 500, LatencyMS: 1500, OutputTokens: 50, ObservedAt: now.Add(-2 * time.Hour)},
+		{Success: true, FirstTokenMS: 500, LatencyMS: 1500, OutputTokens: 50, TPS: 50, ObservedAt: now.Add(-2 * time.Hour)},
 	}
 
 	win, bucketMin, points := AggregatePerformanceTrend(samples, "24h", now)
@@ -235,5 +236,30 @@ func TestAggregatePerformanceTrendWindowsAndP95(t *testing.T) {
 	wDef, _, _ := AggregatePerformanceTrend(samples, "invalid", now)
 	if wDef != "24h" {
 		t.Fatalf("expected invalid window fallback to 24h, got %s", wDef)
+	}
+}
+
+func TestLivenessTPSWeightsOnlyMeasuredStreamsAndUsableLegacyRows(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour).Add(25 * time.Minute)
+	at := now.Add(-time.Minute)
+	samples := []storage.ProbeLivenessSample{
+		{ObservedAt: at, Success: true, FirstTokenMS: 500, LatencyMS: 1200, GenerationMS: 200, OutputTokens: 21, TPS: 100},
+		{ObservedAt: at, Success: true, FirstTokenMS: 800, LatencyMS: 2300, GenerationMS: 400, OutputTokens: 31, TPS: 75},
+		{ObservedAt: at, Success: true, FirstTokenMS: 600, LatencyMS: 1400, OutputTokens: 25, TPS: 50},
+		{ObservedAt: at, Success: true, FirstTokenMS: 1500, LatencyMS: 1500, OutputTokens: 12, TPS: 8},
+		{ObservedAt: at, Success: true, LatencyMS: 2000, OutputTokens: 16},
+		{ObservedAt: at, Success: true, FirstTokenMS: 1000, LatencyMS: 1500, OutputTokens: 20},
+		{ObservedAt: at, FirstTokenMS: 100, LatencyMS: 200, GenerationMS: 100, OutputTokens: 21, TPS: 200},
+	}
+	// The measured spans contribute 20/0.2s and 30/0.4s. The legacy stream adds 25/0.5s from its saved TPS.
+	const wantTPS = 68.18
+	perf, _ := AggregateLiveness(samples, now, time.Minute)
+	if perf.TPS != wantTPS || perf.SuccessCount != 6 || perf.SampleCount != 7 || perf.AvgLatencyMS != 1650 {
+		t.Fatalf("unexpected 24h summary %+v", perf)
+	}
+	_, _, points := AggregatePerformanceTrend(samples, "24h", now)
+	last := points[len(points)-1]
+	if last.TPS != wantTPS || last.SuccessCount != perf.SuccessCount || last.AvgLatencyMS != perf.AvgLatencyMS {
+		t.Fatalf("unexpected trend bucket %+v", last)
 	}
 }

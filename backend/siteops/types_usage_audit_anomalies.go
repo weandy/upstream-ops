@@ -132,6 +132,7 @@ type UsageAuditAnomalyCollisionWindow struct {
 	StartAt     time.Time                      `json:"start_at"`
 	EndAt       time.Time                      `json:"end_at"`
 	APIKeyID    UsageAuditID                   `json:"api_key_id"`
+	APIKeyName  string                         `json:"api_key_name"`
 	SubnetCount int                            `json:"subnet_count"`
 	IPCount     int                            `json:"ip_count"`
 	Requests    int                            `json:"requests"`
@@ -169,6 +170,7 @@ type UsageAuditAnomalyPeakWindow struct {
 
 type UsageAuditAnomalyKeyBreakdown struct {
 	APIKeyID       UsageAuditID         `json:"api_key_id"`
+	APIKeyName     string               `json:"api_key_name"`
 	Requests       int                  `json:"requests"`
 	ActualCost     float64              `json:"actual_cost"`
 	UniqueIPs      int                  `json:"unique_ips"`

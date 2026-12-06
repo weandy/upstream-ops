@@ -19,6 +19,8 @@ const (
 	AuditUserMissing = "missing"
 	AuditUserPending = "pending"
 
+	UsageAuditDefaultLookback = 30 * 24 * time.Hour
+
 	// Physical retention trails the visible cutoff so active snapshots keep their rows.
 	UsageAuditSnapshotTTL = 5 * time.Minute
 )
@@ -79,6 +81,7 @@ type SiteOpsUsageAuditSync struct {
 	DirectoryReadyAt   *time.Time
 	DirectoryNextAt    *time.Time
 	DirectoryErrorCode string `gorm:"size:64"`
+	APIKeyLookupAfter  *time.Time
 }
 
 func (SiteOpsUsageAuditSync) TableName() string { return "site_ops_usage_audit_sync" }
@@ -107,15 +110,29 @@ type SiteOpsUsageAuditDay struct {
 func (SiteOpsUsageAuditDay) TableName() string { return "site_ops_usage_audit_days" }
 
 type SiteOpsUsageAuditUser struct {
-	InstanceID    uint   `gorm:"primaryKey;autoIncrement:false;index:idx_audit_email,priority:1;index:idx_audit_user_due,priority:1"`
-	CacheID       string `gorm:"size:36;primaryKey;index:idx_audit_email,priority:2;index:idx_audit_user_due,priority:2"`
-	UserID        int64  `gorm:"primaryKey;autoIncrement:false;index:idx_audit_email,priority:4"`
-	Email         []byte
-	EmailFold     []byte `gorm:"size:1024;index:idx_audit_email,priority:3"`
-	EmailFoldFull []byte
-	State         string `gorm:"size:16;not null;index:idx_audit_user_due,priority:3"`
-	ObservedAt    *time.Time
-	NextFetchAt   *time.Time `gorm:"index:idx_audit_user_due,priority:4"`
+	InstanceID        uint   `gorm:"primaryKey;autoIncrement:false;index:idx_audit_email,priority:1;index:idx_audit_user_due,priority:1"`
+	CacheID           string `gorm:"size:36;primaryKey;index:idx_audit_email,priority:2;index:idx_audit_user_due,priority:2"`
+	UserID            int64  `gorm:"primaryKey;autoIncrement:false;index:idx_audit_email,priority:4"`
+	Email             []byte
+	EmailFold         []byte `gorm:"size:1024;index:idx_audit_email,priority:3"`
+	EmailFoldFull     []byte
+	State             string `gorm:"size:16;not null;index:idx_audit_user_due,priority:3"`
+	ObservedAt        *time.Time
+	NextFetchAt       *time.Time `gorm:"index:idx_audit_user_due,priority:4"`
+	APIKeyLookupPage  int        `gorm:"not null;default:0"`
+	APIKeyLookupAfter *time.Time
 }
 
 func (SiteOpsUsageAuditUser) TableName() string { return "site_ops_usage_audit_users" }
+
+type SiteOpsUsageAuditAPIKey struct {
+	InstanceID   uint   `gorm:"primaryKey;autoIncrement:false"`
+	CacheID      string `gorm:"size:36;primaryKey"`
+	APIKeyID     int64  `gorm:"primaryKey;autoIncrement:false"`
+	UserID       int64  `gorm:"not null"`
+	Name         []byte `gorm:"not null"`
+	ObservedAtNS int64  `gorm:"not null"`
+	LogID        int64  `gorm:"not null"`
+}
+
+func (SiteOpsUsageAuditAPIKey) TableName() string { return "site_ops_usage_audit_api_keys" }

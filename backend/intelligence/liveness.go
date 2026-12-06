@@ -49,6 +49,7 @@ func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclie
 		sample.ErrorMessage = resp.ErrorMessage
 		sample.FirstTokenMS = resp.FirstTokenMS
 		sample.LatencyMS = resp.LatencyMS
+		sample.GenerationMS = resp.GenerationMS
 		sample.OutputTokens = resp.OutputTokens
 		sample.TPS = resp.TPS
 		retryAfter = resp.RetryAfterSec

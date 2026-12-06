@@ -18,6 +18,20 @@ const (
 	anomalyMaxUASamples  = 5
 )
 
+func (s *Service) fillAnomalyDetailKeyNames(ctx context.Context, filter storage.UsageAuditLogFilter, out *UsageAuditAnomalyDetailResult) error {
+	fields := make(auditKeyNameFields)
+	for i := range out.CollisionWindows {
+		fields.add(out.CollisionWindows[i].APIKeyID, &out.CollisionWindows[i].APIKeyName)
+	}
+	for i := range out.KeyBreakdowns {
+		fields.add(out.KeyBreakdowns[i].APIKeyID, &out.KeyBreakdowns[i].APIKeyName)
+	}
+	for i := range out.EvidenceSamples {
+		fields.add(out.EvidenceSamples[i].APIKeyID, &out.EvidenceSamples[i].APIKeyName)
+	}
+	return fields.fill(ctx, s.usageAudit.store, filter)
+}
+
 type anomalyDetailBuckets struct {
 	UsageAuditCounts
 	ips     map[string]UsageAuditIPBucket

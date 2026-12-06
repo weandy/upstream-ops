@@ -59,16 +59,16 @@ func (ProbeTarget) TableName() string { return "probe_targets" }
 
 // ProbeDetectorConfig 目标 × 检测插件配置（实现可插拔、按目标自由开关）。
 type ProbeDetectorConfig struct {
-	ID              uint       `gorm:"primaryKey" json:"id"`
-	TargetID        uint       `gorm:"not null;uniqueIndex:idx_probe_target_detector" json:"target_id"`
-	DetectorKey     string     `gorm:"size:64;not null;uniqueIndex:idx_probe_target_detector" json:"detector_key"`
-	Enabled         bool       `gorm:"not null;default:false;index" json:"enabled"`
-	ModelName       string     `gorm:"size:256;not null;default:''" json:"model_name"`
-	ReasoningEffort string     `gorm:"size:32;not null;default:'omit'" json:"reasoning_effort"`
-	IntervalSeconds int        `gorm:"not null;default:180" json:"interval_seconds"`
-	TimeoutSeconds  int        `gorm:"not null;default:60" json:"timeout_seconds"`
-	AlertEnabled    bool       `gorm:"not null;default:true" json:"alert_enabled"`
-	AlertThreshold  int        `gorm:"not null;default:3" json:"alert_threshold"`
+	ID                uint       `gorm:"primaryKey" json:"id"`
+	TargetID          uint       `gorm:"not null;uniqueIndex:idx_probe_target_detector" json:"target_id"`
+	DetectorKey       string     `gorm:"size:64;not null;uniqueIndex:idx_probe_target_detector" json:"detector_key"`
+	Enabled           bool       `gorm:"not null;default:false;index" json:"enabled"`
+	ModelName         string     `gorm:"size:256;not null;default:''" json:"model_name"`
+	ReasoningEffort   string     `gorm:"size:32;not null;default:'omit'" json:"reasoning_effort"`
+	IntervalSeconds   int        `gorm:"not null;default:180" json:"interval_seconds"`
+	TimeoutSeconds    int        `gorm:"not null;default:60" json:"timeout_seconds"`
+	AlertEnabled      bool       `gorm:"not null;default:true" json:"alert_enabled"`
+	AlertThreshold    int        `gorm:"not null;default:3" json:"alert_threshold"`
 	ParamsJSON        string     `gorm:"type:text;not null;default:''" json:"params_json,omitempty"`
 	EmbedVisible      bool       `gorm:"not null;default:true" json:"embed_visible"`
 	ConsecutiveErrors int        `gorm:"not null;default:0" json:"consecutive_errors"`
@@ -93,6 +93,7 @@ type ProbeLivenessSample struct {
 	ErrorMessage string    `gorm:"type:text;not null;default:''" json:"error_message,omitempty"`
 	FirstTokenMS int64     `gorm:"not null;default:0" json:"first_token_ms"`
 	LatencyMS    int64     `gorm:"not null;default:0" json:"latency_ms"`
+	GenerationMS int64     `gorm:"not null;default:0" json:"generation_ms"`
 	OutputTokens int       `gorm:"not null;default:0" json:"output_tokens"`
 	TPS          float64   `gorm:"not null;default:0" json:"tps"`
 	ObservedAt   time.Time `gorm:"not null;index:idx_liveness_target_observed;index" json:"observed_at"`

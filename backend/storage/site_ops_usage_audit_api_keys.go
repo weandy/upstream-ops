@@ -1,0 +1,103 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+type UsageAuditAPIKeyLookup struct {
+	UserID int64
+	Page   int
+	After  *time.Time
+}
+
+func (s *SiteOpsStore) DueUsageAuditAPIKeyUser(ctx context.Context, state SiteOpsUsageAuditSync, now time.Time, cutoff time.Time) (user SiteOpsUsageAuditUser, err error) {
+	err = dueUsageAuditAPIKeyUser(s.db.WithContext(ctx), state, now, cutoff).Take(&user).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		err = nil
+	}
+	return
+}
+
+func dueUsageAuditAPIKeyUser(db *gorm.DB, state SiteOpsUsageAuditSync, now, cutoff time.Time) *gorm.DB {
+	missing := db.Table("site_ops_usage_audit_logs AS l").Select("1").
+		Where("l.instance_id = ? AND l.cache_id = ? AND l.user_id = site_ops_usage_audit_users.user_id AND l.api_key_id > 0", state.InstanceID, state.CacheID).
+		Where(`NOT EXISTS (SELECT 1 FROM site_ops_usage_audit_api_keys AS k
+			WHERE k.instance_id = l.instance_id AND k.cache_id = l.cache_id AND k.api_key_id = l.api_key_id)`)
+	if !cutoff.IsZero() {
+		missing = missing.Where("l.created_at_ns >= ?", cutoff.UnixNano())
+	}
+	return auditScope(db.Model(&SiteOpsUsageAuditUser{}), state.InstanceID, state.CacheID).
+		Select("user_id", "api_key_lookup_page").
+		Where("api_key_lookup_after IS NULL OR api_key_lookup_after <= ?", now).
+		Where("api_key_lookup_page > 1 OR EXISTS (?)", missing).
+		Order("api_key_lookup_page DESC, user_id ASC")
+}
+
+func (s *SiteOpsStore) UsageAuditAPIKeys(ctx context.Context, filter UsageAuditLogFilter, ids []int64) (rows []SiteOpsUsageAuditAPIKey, err error) {
+	err = auditScope(s.db.WithContext(ctx).Model(&SiteOpsUsageAuditAPIKey{}), filter.InstanceID, filter.CacheID).
+		Select("api_key_id", "name").Where("api_key_id IN ?", ids).Find(&rows).Error
+	return
+}
+
+func newerAuditAPIKey(candidate, stored SiteOpsUsageAuditAPIKey) bool {
+	if candidate.ObservedAtNS != stored.ObservedAtNS {
+		return candidate.ObservedAtNS > stored.ObservedAtNS
+	}
+	if candidate.LogID == stored.LogID {
+		return candidate.UserID != stored.UserID || !bytes.Equal(candidate.Name, stored.Name)
+	}
+	// A directory lookup takes precedence if both observations have the same timestamp.
+	return stored.LogID != 0 && (candidate.LogID == 0 || candidate.LogID > stored.LogID)
+}
+
+func upsertUsageAuditAPIKeys(tx *gorm.DB, state SiteOpsUsageAuditSync, observed []SiteOpsUsageAuditAPIKey) error {
+	if len(observed) == 0 {
+		return nil
+	}
+	latest := make(map[int64]SiteOpsUsageAuditAPIKey, len(observed))
+	ids := make([]int64, 0, len(observed))
+	for _, row := range observed {
+		if row.APIKeyID <= 0 || len(row.Name) == 0 {
+			continue
+		}
+		previous, ok := latest[row.APIKeyID]
+		if !ok {
+			ids = append(ids, row.APIKeyID)
+		}
+		if !ok || newerAuditAPIKey(row, previous) {
+			row.InstanceID, row.CacheID = state.InstanceID, state.CacheID
+			latest[row.APIKeyID] = row
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var stored []SiteOpsUsageAuditAPIKey
+	if err := auditScope(tx.Model(&SiteOpsUsageAuditAPIKey{}), state.InstanceID, state.CacheID).
+		Where("api_key_id IN ?", ids).Find(&stored).Error; err != nil {
+		return err
+	}
+	// The instance lock and lease fence serialize writes to this cache generation.
+	for _, row := range stored {
+		if !newerAuditAPIKey(latest[row.APIKeyID], row) {
+			delete(latest, row.APIKeyID)
+		}
+	}
+	if len(latest) == 0 {
+		return nil
+	}
+	updates := make([]SiteOpsUsageAuditAPIKey, 0, len(latest))
+	for _, row := range latest {
+		updates = append(updates, row)
+	}
+	return tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "instance_id"}, {Name: "cache_id"}, {Name: "api_key_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"user_id", "name", "observed_at_ns", "log_id"}),
+	}).CreateInBatches(updates, 100).Error
+}

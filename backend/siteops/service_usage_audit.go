@@ -380,6 +380,10 @@ func (s *Service) QueryUsageAudit(ctx context.Context, id uint, req UsageAuditQu
 		}
 		out = snap.first
 		out.UsageAuditPageData = auditPage(items, page, size, snap.first.Total)
+		out.Clues.Items = slices.Clone(out.Clues.Items)
+		if err := s.fillAuditQueryKeyNames(ctx, snap.filter, &out); err != nil {
+			return UsageAuditQueryResult{}, err
+		}
 		return out, s.checkAuditSnapshot(ctx, snap)
 	}
 
@@ -415,9 +419,6 @@ func (s *Service) QueryUsageAudit(ctx context.Context, id uint, req UsageAuditQu
 		ClientBuckets: auditPageSlice(data.clients, 1, auditFirstBuckets, 0), UserBuckets: auditPageSlice(data.users, 1, auditFirstBuckets, 0),
 		Clues: auditPageSlice(data.clues, 1, auditFirstBuckets, 0),
 	}
-	if err := s.checkAuditSnapshot(ctx, snap); err != nil {
-		return out, err
-	}
 	snap.first = out
 	snap.first.Items = nil
 	// Copy the visible slices so their backing arrays do not retain the full rankings.
@@ -426,10 +427,51 @@ func (s *Service) QueryUsageAudit(ctx context.Context, id uint, req UsageAuditQu
 	snap.first.ClientBuckets.Items = slices.Clone(out.ClientBuckets.Items)
 	snap.first.UserBuckets.Items = slices.Clone(out.UserBuckets.Items)
 	snap.first.Clues.Items = slices.Clone(out.Clues.Items)
+	if err := s.fillAuditQueryKeyNames(ctx, filter, &out); err != nil {
+		return UsageAuditQueryResult{}, err
+	}
+	if err := s.checkAuditSnapshot(ctx, snap); err != nil {
+		return UsageAuditQueryResult{}, err
+	}
 	if !s.usageAudit.saveSnapshot(snap, s.poller.now()) {
 		return out, ErrUsageAuditSnapshot
 	}
 	return out, nil
+}
+
+type auditKeyNameFields map[int64][]*string
+
+func (fields auditKeyNameFields) add(id UsageAuditID, name *string) {
+	if id > 0 {
+		fields[int64(id)] = append(fields[int64(id)], name)
+	}
+}
+
+func (fields auditKeyNameFields) fill(ctx context.Context, store *storage.SiteOpsStore, filter storage.UsageAuditLogFilter) error {
+	for ids := range slices.Chunk(slices.Sorted(maps.Keys(fields)), 500) {
+		rows, err := store.UsageAuditAPIKeys(ctx, filter, ids)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			name := string(row.Name)
+			for _, field := range fields[row.APIKeyID] {
+				*field = name
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) fillAuditQueryKeyNames(ctx context.Context, filter storage.UsageAuditLogFilter, out *UsageAuditQueryResult) error {
+	fields := make(auditKeyNameFields)
+	for i := range out.Items {
+		fields.add(out.Items[i].APIKeyID, &out.Items[i].APIKeyName)
+	}
+	for i := range out.Clues.Items {
+		fields.add(out.Clues.Items[i].APIKeyID, &out.Clues.Items[i].APIKeyName)
+	}
+	return fields.fill(ctx, s.usageAudit.store, filter)
 }
 
 func auditUsersByID(ctx context.Context, store *storage.SiteOpsStore, filter storage.UsageAuditLogFilter, ids []int64) (map[int64]UsageAuditUser, error) {
@@ -531,21 +573,28 @@ func (s *Service) BreakdownUsageAudit(ctx context.Context, id uint, req UsageAud
 		return nil, err
 	}
 	data := buckets.rank(snap.coverage.Complete, snap.users)
-	if err := s.checkAuditSnapshot(ctx, snap); err != nil {
-		return nil, err
-	}
+	var out any
 	switch req.Dimension {
 	case "ip":
-		return auditPageSlice(data.ips, page, size, offset), nil
+		out = auditPageSlice(data.ips, page, size, offset)
 	case "ua":
-		return auditPageSlice(data.uas, page, size, offset), nil
+		out = auditPageSlice(data.uas, page, size, offset)
 	case "client":
-		return auditPageSlice(data.clients, page, size, offset), nil
+		out = auditPageSlice(data.clients, page, size, offset)
 	case "user":
-		return auditPageSlice(data.users, page, size, offset), nil
+		out = auditPageSlice(data.users, page, size, offset)
 	default:
-		return auditPageSlice(data.clues, page, size, offset), nil
+		clues := auditPageSlice(data.clues, page, size, offset)
+		fields := make(auditKeyNameFields)
+		for i := range clues.Items {
+			fields.add(clues.Items[i].APIKeyID, &clues.Items[i].APIKeyName)
+		}
+		if err := fields.fill(ctx, s.usageAudit.store, snap.filter); err != nil {
+			return nil, err
+		}
+		out = clues
 	}
+	return out, s.checkAuditSnapshot(ctx, snap)
 }
 
 func (s *Service) SearchUsageAuditUsers(ctx context.Context, id uint, req UsageAuditUserRequest) (UsageAuditUserResult, error) {

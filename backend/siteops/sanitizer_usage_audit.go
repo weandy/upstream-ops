@@ -69,22 +69,39 @@ func usageAuditIP(raw string) (netip.Addr, bool) {
 	return addr.Unmap(), err == nil && addr.Zone() == ""
 }
 
+const auditAPIKeyNameMaxBytes = 1024
+
+func usageAuditAPIKeyName(name, credential string) string {
+	if len(name) > auditAPIKeyNameMaxBytes || auditCredentialEcho(credential, name) {
+		return ""
+	}
+	return name
+}
+
 func parseUsageAuditPage(raw []byte, q UsageAuditPageQuery) (UsageAuditPage, error) {
 	var wire struct {
-		UsageAuditPage
-		Page     *int `json:"page"`
-		PageSize *int `json:"page_size"`
+		Items []struct {
+			UsageAuditRecord
+			APIKey struct {
+				Name string `json:"name"`
+			} `json:"api_key"`
+		} `json:"items"`
+		Total    *int64 `json:"total"`
+		Pages    *int   `json:"pages"`
+		Page     *int   `json:"page"`
+		PageSize *int   `json:"page_size"`
 	}
 	if err := decodeProjection(raw, &wire); err != nil {
 		return UsageAuditPage{}, errInvalidPayload
 	}
-	page := wire.UsageAuditPage
-	if page.Items == nil || len(page.Items) > q.PageSize ||
+	if wire.Items == nil || len(wire.Items) > q.PageSize ||
 		(wire.Page != nil && *wire.Page != q.Page) || (wire.PageSize != nil && *wire.PageSize != q.PageSize) ||
-		(page.Pages != nil && *page.Pages < 0) || (page.Total != nil && *page.Total < 0) {
+		(wire.Pages != nil && *wire.Pages < 0) || (wire.Total != nil && *wire.Total < 0) {
 		return UsageAuditPage{}, errInvalidPayload
 	}
-	for i, row := range page.Items {
+	page := UsageAuditPage{Items: make([]UsageAuditRecord, 0, len(wire.Items)), Total: wire.Total, Pages: wire.Pages}
+	for i, item := range wire.Items {
+		row := item.UsageAuditRecord
 		if row.ID <= 0 || !auditTimestampValid(row.CreatedAt) || row.UserID < 0 || row.APIKeyID < 0 || row.AccountID < 0 ||
 			(row.GroupID != nil && *row.GroupID < 0) {
 			return UsageAuditPage{}, errInvalidPayload
@@ -92,6 +109,12 @@ func parseUsageAuditPage(raw []byte, q UsageAuditPageQuery) (UsageAuditPage, err
 		if i > 0 && ((!q.Descending && row.ID <= page.Items[i-1].ID) || (q.Descending && row.ID >= page.Items[i-1].ID)) {
 			return UsageAuditPage{}, errAuditPageDrift
 		}
+		if name := usageAuditAPIKeyName(item.APIKey.Name, ""); name != "" {
+			row.APIKeyName = name
+		} else {
+			row.APIKeyName = usageAuditAPIKeyName(row.APIKeyName, "")
+		}
+		page.Items = append(page.Items, row)
 	}
 	return page, nil
 }

@@ -299,7 +299,11 @@ func (s *Service) collectUsageAudit(ctx context.Context, client UsageAuditClient
 		return out, meta, err
 	}
 	cutoff, _ := s.usageAudit.cutoff(now)
-	from := time.Unix(0, min(lease.DesiredFromNS, now.Add(-24*time.Hour).UnixNano())).UTC()
+	// Apply the rolling default to existing caches too, using their verified days as checkpoints.
+	from := now.Add(-storage.UsageAuditDefaultLookback)
+	if lease.DesiredFromNS != 0 {
+		from = minTime(from, time.Unix(0, lease.DesiredFromNS).UTC())
+	}
 	today := auditLocalDay(now)
 	if lease.LastSuccessAt != nil {
 		from = minTime(from, today.AddDate(0, 0, -2))
@@ -316,6 +320,11 @@ func (s *Service) collectUsageAudit(ctx context.Context, client UsageAuditClient
 		return syncUsageAuditDay(ctx, client, target, out, *day, scanFrom, scanTo, now, force)
 	}
 
+	keyClient, hasKeyClient := client.(usageAuditAPIKeyClient)
+	keysDue := hasKeyClient && (lease.APIKeyLookupAfter == nil || !now.Before(*lease.APIKeyLookupAfter))
+	if keysDue && lease.FenceToken%6 == 0 {
+		return s.syncUsageAuditAPIKeys(ctx, keyClient, target, lease, now, cutoff)
+	}
 	if lease.DirectoryNextAt == nil || !now.Before(*lease.DirectoryNextAt) {
 		worked, directory, meta, err := s.syncUsageAuditDirectory(ctx, client, target, lease, now, day == nil)
 		if worked || err != nil {
@@ -325,6 +334,9 @@ func (s *Service) collectUsageAudit(ctx context.Context, client UsageAuditClient
 	}
 	if day != nil {
 		return syncUsageAuditDay(ctx, client, target, out, *day, scanFrom, scanTo, now, force)
+	}
+	if keysDue {
+		return s.syncUsageAuditAPIKeys(ctx, keyClient, target, lease, now, cutoff)
 	}
 	out.Status = storage.AuditIdle
 	out.Next = now.Add(time.Duration(1+rand.IntN(4)) * time.Second)
@@ -485,6 +497,12 @@ func syncUsageAuditDay(ctx context.Context, client UsageAuditClient, target Targ
 		}
 		last = record.ID
 		out.Logs = append(out.Logs, usageAuditStorageLog(record))
+		if name := usageAuditAPIKeyName(record.APIKeyName, target.APIKey); record.APIKeyID > 0 && name != "" {
+			out.APIKeys = append(out.APIKeys, storage.SiteOpsUsageAuditAPIKey{
+				APIKeyID: record.APIKeyID, UserID: record.UserID, Name: []byte(name),
+				ObservedAtNS: record.CreatedAt.UnixNano(), LogID: record.ID,
+			})
+		}
 	}
 	if last == 0 || last < day.UpperID && len(page.Items) < day.PageSize {
 		return drift()
@@ -602,6 +620,53 @@ func (s *Service) syncUsageAuditDirectory(ctx context.Context, client UsageAudit
 		}
 	}
 	return true, out, meta, nil
+}
+
+func (s *Service) syncUsageAuditAPIKeys(ctx context.Context, client usageAuditAPIKeyClient, target TargetEndpoint, lease storage.SiteOpsUsageAuditSync, now, cutoff time.Time) (storage.UsageAuditCommit, UpstreamFetchMeta, error) {
+	out := storage.UsageAuditCommit{Status: storage.AuditQueued, Next: now}
+	user, err := s.usageAudit.store.DueUsageAuditAPIKeyUser(ctx, lease, now, cutoff)
+	if err != nil {
+		return out, UpstreamFetchMeta{}, err
+	}
+	if user.UserID == 0 {
+		out.APIKeyLookupAfter = ptr(nextAuditPoll(now, lease.InstanceID))
+		return out, UpstreamFetchMeta{}, nil
+	}
+
+	page := max(1, user.APIKeyLookupPage)
+	ctx, cancel := context.WithTimeout(ctx, auditPageTimeout)
+	defer cancel()
+	result, meta, err := client.FetchUsageAuditAPIKeys(ctx, target, user.UserID, page)
+	switch {
+	case errors.Is(err, ErrRateLimited):
+		return out, meta, err
+	case errors.Is(err, ErrUnsupportedRoute), errors.Is(err, ErrForbidden), errors.Is(err, ErrUnauthorized):
+		out.APIKeyLookupAfter = ptr(now.Add(auditDirectoryEvery))
+		return out, meta, nil
+	}
+	lookup := &storage.UsageAuditAPIKeyLookup{UserID: user.UserID, After: ptr(now.Add(auditDirectoryEvery))}
+	out.APIKeyLookup = lookup
+	if err != nil {
+		if !errors.Is(err, errAuditUserMissing) {
+			lookup.Page, lookup.After = page, ptr(now.Add(30*time.Second))
+		}
+		return out, meta, nil
+	}
+	for _, key := range result.Items {
+		if name := usageAuditAPIKeyName(key.Name, target.APIKey); name != "" {
+			out.APIKeys = append(out.APIKeys, storage.SiteOpsUsageAuditAPIKey{
+				APIKeyID: key.ID, UserID: user.UserID, Name: []byte(name), ObservedAtNS: now.UnixNano(),
+			})
+		}
+	}
+	more := len(result.Items) >= result.PageSize && result.PageSize > 0
+	if result.HasMore != nil {
+		more = *result.HasMore
+	}
+	if more && len(result.Items) > 0 && page < 100 {
+		lookup.Page, lookup.After = page+1, nil
+	}
+	return out, meta, nil
 }
 
 func usageAuditDirectoryError(out storage.UsageAuditCommit, meta UpstreamFetchMeta, err error, now time.Time) (bool, storage.UsageAuditCommit, UpstreamFetchMeta, error) {

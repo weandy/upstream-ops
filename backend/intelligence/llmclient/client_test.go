@@ -116,6 +116,92 @@ func TestOpenAIChatStripInlineThinkTagAndNonStreamFallback(t *testing.T) {
 	if !strings.Contains(resp.Reasoning, "intermediate 99") {
 		t.Fatalf("expected think block captured in reasoning, got %q", resp.Reasoning)
 	}
+	if resp.FirstTokenMS != 0 || resp.GenerationMS != 0 || resp.TPS != 0 || resp.OutputTokens != 15 || resp.LatencyMS <= 0 {
+		t.Fatalf("JSON response had unexpected measurements: %+v", resp)
+	}
+}
+
+func TestStreamThroughputIncludesReasoningAndExcludesTrailer(t *testing.T) {
+	for _, tc := range []struct {
+		protocol  string
+		reasoning string
+		content   string
+		end       string
+	}{
+		{
+			storage.ProbeProtocolOpenAIChat,
+			`data: {"choices":[{"delta":{"reasoning":"thinking"}}]}`,
+			`data: {"choices":[{"delta":{"content":"done"}}]}`,
+			"data: {\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":25}}\n\ndata: [DONE]",
+		},
+		{
+			storage.ProbeProtocolOpenAIResponses,
+			`data: {"type":"response.reasoning_summary_text.delta","delta":"thinking"}`,
+			`data: {"type":"response.output_text.delta","delta":"done"}`,
+			`data: {"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":25}}}`,
+		},
+		{
+			storage.ProbeProtocolAnthropic,
+			`data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"thinking"}}`,
+			`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"done"}}`,
+			"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\ndata: {\"type\":\"message_stop\"}",
+		},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher := w.(http.Flusher)
+				fmt.Fprintf(w, "%s\n\n", tc.reasoning)
+				flusher.Flush()
+				time.Sleep(30 * time.Millisecond)
+				fmt.Fprintf(w, "%s\n\n", tc.content)
+				flusher.Flush()
+				time.Sleep(120 * time.Millisecond)
+				fmt.Fprintf(w, "%s\n\n", tc.end)
+				flusher.Flush()
+				time.Sleep(60 * time.Millisecond)
+			}))
+			defer srv.Close()
+
+			res, err := New().Complete(context.Background(), Request{BaseURL: srv.URL, Protocol: tc.protocol, Model: "test"})
+			if err != nil || !res.Complete || res.Content != "done" || res.Reasoning != "thinking" || res.OutputTokens != 25 {
+				t.Fatalf("unexpected completion: %+v, %v", res, err)
+			}
+			if res.FirstTokenMS <= 0 || res.GenerationMS < minGenerationSpan.Milliseconds() ||
+				res.LatencyMS-res.FirstTokenMS-res.GenerationMS < 140 || res.TPS != 24000/float64(res.GenerationMS) {
+				t.Fatalf("unexpected timing: %+v", res)
+			}
+		})
+	}
+}
+
+func TestBufferedStreamHasNoThroughput(t *testing.T) {
+	const text = `data: {"choices":[{"delta":{"content":"example output"}}]}` + "\n\n"
+	const done = `data: {"choices":[{"finish_reason":"stop"}],"usage":{"completion_tokens":24}}` + "\n\ndata: [DONE]\n\n"
+	for _, tc := range []struct {
+		name, contentType, events string
+		wantTTFT                  bool
+	}{
+		{"single delta", "text/event-stream", text, true},
+		{"events in one read", "text/event-stream", text + text, true},
+		{"unlabelled SSE", "text/plain", text + text, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				fmt.Fprint(w, tc.events)
+				w.(http.Flusher).Flush()
+				time.Sleep(30 * time.Millisecond)
+				fmt.Fprint(w, done)
+			}))
+			defer srv.Close()
+			res, err := New().Complete(context.Background(), Request{BaseURL: srv.URL, Model: "test"})
+			if err != nil || !res.Complete || res.OutputTokens != 24 || res.GenerationMS != 0 || res.TPS != 0 ||
+				(res.FirstTokenMS > 0) != tc.wantTTFT {
+				t.Fatalf("unexpected buffered completion: %+v, %v", res, err)
+			}
+		})
+	}
 }
 
 func TestOpenAIResponsesStreamNoDuplicateOutput(t *testing.T) {

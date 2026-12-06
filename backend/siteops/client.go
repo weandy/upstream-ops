@@ -758,7 +758,7 @@ func readAdminResponse(ctx context.Context, resp *http.Response, meta UpstreamFe
 		}
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		if meta.Endpoint == endpointAuditUser {
+		if meta.Endpoint == endpointAuditUser || (meta.Endpoint == endpointAuditAPIKeys && !routeNotFound(body)) {
 			return failedFetch(meta, errAuditUserMissing)
 		}
 		if isUsageAuditEndpoint(meta.Endpoint) || routeNotFound(body) {

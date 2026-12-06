@@ -42,7 +42,7 @@ func TestUsageAuditStorageScopeDedupeAndPurge(t *testing.T) {
 		}
 	}
 	first := state().Sync
-	if first.CacheID == "" || first.Status != AuditQueued || first.DesiredToNS-first.DesiredFromNS != int64(24*time.Hour) {
+	if first.CacheID == "" || first.Status != AuditQueued || first.DesiredToNS-first.DesiredFromNS != int64(30*24*time.Hour) {
 		t.Fatal(first)
 	}
 	log := func(id int64, created time.Time) SiteOpsUsageAuditLog {
@@ -156,6 +156,76 @@ func TestUsageAuditLeaseFenceAndLegacyInit(t *testing.T) {
 	}
 }
 
+func TestUsageAuditAPIKeyCatalogUpgradesOldCache(t *testing.T) {
+	store := newTestSiteOpsStore(t)
+	ctx := context.Background()
+	inst := createTestSiteOpsInstance(t, store, "keys", true, 0)
+	now := time.Now().UTC().Add(time.Second)
+	commit := func(in UsageAuditCommit) {
+		t.Helper()
+		lease, err := store.LeaseUsageAudit(ctx, inst.ID, "keys", now, now.Add(time.Minute))
+		if err != nil || lease == nil {
+			t.Fatal(lease, err)
+		}
+		in.Now, in.Next, in.Status = now, now, AuditIdle
+		if err := store.CommitUsageAudit(ctx, *lease, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	log := SiteOpsUsageAuditLog{UpstreamLogID: 10, UserID: 7, APIKeyID: 8, CreatedAtNS: now.Add(-time.Hour).UnixNano(),
+		IPRaw: []byte("192.0.2.1"), UARaw: []byte("agent"), UAHash: make([]byte, 32)}
+	commit(UsageAuditCommit{Logs: []SiteOpsUsageAuditLog{log}})
+	initialCache, err := store.UsageAuditCacheID(ctx, inst.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ddl := range []string{
+		"ALTER TABLE site_ops_usage_audit_sync DROP COLUMN api_key_lookup_after",
+		"ALTER TABLE site_ops_usage_audit_users DROP COLUMN api_key_lookup_page",
+		"ALTER TABLE site_ops_usage_audit_users DROP COLUMN api_key_lookup_after",
+		"DROP TABLE site_ops_usage_audit_api_keys",
+	} {
+		if err := store.db.Exec(ddl).Error; err != nil {
+			t.Fatalf("prepare legacy schema: %v", err)
+		}
+	}
+	if err := AutoMigrate(store.db); err != nil {
+		t.Fatal(err)
+	}
+	epoch := UsageAuditEpoch{InstanceID: inst.ID, Generation: inst.Generation, CredGen: inst.CredGen}
+	view, err := store.UsageAuditState(ctx, epoch, "", "")
+	if err != nil || view.Sync.CacheID != initialCache || view.Sync.DataRevision != 1 || view.PendingUsers != 1 {
+		t.Fatal("legacy cache state did not survive", err)
+	}
+	user, err := store.DueUsageAuditAPIKeyUser(ctx, view.Sync, now, now.Add(-2*time.Hour))
+	if err != nil || user.UserID != log.UserID || user.APIKeyLookupPage != 0 {
+		t.Fatal("legacy user was not eligible for name lookup", err)
+	}
+	latest := SiteOpsUsageAuditAPIKey{APIKeyID: 8, UserID: 7, Name: []byte("  Current  "), ObservedAtNS: now.UnixNano()}
+	older := SiteOpsUsageAuditAPIKey{APIKeyID: 8, UserID: 7, Name: []byte("Old"), ObservedAtNS: log.CreatedAtNS, LogID: log.UpstreamLogID}
+	commit(UsageAuditCommit{APIKeys: []SiteOpsUsageAuditAPIKey{latest, older}})
+	commit(UsageAuditCommit{APIKeys: []SiteOpsUsageAuditAPIKey{older}, Logs: []SiteOpsUsageAuditLog{log}})
+	filter := UsageAuditLogFilter{InstanceID: inst.ID, CacheID: initialCache, Revision: 1, FromNS: log.CreatedAtNS, ToNS: now.UnixNano()}
+	keys, err := store.UsageAuditAPIKeys(ctx, filter, []int64{8})
+	if err != nil || len(keys) != 1 || string(keys[0].Name) != string(latest.Name) {
+		t.Fatal("a replay overwrote the latest key name", err)
+	}
+	rows, err := store.UsageAuditLogPage(ctx, filter, 0, 20)
+	if err != nil || len(rows) != 1 || rows[0].UpstreamLogID != log.UpstreamLogID || string(rows[0].IPRaw) != string(log.IPRaw) {
+		t.Fatal("legacy log did not survive upgrade and replay", err)
+	}
+	if err := store.DeleteInstance(ctx, inst.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PurgeUsageAudit(ctx, nil, "", 10, 1); err != nil {
+		t.Fatal(err)
+	}
+	keys, err = store.UsageAuditAPIKeys(ctx, filter, []int64{8})
+	if err != nil || len(keys) != 0 {
+		t.Fatal("retired key name was not purged", err)
+	}
+}
+
 func TestUsageAuditFilterDialectSQL(t *testing.T) {
 	store := newTestSiteOpsStore(t)
 	conn, err := store.db.DB()
@@ -182,6 +252,16 @@ func TestUsageAuditFilterDialectSQL(t *testing.T) {
 			}
 			if raw, ok := stmt.Vars[5].([]byte); !ok || string(raw) != ua {
 				t.Fatal("binary operand was not bound")
+			}
+			now := time.Now().UTC()
+			cutoff := now.Add(-24 * time.Hour)
+			state := SiteOpsUsageAuditSync{InstanceID: 1, CacheID: "scope"}
+			stmt = dueUsageAuditAPIKeyUser(db, state, now, cutoff).Take(&SiteOpsUsageAuditUser{}).Statement
+			sqlText := stmt.SQL.String()
+			if !strings.Contains(sqlText, "EXISTS (SELECT 1 FROM site_ops_usage_audit_logs AS l") ||
+				!strings.Contains(sqlText, "NOT EXISTS (SELECT 1 FROM site_ops_usage_audit_api_keys AS k") ||
+				len(stmt.Vars) != 7 || stmt.Vars[5] != cutoff.UnixNano() {
+				t.Fatal(sqlText, stmt.Vars)
 			}
 		})
 	}

@@ -563,97 +563,101 @@ function AnalyticsSession({
 
   return (
     <div className="min-w-0 space-y-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <div tabIndex={0} className="inline-flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border bg-card px-3.5 py-2 text-xs shadow-xs transition-colors hover:border-border/80">
-              <Clock3 className="size-3.5 text-primary" aria-hidden />
-              <span className="font-medium text-foreground">
-                上次同步：
-                {latestTime ? (
-                  <time dateTime={latestTime} className="tabular-nums">
-                    {analyticsTime(latestTime)}（{analyticsElapsed(latest, now)}）
-                  </time>
-                ) : (
-                  "暂无快照"
-                )}
-              </span>
-              <span className="text-muted-foreground">
-                · 自动同步：{analyticsSyncIntervalLabel(syncSeconds)}
-              </span>
-            </div>
-          </TooltipTrigger>
-          <TooltipContent>
-            <ul className="space-y-1 text-xs tabular-nums">
-              {([["风控", riskAt], ["备份", backupAt], ["客户", usersAt],
-                ["订阅", subsAt], ["大盘", marketAt]] as const).map(([label, at]) => (
-                <li key={label}>{label}：{analyticsTime(at === undefined ? undefined : new Date(at).toISOString())}</li>
-              ))}
-            </ul>
-          </TooltipContent>
-        </Tooltip>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-8 gap-1.5 text-xs"
-            onClick={() => openPricing()}
-          >
-            <SlidersHorizontal className="size-3.5" />
-            同步与预测设置
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-8 gap-1.5 text-xs"
-            disabled={backingOff || lights.entries.lights?.busy || visible?.busy}
-            onClick={refreshView}
-          >
-            <RefreshCw className={`size-3.5 ${visible?.busy ? "animate-spin" : ""}`} />
-            刷新数据
-          </Button>
-        </div>
-      </div>
-
-      {backingOff && (
-        <div role="status" className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 tabular-nums dark:text-amber-200">
-          <AlertTriangle className="size-3.5 shrink-0" />
-          <span>
-            上游触发限流退避至 {analyticsTime(new Date(backoff).toISOString())} · 剩余{" "}
-            {Math.ceil((backoff - now) / 1000)} 秒
-          </span>
-        </div>
-      )}
-
-      <AnalyticsLightsBar
-        data={lights.entries.lights?.data}
-        channel={channel.entries.channel?.data}
-        config={activeConfig}
-        busy={!!channel.entries.channel?.busy}
-        disabled={backingOff}
-        onCheck={checkChannel}
-        onOpenRiskControl={onOpenRiskControl}
-      />
-
-      <ReadState entry={lights.entries.lights} retry={readLights} disabled={backingOff} />
-      <ReadState entry={channel.entries.channel} retry={checkChannel} disabled={backingOff} />
-
       <Tabs value={view} onValueChange={(value) => switchView(value as View)} className="space-y-3.5">
-        <TabsList className="h-auto w-fit max-w-full flex-wrap justify-start gap-1 rounded-xl border bg-muted/40 p-1">
-          <TabsTrigger value="users" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
-            <Users className="size-3.5" />
-            客户与订阅总览
-          </TabsTrigger>
-          <TabsTrigger value="subscriptions" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
-            <CalendarClock className="size-3.5" />
-            订阅周期预测
-          </TabsTrigger>
-          <TabsTrigger value="market" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
-            <BarChart3 className="size-3.5" />
-            模型与分组
-          </TabsTrigger>
-        </TabsList>
+        {/* 统一顶部控制卡：视图切换 + 同步/设置按钮 + 状态胶囊 */}
+        <section className="space-y-2.5 rounded-xl border bg-card px-3.5 py-3 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <TabsList className="h-auto w-fit max-w-full flex-wrap justify-start gap-1 rounded-lg bg-muted/70 p-0.5">
+              <TabsTrigger value="users" className="flex-none gap-1.5 rounded-md px-3 py-1 text-xs data-[state=active]:shadow-xs">
+                <Users className="size-3.5" />
+                客户明细
+              </TabsTrigger>
+              <TabsTrigger value="subscriptions" className="flex-none gap-1.5 rounded-md px-3 py-1 text-xs data-[state=active]:shadow-xs">
+                <CalendarClock className="size-3.5" />
+                订阅周期预测
+              </TabsTrigger>
+              <TabsTrigger value="market" className="flex-none gap-1.5 rounded-md px-3 py-1 text-xs data-[state=active]:shadow-xs">
+                <BarChart3 className="size-3.5" />
+                模型与分组
+              </TabsTrigger>
+            </TabsList>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1.5 text-xs"
+                onClick={() => openPricing()}
+              >
+                <SlidersHorizontal className="size-3.5" />
+                同步与预测设置
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1.5 text-xs"
+                disabled={backingOff || lights.entries.lights?.busy || visible?.busy}
+                onClick={refreshView}
+              >
+                <RefreshCw className={`size-3.5 ${visible?.busy ? "animate-spin" : ""}`} />
+                刷新数据
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-[11px] text-muted-foreground">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <div tabIndex={0} className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <Clock3 className="size-3.5 text-primary" aria-hidden />
+                  <span className="font-medium text-foreground">
+                    上次同步：
+                    {latestTime ? (
+                      <time dateTime={latestTime} className="tabular-nums">
+                        {analyticsTime(latestTime)}（{analyticsElapsed(latest, now)}）
+                      </time>
+                    ) : (
+                      "暂无快照"
+                    )}
+                  </span>
+                  <span>· 自动同步：{analyticsSyncIntervalLabel(syncSeconds)}</span>
+                </div>
+              </TooltipTrigger>
+              <TooltipContent>
+                <ul className="space-y-1 text-xs tabular-nums">
+                  {([["风控", riskAt], ["备份", backupAt], ["客户", usersAt],
+                    ["订阅", subsAt], ["大盘", marketAt]] as const).map(([label, at]) => (
+                    <li key={label}>{label}：{analyticsTime(at === undefined ? undefined : new Date(at).toISOString())}</li>
+                  ))}
+                </ul>
+              </TooltipContent>
+            </Tooltip>
+
+            <AnalyticsLightsBar
+              compact
+              data={lights.entries.lights?.data}
+              channel={channel.entries.channel?.data}
+              config={activeConfig}
+              busy={!!channel.entries.channel?.busy}
+              disabled={backingOff}
+              onCheck={checkChannel}
+              onOpenRiskControl={onOpenRiskControl}
+            />
+          </div>
+        </section>
+
+        {backingOff && (
+          <div role="status" className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 tabular-nums dark:text-amber-200">
+            <AlertTriangle className="size-3.5 shrink-0" />
+            <span>
+              上游触发限流退避至 {analyticsTime(new Date(backoff).toISOString())} · 剩余{" "}
+              {Math.ceil((backoff - now) / 1000)} 秒
+            </span>
+          </div>
+        )}
+
+        <ReadState entry={lights.entries.lights} retry={readLights} disabled={backingOff} />
+        <ReadState entry={channel.entries.channel} retry={checkChannel} disabled={backingOff} />
 
         <ReadState
           entry={visible}
@@ -675,6 +679,7 @@ function AnalyticsSession({
                   ? (queue) => onOpenUsageAudit({ userIds: queue.map(String), preset: "7d" })
                   : undefined
               }
+              onOpenSubscriptions={() => switchView("subscriptions")}
               disabled={backingOff}
               onPage={(page) => readUsers({ ...userQuery, page })}
               onTop={(top_n) => readUsers({ ...userQuery, top_n })}

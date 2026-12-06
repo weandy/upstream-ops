@@ -211,6 +211,7 @@ func TestUsageAuditWorkerDriftBackoffDirectoryAndMidnight(t *testing.T) {
 	for i := int64(1); i <= 125; i++ {
 		up.rows[date] = append(up.rows[date], UsageAuditRecord{ID: 2 * i, UserID: 7 + i%3, CreatedAt: day.Add(time.Hour), IPAddress: "2001:db8::2", UserAgent: " Codex/1.0 "})
 	}
+	up.rows[date][124].APIKeyID, up.rows[date][124].APIKeyName = 10, "  Latest name  "
 	step := func() { f.svc.runUsageAuditStep(f.ctx, up, f.inst.ID, "fixture") }
 	step()
 	if v := f.state(t, date, date); len(v.Days) != 1 || v.Days[0].UpperID != 250 {
@@ -264,6 +265,88 @@ func TestUsageAuditWorkerDriftBackoffDirectoryAndMidnight(t *testing.T) {
 		directory[2].State != storage.AuditUserMissing || directory[2].NextFetchAt == nil {
 		t.Fatal(directory, err)
 	}
+	keys, err := f.store.UsageAuditAPIKeys(f.ctx, storage.UsageAuditLogFilter{InstanceID: f.inst.ID, CacheID: v.Sync.CacheID}, []int64{10})
+	if err != nil || len(keys) != 1 || string(keys[0].Name) != "  Latest name  " {
+		t.Fatal("inline key name was not saved at the page checkpoint", err)
+	}
+}
+
+func TestUsageAuditWorkerBackfillsDefaultWindowAndKeepsVerifiedDays(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		retention int
+		legacy    bool
+		days      int
+	}{
+		{"new cache", 90, false, 30},
+		{"existing cache", 90, true, 30},
+		{"short retention", 8, true, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAuditFixture(t)
+			f.svc.SetUsageAuditRetention(tc.retention)
+			f.now = auditLocalDay(f.now).Add(36 * time.Hour).UTC()
+			today := auditLocalDay(f.now)
+			verifiedAt := f.now
+			savedDate := today.AddDate(0, 0, -3).Format(time.DateOnly)
+			if tc.legacy {
+				f.commit(t, storage.UsageAuditCommit{Day: &storage.SiteOpsUsageAuditDay{
+					SourceDate: savedDate, Phase: storage.AuditDayVerified, VerifiedAt: &verifiedAt,
+					CoveredFromNS: today.AddDate(0, 0, -3).UnixNano(), CoveredToNS: today.AddDate(0, 0, -2).UnixNano(),
+				}})
+			}
+			up := &auditUpstreamFixture{}
+			step := func() {
+				t.Helper()
+				lease, err := f.store.LeaseUsageAudit(f.ctx, f.inst.ID, "window", f.now, f.now.Add(auditLeaseTime))
+				if err != nil || lease == nil {
+					t.Fatal(lease, err)
+				}
+				lookback := storage.UsageAuditDefaultLookback
+				if tc.legacy {
+					lookback = 24 * time.Hour
+				}
+				lease.DesiredFromNS = verifiedAt.Add(-lookback).UnixNano()
+				out, _, err := f.svc.collectUsageAudit(f.ctx, up, *lease, f.now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out.Now = f.now
+				if err := f.store.CommitUsageAudit(f.ctx, *lease, out); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantDates := make([]string, 0, tc.days+1)
+			for i := 0; i <= tc.days; i++ {
+				date := today.AddDate(0, 0, -i).Format(time.DateOnly)
+				if !tc.legacy || date != savedDate {
+					wantDates = append(wantDates, date)
+				}
+			}
+			for i := 0; i < len(wantDates)+8 && len(up.calls) < len(wantDates); i++ {
+				step()
+			}
+			var dates []string
+			for _, call := range up.calls {
+				dates = append(dates, call.Range.StartDate)
+			}
+			if !slices.Equal(dates, wantDates) {
+				t.Fatalf("backfill dates = %v, want %v", dates, wantDates)
+			}
+			f.now = f.now.Add(auditRecheckEvery)
+			for i := 0; i < 8 && len(up.calls) < len(dates)+3; i++ {
+				step()
+			}
+			for i, call := range up.calls[len(dates):] {
+				if want := today.AddDate(0, 0, -i).Format(time.DateOnly); call.Range.StartDate != want {
+					t.Fatalf("after backfill got date %s, want %s", call.Range.StartDate, want)
+				}
+			}
+			if len(up.calls) != len(dates)+3 {
+				t.Fatalf("expected current day and two rechecks after backfill, got %d calls", len(up.calls)-len(dates))
+			}
+		})
+	}
 }
 
 func TestUsageAuditClientSortRawAndCredentialIsolation(t *testing.T) {
@@ -311,6 +394,128 @@ func TestUsageAuditClientSortRawAndCredentialIsolation(t *testing.T) {
 	_, meta, err = client.FetchUsageAuditUser(context.Background(), target, 7)
 	if !errors.Is(err, errAuditUserMissing) || strings.Contains(meta.SanitizedError, adminKey) {
 		t.Fatal(meta, err)
+	}
+}
+
+func TestUsageAuditAPIKeyNameProjection(t *testing.T) {
+	const adminKey = "fixture-audit-admin-credential"
+	const rawName = "  客户密钥 @Example  "
+	const flatName = " Batch / reports "
+	secret := "sk-" + strings.Repeat("x", 32)
+	now := time.Now().UTC().Format(time.RFC3339)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case adminPath + "/usage":
+			fmt.Fprintf(w, `{"items":[
+				{"id":1,"api_key_id":10,"created_at":%q,"api_key":{"name":%q,"key":%q},"api_key_name":"other"},
+				{"id":2,"api_key_id":11,"created_at":%q,"api_key_name":%q},
+				{"id":3,"api_key_id":12,"created_at":%q,"api_key_name":%q},
+				{"id":4,"api_key_id":13,"created_at":%q,"api_key":{"name":%q}},
+				{"id":5,"api_key_id":14,"created_at":%q,"api_key_name":%q}
+			]}`, now, rawName, secret, now, flatName, now, secret, now, adminKey,
+				now, strings.Repeat("x", auditAPIKeyNameMaxBytes+1))
+		case adminPath + "/users/7/api-keys":
+			if r.URL.Query().Get("page") != "2" || r.URL.Query().Get("page_size") != "100" {
+				t.Error(r.URL.RawQuery)
+			}
+			w.Header().Set("ETag", "\"private\"")
+			fmt.Fprintf(w, `{"code":0,"data":{"page":2,"page_size":100,"total":103,"items":[
+				{"id":10,"name":%q,"key":%q},
+				{"id":11,"name":%q},
+				{"id":12,"name":%q}
+			]}}`, rawName, secret, adminKey, "APP_SECRET=fixture-value")
+		default:
+			t.Error(r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	client := NewClient(config.SiteOpsConfig{AllowLoopback: true, PerInstanceMaxConcurrency: 1}, config.ProxyConfig{}, config.UpstreamConfig{}, nil, nil)
+	target := TargetEndpoint{BaseURL: server.URL, APIKey: adminKey, InstanceID: 1, Generation: 1, CredGen: 1}
+	page, _, err := client.FetchUsageLogsPage(context.Background(), target, UsageAuditPageQuery{Page: 1, PageSize: 20})
+	if err != nil || len(page.Items) != 5 {
+		t.Fatalf("usage projection has %d rows: %v", len(page.Items), err)
+	}
+	for i, want := range []string{rawName, flatName, "", "", ""} {
+		if page.Items[i].APIKeyName != want {
+			t.Fatalf("unexpected usage key name at row %d", i)
+		}
+	}
+	keys, meta, err := client.FetchUsageAuditAPIKeys(context.Background(), target, 7, 2)
+	if err != nil || len(keys.Items) != 3 || keys.Items[0].Name != rawName || keys.Items[1].Name != "" || keys.Items[2].Name != "" ||
+		keys.HasMore == nil || *keys.HasMore || meta.ETag != "" {
+		t.Fatal("unexpected key directory projection", err)
+	}
+}
+
+type auditKeyUpstreamFixture struct {
+	auditUpstreamFixture
+	keyPages []int
+}
+
+func (f *auditKeyUpstreamFixture) FetchUsageAuditAPIKeys(_ context.Context, _ TargetEndpoint, userID int64, page int) (AnalyticsPage[usageAuditAPIKeyRecord], UpstreamFetchMeta, error) {
+	if userID != 8 {
+		return AnalyticsPage[usageAuditAPIKeyRecord]{}, UpstreamFetchMeta{}, errAuditUserMissing
+	}
+	f.keyPages = append(f.keyPages, page)
+	if page == 1 {
+		return AnalyticsPage[usageAuditAPIKeyRecord]{Items: []usageAuditAPIKeyRecord{{ID: 99, Name: "Another key"}}, HasMore: ptr(true)}, UpstreamFetchMeta{}, nil
+	}
+	return AnalyticsPage[usageAuditAPIKeyRecord]{Items: []usageAuditAPIKeyRecord{{ID: 10, Name: "  历史 Key  "}}, HasMore: ptr(false)}, UpstreamFetchMeta{}, nil
+}
+
+func TestUsageAuditAPIKeyLookupEnrichesHistoricalRowsAndClues(t *testing.T) {
+	f := newAuditFixture(t)
+	f.svc.SetUsageAuditRetention(1)
+	f.now = auditLocalDay(f.now).Add(36 * time.Hour).UTC()
+	today := auditLocalDay(f.now)
+	last := today.Format(time.DateOnly)
+	yesterday := today.AddDate(0, 0, -1)
+	first := yesterday.Format(time.DateOnly)
+	records := []UsageAuditRecord{
+		{ID: 1, UserID: 8, APIKeyID: 10, CreatedAt: f.now.Add(-2 * time.Minute), IPAddress: "192.0.2.1", UserAgent: "Codex/1.0"},
+		{ID: 2, UserID: 8, APIKeyID: 10, CreatedAt: f.now.Add(-time.Minute), IPAddress: "198.51.100.1", UserAgent: "Cursor/1.0"},
+	}
+	f.commit(t, storage.UsageAuditCommit{Logs: []storage.SiteOpsUsageAuditLog{usageAuditStorageLog(records[0]), usageAuditStorageLog(records[1])},
+		Day: &storage.SiteOpsUsageAuditDay{SourceDate: last, Phase: storage.AuditDayVerified,
+			VerifiedAt: &f.now, CoveredFromNS: today.UnixNano(), CoveredToNS: f.now.UnixNano()}})
+	f.commit(t, storage.UsageAuditCommit{Day: &storage.SiteOpsUsageAuditDay{SourceDate: first, Phase: storage.AuditDayVerified,
+		VerifiedAt: &f.now, CoveredFromNS: yesterday.UnixNano(), CoveredToNS: today.UnixNano()}})
+
+	req := UsageAuditQueryRequest{UsageAuditStatusRequest: UsageAuditStatusRequest{
+		UsageAuditEpoch: UsageAuditEpoch{f.inst.Generation, f.inst.CredGen}, Window: UsageAuditWindow{today.UTC(), f.now},
+	}}
+	initial, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req)
+	if err != nil || initial.Total != 2 || initial.Items[0].APIKeyName != "" || initial.Clues.Total != 2 {
+		t.Fatal("unexpected historical snapshot", err)
+	}
+	up := &auditKeyUpstreamFixture{}
+	for i := 0; i < 10; i++ {
+		f.svc.runUsageAuditStep(f.ctx, up, f.inst.ID, "keys")
+		f.now = f.now.Add(time.Second)
+	}
+	if !slices.Equal(up.keyPages, []int{1, 2}) || len(up.calls) != 0 {
+		t.Fatalf("directory pages = %v, log calls = %d", up.keyPages, len(up.calls))
+	}
+	req.Snapshot = initial.Snapshot
+	result, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req)
+	if err != nil || result.Total != 2 || result.DataRevision != initial.DataRevision ||
+		result.Items[0].APIKeyName != "  历史 Key  " || result.Items[1].APIKeyName != "  历史 Key  " {
+		t.Fatal("existing snapshot could not resolve historical key names", err)
+	}
+	value, err := f.svc.BreakdownUsageAudit(f.ctx, f.inst.ID, UsageAuditBreakdownRequest{UsageAuditEpoch: req.UsageAuditEpoch, Snapshot: req.Snapshot, Dimension: "clues"})
+	clues, ok := value.(UsageAuditPageData[UsageAuditClue])
+	if err != nil || !ok || clues.Total != 2 {
+		t.Fatal("could not read clues", err)
+	}
+	for i, clue := range clues.Items {
+		if clue.APIKeyName != "  历史 Key  " || result.Clues.Items[i].APIKeyName != clue.APIKeyName {
+			t.Fatal("clue name did not match the directory")
+		}
+	}
+	raw, err := json.Marshal(UsageAuditClue{Kind: "missing_telemetry"})
+	if err != nil || !strings.Contains(string(raw), `"api_key_name":""`) {
+		t.Fatal("unnamed clues must emit an empty string", err)
 	}
 }
 

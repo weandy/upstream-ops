@@ -18,8 +18,25 @@ import (
 
 var thinkTagRe = regexp.MustCompile(`(?is)<think>(.*?)</think>`)
 
-func readSSEStream(r io.Reader, proto string, started time.Time) (*Response, error) {
-	sc := bufio.NewScanner(r)
+// A burst may contain multiple SSE events in one read. Give them the same arrival time.
+type timedSSEReader struct {
+	io.Reader
+	receivedAt time.Time
+}
+
+func (r *timedSSEReader) Read(buf []byte) (int, error) {
+	n, err := r.Reader.Read(buf)
+	if n > 0 {
+		r.receivedAt = time.Now()
+	}
+	return n, err
+}
+
+const minGenerationSpan = 5 * time.Millisecond
+
+func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) (*Response, error) {
+	reader := &timedSSEReader{Reader: r}
+	sc := bufio.NewScanner(reader)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	var (
@@ -28,21 +45,22 @@ func readSSEStream(r io.Reader, proto string, started time.Time) (*Response, err
 		eventName    string
 		dataLines    []string
 		usage        gateway.UsageTokens
-		firstTokenMS int64
+		eventAt      time.Time
+		firstOutput  time.Time
+		lastOutput   time.Time
+		deltaCount   int
 		terminalOK   bool
 		finishReason string
 		streamErrMsg string
 		sawDeltaText bool
 	)
 
-	markFirstToken := func() {
-		if firstTokenMS == 0 {
-			ms := time.Since(started).Milliseconds()
-			if ms <= 0 {
-				ms = 1
-			}
-			firstTokenMS = ms
+	markOutput := func() {
+		if deltaCount == 0 {
+			firstOutput = eventAt
 		}
+		lastOutput = eventAt
+		deltaCount++
 	}
 
 	flushEvent := func() {
@@ -78,12 +96,13 @@ func readSSEStream(r io.Reader, proto string, started time.Time) (*Response, err
 			switch ev {
 			case "response.output_text.delta":
 				if delta, _ := obj["delta"].(string); delta != "" {
-					markFirstToken()
+					markOutput()
 					sawDeltaText = true
 					contentBuf.WriteString(delta)
 				}
 			case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 				if delta, _ := obj["delta"].(string); delta != "" {
+					markOutput()
 					reasoningBuf.WriteString(delta)
 				}
 			case "response.completed", "response.done":
@@ -93,7 +112,6 @@ func readSSEStream(r io.Reader, proto string, started time.Time) (*Response, err
 					status = strings.ToLower(strings.TrimSpace(asString(respObj["status"])))
 					if !sawDeltaText {
 						if txt := extractResponsesOutputText(respObj); txt != "" {
-							markFirstToken()
 							contentBuf.WriteString(txt)
 						}
 					}
@@ -130,11 +148,12 @@ func readSSEStream(r io.Reader, proto string, started time.Time) (*Response, err
 					switch dt {
 					case "text_delta":
 						if txt := asString(deltaObj["text"]); txt != "" {
-							markFirstToken()
+							markOutput()
 							contentBuf.WriteString(txt)
 						}
 					case "thinking_delta":
 						if txt := asString(deltaObj["thinking"]); txt != "" {
+							markOutput()
 							reasoningBuf.WriteString(txt)
 						}
 					}
@@ -175,15 +194,14 @@ func readSSEStream(r io.Reader, proto string, started time.Time) (*Response, err
 						}
 					}
 					if delta, _ := c0["delta"].(map[string]any); delta != nil {
-						if rc := asString(delta["reasoning_content"]); rc != "" {
-							reasoningBuf.WriteString(rc)
-						}
-						if rc := asString(delta["reasoning"]); rc != "" {
-							reasoningBuf.WriteString(rc)
-						}
-						if content := asString(delta["content"]); content != "" {
-							markFirstToken()
+						reasoningContent := asString(delta["reasoning_content"])
+						reasoning := asString(delta["reasoning"])
+						content := asString(delta["content"])
+						if content != "" || reasoningContent != "" || reasoning != "" {
+							markOutput()
 							contentBuf.WriteString(content)
+							reasoningBuf.WriteString(reasoningContent)
+							reasoningBuf.WriteString(reasoning)
 						}
 					}
 				}
@@ -206,9 +224,17 @@ func readSSEStream(r io.Reader, proto string, started time.Time) (*Response, err
 		}
 		if strings.HasPrefix(line, "data:") {
 			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			eventAt = reader.receivedAt
 		}
 	}
 	flushEvent()
+	var firstTokenMS, generationMS int64
+	if !buffered && deltaCount > 0 {
+		firstTokenMS = max(1, firstOutput.Sub(started).Milliseconds())
+		if span := lastOutput.Sub(firstOutput); deltaCount > 1 && span >= minGenerationSpan {
+			generationMS = span.Milliseconds()
+		}
+	}
 	if err := sc.Err(); err != nil {
 		return &Response{
 			Content:      contentBuf.String(),
@@ -227,6 +253,11 @@ func readSSEStream(r io.Reader, proto string, started time.Time) (*Response, err
 		}
 		reasoningBuf.WriteString(inlineReasoning)
 	}
+	// A terminal snapshot or hidden reasoning tokens can contain output outside the timed interval.
+	if (proto == storage.ProbeProtocolOpenAIResponses && !sawDeltaText && content != "") ||
+		(usage.ReasoningTokens > 0 && reasoningBuf.Len() == 0) {
+		generationMS = 0
+	}
 
 	latency := time.Since(started).Milliseconds()
 	if latency <= 0 {
@@ -240,6 +271,7 @@ func readSSEStream(r io.Reader, proto string, started time.Time) (*Response, err
 		FinishReason: finishReason,
 		FirstTokenMS: firstTokenMS,
 		LatencyMS:    latency,
+		GenerationMS: generationMS,
 		InputTokens:  usage.InputTokens,
 		OutputTokens: usage.OutputTokens,
 		ErrorClass:   ErrorClassOK,
@@ -265,9 +297,8 @@ func parseNonStreamJSON(raw []byte, proto string, started time.Time) *Response {
 		latency = 1
 	}
 	res := &Response{
-		LatencyMS:    latency,
-		FirstTokenMS: latency,
-		ErrorClass:   ErrorClassOK,
+		LatencyMS:  latency,
+		ErrorClass: ErrorClassOK,
 	}
 
 	var obj map[string]any
@@ -352,21 +383,14 @@ func finalizeResponseMetrics(res *Response) {
 	if res == nil {
 		return
 	}
-	if res.OutputTokens == 0 && len(res.Content) > 0 {
+	if size := len(res.Content) + len(res.Reasoning); res.OutputTokens == 0 && size > 0 {
 		// 上游未返回 usage 时保守估算输出 Token（按每 4 字节 ~1 token，至少 1）。
-		est := len(res.Content) / 4
-		if est < 1 {
-			est = 1
-		}
-		res.OutputTokens = est
+		res.OutputTokens = max(1, size/4)
 		res.UsageEstimated = true
 	}
-	if res.OutputTokens > 0 && res.LatencyMS > 0 {
-		genMS := res.LatencyMS - res.FirstTokenMS
-		if genMS <= 0 {
-			genMS = res.LatencyMS
-		}
-		res.TPS = float64(res.OutputTokens) / (float64(genMS) / 1000.0)
+	if res.Complete && res.OutputTokens > 1 && res.GenerationMS > 0 {
+		// Usage reports a total. The first token has already arrived at the start of this interval.
+		res.TPS = float64(res.OutputTokens-1) * 1000 / float64(res.GenerationMS)
 	}
 }
 

@@ -241,7 +241,7 @@ func AutoMigrate(db *gorm.DB) error {
 		return fmt.Errorf("mail schema migration failed")
 	}
 	if err := NewSiteOpsStore(db).db.AutoMigrate(&SiteOpsUsageAuditSync{}, &SiteOpsUsageAuditDay{}, &SiteOpsUsageAuditLog{},
-		&SiteOpsUsageAuditUser{}, &SiteOpsUsageAuditAnomalyConfig{}); err != nil {
+		&SiteOpsUsageAuditUser{}, &SiteOpsUsageAuditAPIKey{}, &SiteOpsUsageAuditAnomalyConfig{}); err != nil {
 		return fmt.Errorf("usage audit schema migration failed: %w", err)
 	}
 	return backfillChannelTodayCostAt(db)

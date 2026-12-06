@@ -61,7 +61,7 @@ func newAuditState(inst *SiteOpsInstance, now time.Time) SiteOpsUsageAuditSync {
 	}
 	return SiteOpsUsageAuditSync{
 		InstanceID: inst.ID, CacheID: uuid.NewString(), Generation: inst.Generation, CredGen: inst.CredGen,
-		Status: status, DesiredFromNS: now.Add(-24 * time.Hour).UnixNano(), DesiredToNS: now.UnixNano(),
+		Status: status, DesiredFromNS: now.Add(-UsageAuditDefaultLookback).UnixNano(), DesiredToNS: now.UnixNano(),
 		NextRunAt: now.UTC(), DirectoryPage: 1,
 	}
 }
@@ -298,6 +298,9 @@ type UsageAuditCommit struct {
 	DirectoryNextAt    *time.Time
 	DirectoryErrorCode string
 	DirectoryWorked    bool
+	APIKeys            []SiteOpsUsageAuditAPIKey
+	APIKeyLookup       *UsageAuditAPIKeyLookup
+	APIKeyLookupAfter  *time.Time
 }
 
 func (s *SiteOpsStore) CommitUsageAudit(ctx context.Context, lease SiteOpsUsageAuditSync, in UsageAuditCommit) error {
@@ -372,6 +375,20 @@ func (s *SiteOpsStore) CommitUsageAudit(ctx context.Context, lease SiteOpsUsageA
 		if in.DirectoryWorked {
 			fields["directory_error_code"] = in.DirectoryErrorCode
 			fields["directory_next_at"] = in.DirectoryNextAt
+		}
+		if err := upsertUsageAuditAPIKeys(tx, state, in.APIKeys); err != nil {
+			return err
+		}
+		if lookup := in.APIKeyLookup; lookup != nil {
+			if err := auditScope(tx.Model(&SiteOpsUsageAuditUser{}), state.InstanceID, state.CacheID).
+				Where("user_id = ?", lookup.UserID).Updates(map[string]any{
+				"api_key_lookup_page": lookup.Page, "api_key_lookup_after": lookup.After,
+			}).Error; err != nil {
+				return err
+			}
+		}
+		if in.APIKeyLookupAfter != nil {
+			fields["api_key_lookup_after"] = in.APIKeyLookupAfter
 		}
 		if in.BackoffUntil != nil && (inst.BackoffUntil == nil || inst.BackoffUntil.Before(*in.BackoffUntil)) {
 			if err = tx.Model(inst).UpdateColumn("backoff_until", in.BackoffUntil).Error; err != nil {
@@ -614,6 +631,22 @@ func (s *SiteOpsStore) PurgeUsageAudit(ctx context.Context, cutoffNS *int64, fir
 			}
 		}
 		if len(users) < batchSize {
+			break
+		}
+	}
+	for i := 0; i < maxBatches; i++ {
+		var keys []SiteOpsUsageAuditAPIKey
+		key := SiteOpsUsageAuditAPIKey{}
+		if err = db.Model(&key).Where(auditRetired(key.TableName())).Select("instance_id", "cache_id", "api_key_id").
+			Order("instance_id, cache_id, api_key_id").Limit(batchSize).Find(&keys).Error; err != nil {
+			return
+		}
+		for _, row := range keys {
+			if err = add(auditScope(db, row.InstanceID, row.CacheID).Where("api_key_id = ?", row.APIKeyID).Delete(&key)); err != nil {
+				return
+			}
+		}
+		if len(keys) < batchSize {
 			break
 		}
 	}
