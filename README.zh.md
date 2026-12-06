@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh.md)
 
-> 本仓库是 [bejix/upstream-ops](https://github.com/bejix/upstream-ops) 的 fork，上游又基于 [worryzyy/upstream-hub](https://github.com/worryzyy/upstream-hub)。当前版本 **v0.6.1**，仓库与更新检测地址为 [weandy/upstream-ops](https://github.com/weandy/upstream-ops)。
+> 本仓库是 [bejix/upstream-ops](https://github.com/bejix/upstream-ops) 的 fork，上游又基于 [worryzyy/upstream-hub](https://github.com/worryzyy/upstream-hub)。当前版本 **v0.6.2**，仓库与更新检测地址为 [weandy/upstream-ops](https://github.com/weandy/upstream-ops)。
 
 > UpstreamOps 是一个面向 NewAPI / Sub2API 上游站点的集中监控与运维面板，用来统一管理上游账号、查看余额与消费、同步模型倍率、追踪倍率变化、维护上游 API Key、发起充值/兑换，并通过多种通知渠道推送余额告警、倍率变更、登录异常、监控异常和上游公告。
 同时内置 OpenAI / Claude / Responses 兼容的请求转发网关：可创建网关密钥、绑定同步渠道或直连上游、按倍率与权重调度、协议互转、故障自动切换，并记录每次请求的用量与费用参考。
@@ -311,7 +311,7 @@ curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/in
 curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- update
 
 # 一键更新并锁定/切换到指定版本标签（也用于版本回滚）
-curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- update --tag v0.6.1
+curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- update --tag v0.6.2
 
 # 仅检查本机安装状态与远程最新版本（只读，不做任何修改）
 curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- check
@@ -422,7 +422,7 @@ IMAGE_TAG=latest
 生产环境建议锁定具体版本，例如：
 
 ```env
-IMAGE_TAG=v0.6.1
+IMAGE_TAG=v0.6.2
 ```
 
 ## MySQL / PostgreSQL 部署
