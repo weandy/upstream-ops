@@ -51,7 +51,7 @@ func defaultJitterFactor() float64 {
 // ComputeNextSchedule 根据探测结果与错误类型计算下一次调度时间及退避状态。
 //
 // 核心约束：
-//  1. normal 与 suspected（疑似降智）永不退避，且清零连续错误计数；
+//  1. 仅执行失败和 error 计入连续错误退避；
 //  2. rate_limit（HTTP 429）首次即启动指数退避，并优先尊重上游 Retry-After；
 //  3. auth/config 及瞬时错误（timeout/network/upstream/truncated）在连续错误未达 alert_threshold 前不退避，
 //     确保首次掉线告警准点送达；达阈值后启动分级指数退避。
@@ -79,7 +79,7 @@ func ComputeNextSchedule(
 		}
 	}
 
-	// 成功或 suspected（模型正常返回但智力异常）均清零退避，维持原周期监测。
+	// 已完成且无运行错误的探测清零退避，维持原周期监测。
 	// 为避免请求耗时 + Tick 延迟累加导致时间漂移（从而在 60s 测活下跳过整分钟留下灰格），
 	// 当原计划时间在最近一个周期内且步进后仍晚于当前完成时间时，按原计划锚点推进。
 	if execErr == nil && res != nil && res.Status != storage.IntelligenceStatusError {
@@ -118,10 +118,10 @@ func ComputeNextSchedule(
 	}
 
 	var (
-		wait         = base
+		wait          = base
 		shouldBackoff bool
-		step         int
-		capDur       time.Duration
+		step          int
+		capDur        time.Duration
 	)
 
 	switch errClass {
@@ -158,12 +158,8 @@ func ComputeNextSchedule(
 		if rawWait <= 0 || rawWait > capDur {
 			rawWait = capDur
 		}
-		if retryAfter > rawWait {
-			rawWait = retryAfter
-			if rawWait > capDur {
-				rawWait = capDur
-			}
-		}
+		minimumWait := max(base, min(retryAfter, capDur))
+		rawWait = max(rawWait, minimumWait)
 		if jitterFn == nil {
 			jitterFn = defaultJitterFactor
 		}
@@ -171,13 +167,7 @@ func ComputeNextSchedule(
 		if j <= 0 {
 			j = 1.0
 		}
-		wait = time.Duration(float64(rawWait) * j)
-		if wait < base {
-			wait = base
-		}
-		if wait > capDur {
-			wait = capDur
-		}
+		wait = min(capDur, max(minimumWait, time.Duration(float64(rawWait)*j)))
 	}
 
 	nextAt := nowUTC.Add(wait)

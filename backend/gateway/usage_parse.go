@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/bejix/upstream-ops/backend/gateway/protocol"
@@ -27,17 +29,23 @@ func ParseOpenAIUsage(body []byte) UsageTokens {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return UsageTokens{}
 	}
+	out, _ := ParseOpenAIUsageObject(raw)
+	return out
+}
+
+// ParseOpenAIUsageObject decodes an already parsed response or event. Reported
+// is true even for an explicitly empty usage object or zero token counts.
+func ParseOpenAIUsageObject(raw map[string]any) (out UsageTokens, reported bool) {
 	usageObj, toolUsage := openAIUsageObjects(raw)
 	if usageObj == nil {
-		if hasAnyTokenField(raw) {
-			usageObj = raw
-		} else {
-			return UsageTokens{}
+		if !hasAnyTokenField(raw) {
+			return UsageTokens{}, false
 		}
+		usageObj = raw
 	}
-	out := parseUsageMapSub2API(usageObj)
+	out = parseUsageMapSub2API(usageObj)
 	mergeOpenAIImageToolUsage(&out, toolUsage)
-	return out
+	return out, true
 }
 
 // openAIUsageObjects 兼容 Chat 顶层 usage 与 Responses 终态的 response.usage。
@@ -87,8 +95,12 @@ func hasAnyTokenField(m map[string]any) bool {
 	for _, k := range []string{
 		"prompt_tokens", "completion_tokens", "input_tokens", "output_tokens",
 		"cache_read_input_tokens", "cached_tokens", "cache_read_tokens",
-		"prompt_tokens_details", "input_tokens_details",
-		"prompt_cache_hit_tokens",
+		"prompt_tokens_details", "input_tokens_details", "output_tokens_details", "completion_tokens_details",
+		"prompt_cache_hit_tokens", "cache_hit_tokens",
+		"cache_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens", "cache_creation_tokens", "cached_creation_tokens",
+		"cache_creation", "cache_creation_5m_input_tokens", "cache_creation_1h_input_tokens",
+		"cache_creation_5m_tokens", "cache_creation_1h_tokens",
+		"cache_write_5m_input_tokens", "cache_write_1h_input_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens",
 	} {
 		if _, ok := m[k]; ok {
 			return true
@@ -114,8 +126,8 @@ func parseUsageMapSub2API(u map[string]any) UsageTokens {
 		out.OutputTokens = max0(mapInt(u, "completion_tokens"))
 	}
 
-	out.CacheReadTokens = openAICacheReadTokensFromUsage(u)
-	out.CacheCreationTokens = openAICacheCreationTokensFromUsage(u)
+	out.CacheReadTokens, out.CacheReadFieldPresent = openAICacheReadTokensFromUsage(u)
+	out.CacheCreationTokens, out.CacheWriteFieldPresent = openAICacheCreationTokensFromUsage(u)
 
 	// 图像输出 + 推理 token（展示用，费用含在 output 内，不与 output 互斥拆分）
 	if d, ok := u["output_tokens_details"].(map[string]any); ok {
@@ -131,8 +143,9 @@ func parseUsageMapSub2API(u map[string]any) UsageTokens {
 		}
 	}
 
-	c5 := max0(mapInt(u, "cache_creation_5m_input_tokens", "cache_creation_5m_tokens"))
-	c1h := max0(mapInt(u, "cache_creation_1h_input_tokens", "cache_creation_1h_tokens"))
+	c5, has5m := cacheCreationBucket(u, "5m")
+	c1h, has1h := cacheCreationBucket(u, "1h")
+	out.CacheWriteFieldPresent = out.CacheWriteFieldPresent || has5m || has1h
 	out.CacheCreation5mTokens = c5
 	out.CacheCreation1hTokens = c1h
 	if out.CacheCreationTokens == 0 && (c5 > 0 || c1h > 0) {
@@ -142,16 +155,16 @@ func parseUsageMapSub2API(u map[string]any) UsageTokens {
 }
 
 // openAICacheReadTokensFromUsage 对齐 sub2api：
-// nested Exists 即返回（含 0）；否则再看扁平正数字段。
-func openAICacheReadTokensFromUsage(u map[string]any) int {
+// 优先采用标准嵌套字段（含 0），兼容字段之间优先采用正数。
+func openAICacheReadTokensFromUsage(u map[string]any) (int, bool) {
 	for _, key := range []string{"input_tokens_details", "prompt_tokens_details"} {
 		if d, ok := u[key].(map[string]any); ok {
-			if _, exists := d["cached_tokens"]; exists {
-				return max0(mapInt(d, "cached_tokens"))
+			if n, present := cacheTokenCount(d, "cached_tokens"); present {
+				return n, true
 			}
 		}
 	}
-	return firstPositiveInt(u,
+	return firstPositiveCacheCounter(u,
 		"cache_read_input_tokens",
 		"cache_read_tokens",
 		"cached_tokens",
@@ -160,23 +173,52 @@ func openAICacheReadTokensFromUsage(u map[string]any) int {
 	)
 }
 
-func openAICacheCreationTokensFromUsage(u map[string]any) int {
+func openAICacheCreationTokensFromUsage(u map[string]any) (int, bool) {
+	var nestedPresent bool
 	for _, key := range []string{"input_tokens_details", "prompt_tokens_details"} {
 		if d, ok := u[key].(map[string]any); ok {
-			if _, exists := d["cache_write_tokens"]; exists {
-				return max0(mapInt(d, "cache_write_tokens"))
+			if n, present := cacheTokenCount(d, "cache_write_tokens"); present {
+				return n, true
 			}
-			if _, exists := d["cache_creation_tokens"]; exists {
-				return max0(mapInt(d, "cache_creation_tokens"))
+			if n, present := cacheTokenCount(d, "cache_creation_tokens"); present {
+				return n, true
 			}
+			n, present := firstPositiveCacheCounter(d, "cached_creation_tokens", "cache_creation_input_tokens", "cache_write_input_tokens")
+			if n > 0 {
+				return n, true
+			}
+			nestedPresent = nestedPresent || present
 		}
 	}
-	return firstPositiveInt(u,
+	n, present := firstPositiveCacheCounter(u,
 		"cache_write_tokens",
 		"cache_creation_input_tokens",
 		"cache_write_input_tokens",
 		"cache_creation_tokens",
+		"cached_creation_tokens",
 	)
+	return n, present || nestedPresent
+}
+
+func cacheCreationBucket(usage map[string]any, ttl string) (int, bool) {
+	flatKeys := []string{"cache_creation_" + ttl + "_input_tokens", "cache_creation_" + ttl + "_tokens",
+		"cache_write_" + ttl + "_input_tokens", "cache_write_" + ttl + "_tokens"}
+	for _, key := range flatKeys {
+		if n, present := cacheTokenCount(usage, key); present {
+			return n, true
+		}
+	}
+	for _, field := range []string{"input_tokens_details", "prompt_tokens_details"} {
+		if details, ok := usage[field].(map[string]any); ok {
+			for _, key := range flatKeys {
+				if n, present := cacheTokenCount(details, key); present {
+					return n, true
+				}
+			}
+		}
+	}
+	creation, _ := usage["cache_creation"].(map[string]any)
+	return cacheTokenCount(creation, "ephemeral_"+ttl+"_input_tokens")
 }
 
 func max0(n int) int {
@@ -212,13 +254,43 @@ func mapInt(m map[string]any, keys ...string) int {
 	return 0
 }
 
-func firstPositiveInt(m map[string]any, keys ...string) int {
-	for _, k := range keys {
-		if n := mapInt(m, k); n > 0 {
-			return n
+// Null, malformed values and empty detail objects carry no cache counter.
+func cacheTokenCount(m map[string]any, key string) (int, bool) {
+	var n float64
+	var err error
+	switch value := m[key].(type) {
+	case int:
+		return max0(value), value >= 0
+	case int64:
+		if value < 0 || value > int64(math.MaxInt) {
+			return 0, false
 		}
+		return int(value), true
+	case float64:
+		n = value
+	case json.Number:
+		n, err = value.Float64()
+	case string:
+		n, err = strconv.ParseFloat(strings.TrimSpace(value), 64)
+	default:
+		return 0, false
 	}
-	return 0
+	if err != nil || n < 0 || n >= -float64(math.MinInt) || n != math.Trunc(n) {
+		return 0, false
+	}
+	return int(n), true
+}
+
+func firstPositiveCacheCounter(m map[string]any, keys ...string) (int, bool) {
+	var present bool
+	for _, k := range keys {
+		n, found := cacheTokenCount(m, k)
+		if n > 0 {
+			return n, true
+		}
+		present = present || found
+	}
+	return 0, present
 }
 
 // ParseAnthropicUsage 从 Anthropic messages JSON 解析 usage。
@@ -227,10 +299,29 @@ func ParseAnthropicUsage(body []byte) UsageTokens {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return UsageTokens{}
 	}
-	usageObj, _ := raw["usage"].(map[string]any)
-	if usageObj == nil {
-		return UsageTokens{}
+	u, _ := ParseAnthropicUsageObject(raw)
+	return u
+}
+
+// ParseAnthropicUsageObject handles both message_start and top-level usage.
+func ParseAnthropicUsageObject(raw map[string]any) (UsageTokens, bool) {
+	var u UsageTokens
+	message, _ := raw["message"].(map[string]any)
+	initial, _ := message["usage"].(map[string]any)
+	if initial != nil {
+		u = parseAnthropicUsageMap(initial)
 	}
+	usage, _ := raw["usage"].(map[string]any)
+	if usage == nil && hasAnyTokenField(raw) {
+		usage = raw
+	}
+	if usage != nil {
+		u = MergeCumulativeUsage(u, parseAnthropicUsageMap(usage))
+	}
+	return u, initial != nil || usage != nil
+}
+
+func parseAnthropicUsageMap(usageObj map[string]any) UsageTokens {
 	u := parseUsageMapSub2API(usageObj)
 	if u.InputTokens == 0 {
 		u.InputTokens = max0(mapInt(usageObj, "input_tokens"))
@@ -239,10 +330,14 @@ func ParseAnthropicUsage(body []byte) UsageTokens {
 		u.OutputTokens = max0(mapInt(usageObj, "output_tokens"))
 	}
 	if u.CacheReadTokens == 0 {
-		u.CacheReadTokens = max0(mapInt(usageObj, "cache_read_input_tokens"))
+		read, present := cacheTokenCount(usageObj, "cache_read_input_tokens")
+		u.CacheReadTokens = read
+		u.CacheReadFieldPresent = u.CacheReadFieldPresent || present
 	}
 	if u.CacheCreationTokens == 0 {
-		u.CacheCreationTokens = max0(mapInt(usageObj, "cache_creation_input_tokens"))
+		write, present := cacheTokenCount(usageObj, "cache_creation_input_tokens")
+		u.CacheCreationTokens = write
+		u.CacheWriteFieldPresent = u.CacheWriteFieldPresent || present
 	}
 	return u
 }
@@ -257,15 +352,22 @@ func ParseOpenAISSEUsage(stream []byte) UsageTokens {
 		if eventData == "[DONE]" {
 			continue
 		}
-		// 优先：chunk 含 usage 对象则整段覆盖（sub2api extractCCStreamUsage）
+		u := ParseOpenAIUsage([]byte(eventData))
+		// OpenAI 用最后一份 usage 更新计量，前面的缓存字段可补齐省略项。
 		if chunkHasUsage([]byte(eventData)) {
-			last = ParseOpenAIUsage([]byte(eventData))
+			if !u.CacheReadFieldPresent {
+				u.CacheReadTokens, u.CacheReadFieldPresent = last.CacheReadTokens, last.CacheReadFieldPresent
+			}
+			if !u.CacheWriteFieldPresent {
+				u.CacheCreationTokens, u.CacheWriteFieldPresent = last.CacheCreationTokens, last.CacheWriteFieldPresent
+				u.CacheCreation5mTokens, u.CacheCreation1hTokens = last.CacheCreation5mTokens, last.CacheCreation1hTokens
+			}
+			last = u
 			has = true
 			continue
 		}
-		u := ParseOpenAIUsage([]byte(eventData))
 		if usageNonEmpty(u) {
-			last = mergeUsagePreferNewer(last, u)
+			last = MergeCumulativeUsage(last, u)
 			has = true
 		}
 	}
@@ -278,17 +380,18 @@ func ParseOpenAISSEUsage(stream []byte) UsageTokens {
 		}
 	}
 	// 再兜底：全文扫 "usage":{...} 最后一个对象
-	if !has || (last.CacheReadTokens == 0 && last.InputTokens > 0) {
+	if !has || (!last.CacheReadFieldPresent && last.InputTokens > 0) {
 		if u := extractLastUsageObject(stream); usageNonEmpty(u) {
 			if !has {
 				return u
 			}
 			// 已有主字段时只补 cache
-			if last.CacheReadTokens == 0 && u.CacheReadTokens > 0 {
-				last.CacheReadTokens = u.CacheReadTokens
+			if !last.CacheReadFieldPresent && u.CacheReadFieldPresent {
+				last.CacheReadTokens, last.CacheReadFieldPresent = u.CacheReadTokens, true
 			}
-			if last.CacheCreationTokens == 0 && u.CacheCreationTokens > 0 {
-				last.CacheCreationTokens = u.CacheCreationTokens
+			if !last.CacheWriteFieldPresent && u.CacheWriteFieldPresent {
+				last.CacheCreationTokens, last.CacheWriteFieldPresent = u.CacheCreationTokens, true
+				last.CacheCreation5mTokens, last.CacheCreation1hTokens = u.CacheCreation5mTokens, u.CacheCreation1hTokens
 			}
 			if last.InputTokens == 0 && u.InputTokens > 0 {
 				last.InputTokens = u.InputTokens
@@ -303,7 +406,8 @@ func ParseOpenAISSEUsage(stream []byte) UsageTokens {
 
 func usageNonEmpty(u UsageTokens) bool {
 	return u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadTokens > 0 ||
-		u.CacheCreationTokens > 0 || u.ImageOutputTokens > 0 || u.ReasoningTokens > 0
+		u.CacheCreationTokens > 0 || u.ImageOutputTokens > 0 || u.ReasoningTokens > 0 ||
+		u.CacheReadFieldPresent || u.CacheWriteFieldPresent
 }
 
 // splitSSEDataPayloads 按 SSE 事件拆分，合并同一事件多行 data:。
@@ -364,13 +468,12 @@ func extractLastUsageObject(stream []byte) UsageTokens {
 	if idx < 0 {
 		return UsageTokens{}
 	}
-	// 找到 usage 后的 {
-	rest := stream[idx+len(key):]
-	brace := bytes.IndexByte(rest, '{')
-	if brace < 0 {
+	// Only recover an object directly assigned to usage, including in a malformed SSE frame.
+	rest, found := bytes.CutPrefix(bytes.TrimSpace(stream[idx+len(key):]), []byte{':'})
+	if !found {
 		return UsageTokens{}
 	}
-	obj, ok := extractJSONObject(rest[brace:])
+	obj, ok := extractJSONObject(bytes.TrimSpace(rest))
 	if !ok {
 		return UsageTokens{}
 	}
@@ -419,8 +522,12 @@ func extractJSONObject(b []byte) ([]byte, bool) {
 	return nil, false
 }
 
-func mergeUsagePreferNewer(prev, next UsageTokens) UsageTokens {
+// MergeCumulativeUsage retains earlier counters when a later event omits them
+// or serializes them as zero. Positive counters are cumulative snapshots.
+func MergeCumulativeUsage(prev, next UsageTokens) UsageTokens {
 	out := prev
+	out.CacheReadFieldPresent = prev.CacheReadFieldPresent || next.CacheReadFieldPresent
+	out.CacheWriteFieldPresent = prev.CacheWriteFieldPresent || next.CacheWriteFieldPresent
 	if next.InputTokens > 0 {
 		out.InputTokens = next.InputTokens
 	}
@@ -445,9 +552,6 @@ func mergeUsagePreferNewer(prev, next UsageTokens) UsageTokens {
 	if next.ReasoningTokens > 0 {
 		out.ReasoningTokens = next.ReasoningTokens
 	}
-	if !usageNonEmpty(next) {
-		return prev
-	}
 	return out
 }
 
@@ -458,31 +562,12 @@ func ParseAnthropicSSEUsage(stream []byte) UsageTokens {
 		if payload == "" {
 			continue
 		}
-		var evt struct {
-			Type    string `json:"type"`
-			Message *struct {
-				Usage map[string]any `json:"usage"`
-			} `json:"message"`
-			Usage map[string]any `json:"usage"`
-		}
-		if err := json.Unmarshal([]byte(payload), &evt); err != nil {
-			out = mergeUsagePreferNewer(out, ParseOpenAIUsage([]byte(payload)))
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(payload), &raw); err != nil {
 			continue
 		}
-		switch evt.Type {
-		case "message_start":
-			if evt.Message != nil && evt.Message.Usage != nil {
-				out = mergeUsagePreferNewer(out, parseUsageMapSub2API(evt.Message.Usage))
-			}
-		case "message_delta":
-			if evt.Usage != nil {
-				out = mergeUsagePreferNewer(out, parseUsageMapSub2API(evt.Usage))
-			}
-		default:
-			if evt.Usage != nil {
-				out = mergeUsagePreferNewer(out, parseUsageMapSub2API(evt.Usage))
-			}
-		}
+		u, _ := ParseAnthropicUsageObject(raw)
+		out = MergeCumulativeUsage(out, u)
 	}
 	return out
 }

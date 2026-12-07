@@ -550,14 +550,33 @@ func (c *PricingCatalog) Resolve(model string) ModelPricing {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	for _, candidate := range modelLookupCandidates(model) {
+	if p := c.lookupDefault(model); p.HasTokenPrice() || p.OutputPricePerImage > 0 {
+		return p
+	}
+	// 硬编码家族回退（含 grok-4.5）
+	if p := c.fallbackForModel(model); p.HasTokenPrice() {
+		return p
+	}
+	return ModelPricing{}
+}
+
+// ResolveDefault looks up only the catalog table, using its usual model aliases.
+func (c *PricingCatalog) ResolveDefault(model string) ModelPricing {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lookupDefault(model)
+}
+
+func (c *PricingCatalog) lookupDefault(model string) ModelPricing {
+	candidates := modelLookupCandidates(model)
+	for _, candidate := range candidates {
 		if p, ok := c.defaults[candidate]; ok && (p.HasTokenPrice() || p.OutputPricePerImage > 0) {
 			return p
 		}
 	}
 
 	// 日期后缀模糊：claude-xxx-20250219 → claude-xxx
-	for _, candidate := range modelLookupCandidates(model) {
+	for _, candidate := range candidates {
 		if i := strings.LastIndex(candidate, "-20"); i > 0 && len(candidate)-i >= 9 {
 			base := candidate[:i]
 			if p, ok := c.defaults[base]; ok && (p.HasTokenPrice() || p.OutputPricePerImage > 0) {
@@ -574,10 +593,6 @@ func (c *PricingCatalog) Resolve(model string) ModelPricing {
 		}
 	}
 
-	// 硬编码家族回退（含 grok-4.5）
-	if p := c.fallbackForModel(model); p.HasTokenPrice() {
-		return p
-	}
 	return ModelPricing{}
 }
 
@@ -716,13 +731,15 @@ func (c *PricingCatalog) priceOrFallback(name string) ModelPricing {
 //   - 落库 / 计费前应调用 SplitOpenAIUsageBuckets，使 InputTokens 与
 //     CacheRead / CacheCreation 互斥，避免双重计费
 type UsageTokens struct {
-	InputTokens           int
-	OutputTokens          int
-	CacheCreationTokens   int
-	CacheReadTokens       int
-	CacheCreation5mTokens int
-	CacheCreation1hTokens int
-	ImageOutputTokens     int
+	InputTokens            int
+	OutputTokens           int
+	CacheCreationTokens    int
+	CacheReadTokens        int
+	CacheCreation5mTokens  int
+	CacheCreation1hTokens  int
+	CacheReadFieldPresent  bool
+	CacheWriteFieldPresent bool
+	ImageOutputTokens      int
 	// ReasoningTokens 来自 completion_tokens_details.reasoning_tokens（展示用，不单独计费）
 	ReasoningTokens int
 }

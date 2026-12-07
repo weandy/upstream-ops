@@ -14,6 +14,7 @@ const (
 	DetectorKeyLMFPD        = "lmfpd"
 	DetectorKeyPelican      = "pelican"
 	DetectorKeyCustomPrompt = "custom_prompt"
+	DetectorKeyPromptCache  = "prompt_cache"
 )
 
 // LLMClient 探测模型客户端抽象（生产实现为 *llmclient.Client，测试可注入 stub）。

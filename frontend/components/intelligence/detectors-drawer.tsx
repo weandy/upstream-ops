@@ -1,6 +1,14 @@
 import { useEffect, useId, useRef, useState } from "react"
 import { toast } from "sonner"
-import { KeyRound, Loader2, RefreshCw, Save, Sparkles } from "lucide-react"
+import {
+  ChevronDown,
+  ChevronRight,
+  KeyRound,
+  Loader2,
+  RefreshCw,
+  Save,
+  Sparkles,
+} from "lucide-react"
 import {
   Sheet,
   SheetContent,
@@ -287,6 +295,7 @@ export function DetectorsDrawer({
   const [loadingModels, setLoadingModels] = useState(false)
   const [ensuringKey, setEnsuringKey] = useState(false)
   const [openSelectKey, setOpenSelectKey] = useState<string | null>(null)
+  const [advancedOpen, setAdvancedOpen] = useState<Record<string, boolean>>({})
 
   const sessionRef = useRef(0)
   const currentTargetIDRef = useRef<number | null>(null)
@@ -300,6 +309,7 @@ export function DetectorsDrawer({
     inFlightModelsRef.current = null
     setLoadingModels(false)
     setOpenSelectKey(null)
+    setAdvancedOpen({})
     setModels([])
     setRows({})
     setLoadedTargetID(null)
@@ -352,7 +362,9 @@ export function DetectorsDrawer({
               : "",
             originalTimeout,
             originalBudget,
-            alert_enabled: existing ? existing.alert_enabled : true,
+            alert_enabled: existing
+              ? existing.alert_enabled
+              : (meta.default_alert_enabled ?? true),
             alert_threshold: String(
               existing?.alert_threshold || meta.default_alert_threshold,
             ),
@@ -542,21 +554,42 @@ export function DetectorsDrawer({
         ? parseRunLimit(row.timeout_seconds, timeoutRange.min, timeoutRange.max, row.originalTimeout)
         : parseDetectorIntInput(row.timeout_seconds, meta.default_timeout_seconds, 5, undefined, true)
       if (timeoutSeconds === null) {
+        if (meta.key === "prompt_cache") {
+          setAdvancedOpen((prev) => ({ ...prev, [meta.key]: true }))
+        }
         toast.error(timeoutRange
           ? `「${meta.name}」单次超时须为 0 或 ${timeoutRange.min}–${timeoutRange.max} 的整数秒`
           : `「${meta.name}」单次超时须为不少于 5 的整数秒`)
         return
       }
-      const budgetField = meta.params_schema?.find((field) => field.key === "max_tokens")
-      let params = row.params
-      if (budgetField?.max !== undefined) {
-        const min = Math.max(1, budgetField.min ?? 1)
-        const budget = parseRunLimit(params.max_tokens, min, budgetField.max, row.originalBudget)
-        if (budget === null) {
-          toast.error(`「${meta.name}」${budgetField.label}须为 0 或 ${min}–${budgetField.max} 的整数`)
+      const params = { ...row.params }
+      for (const field of meta.params_schema ?? []) {
+        if (field.type !== "number" || field.max === undefined) continue
+        const min = Math.max(1, field.min ?? 1)
+        if (field.key === "max_tokens") {
+          const budget = parseRunLimit(params.max_tokens, min, field.max, row.originalBudget)
+          if (budget === null) {
+            toast.error(`「${meta.name}」${field.label}须为 0 或 ${min}–${field.max} 的整数`)
+            return
+          }
+          params.max_tokens = budget
+          continue
+        }
+        const fallback = typeof field.default === "number" ? field.default : min
+        const rawText = params[field.key] === undefined || params[field.key] === null
+          ? ""
+          : String(params[field.key])
+        const parsed = parseDetectorIntInput(rawText, fallback, min, field.max, true)
+        if (parsed === null) {
+          if (meta.key === "prompt_cache") {
+            setAdvancedOpen((prev) => ({ ...prev, [meta.key]: true }))
+          }
+          toast.error(
+            `「${meta.name}」${field.label}须为 ${min}–${field.max}${field.unit ? ` ${field.unit}` : ""} 的整数`,
+          )
           return
         }
-        params = { ...params, max_tokens: budget }
+        params[field.key] = parsed
       }
       const alertThreshold = parseDetectorIntInput(
         row.alert_threshold,
@@ -689,6 +722,43 @@ export function DetectorsDrawer({
               const budgetField = meta.params_schema?.find((field) => field.key === "max_tokens")
               const otherFields = (meta.params_schema ?? []).filter((field) => field.key !== "max_tokens")
               const timeoutRange = meta.timeout_range
+              const isPromptCache = meta.key === "prompt_cache"
+              const promptCacheAdvancedOpen = Boolean(advancedOpen[meta.key])
+              const hasCustomAdvanced =
+                isPromptCache &&
+                (row.timeout_seconds.trim() !== "" ||
+                  otherFields.some((field) => {
+                    const cur = row.params[field.key]
+                    if (cur === undefined || cur === null || String(cur).trim() === "") {
+                      return false
+                    }
+                    return String(cur) !== String(field.default ?? "")
+                  }))
+              const timeoutControl = (
+                <div className="min-w-0 space-y-1">
+                  <Label htmlFor={`${meta.key}-timeout`} className="text-xs">
+                    {isPromptCache ? "单次检测最长等待（秒）" : "单次超时（秒）"}
+                  </Label>
+                  <Input
+                    id={`${meta.key}-timeout`}
+                    aria-describedby={timeoutRange ? `${meta.key}-timeout-help` : undefined}
+                    type={timeoutRange ? "text" : "number"}
+                    inputMode="numeric"
+                    pattern={timeoutRange && row.originalTimeout === undefined ? "[0-9]+" : undefined}
+                    min={timeoutRange ? undefined : 5}
+                    className="h-8 font-mono text-xs"
+                    value={row.timeout_seconds}
+                    placeholder={String(meta.default_timeout_seconds)}
+                    onChange={(e) => updateRow(meta.key, { timeout_seconds: e.target.value })}
+                  />
+                  {timeoutRange ? (
+                    <p id={`${meta.key}-timeout-help`} className="text-[11px] leading-4 text-muted-foreground">
+                      {runLimitHelp(timeoutRange.min, timeoutRange.max, "秒", row.originalTimeout !== undefined)}{" "}
+                      {timeoutRange.description}
+                    </p>
+                  ) : null}
+                </div>
+              )
               return (
                 <div
                   key={meta.key}
@@ -840,7 +910,7 @@ export function DetectorsDrawer({
 
                       <div className="min-w-0 space-y-1.5">
                         <Label className="text-xs">
-                          执行周期（秒 · 当前{" "}
+                          {isPromptCache ? "检测间隔" : "执行周期"}（秒 · 当前{" "}
                           {formatIntervalHuman(Number(row.interval_seconds))}）
                         </Label>
                         <Input
@@ -857,79 +927,114 @@ export function DetectorsDrawer({
                       </div>
 
                     </div>
-                    <div className="grid gap-2.5 sm:grid-cols-2">
-                      {budgetField ? (
-                        <DynamicParamControl
-                          field={budgetField}
-                          value={row.params.max_tokens}
-                          legacy={row.originalBudget !== undefined}
-                          onChange={(value) => updateParam(meta.key, "max_tokens", value)}
-                        />
-                      ) : null}
-                      <div className="min-w-0 space-y-1">
-                        <Label htmlFor={`${meta.key}-timeout`} className="text-xs">单次超时（秒）</Label>
-                        <Input
-                          id={`${meta.key}-timeout`}
-                          aria-describedby={timeoutRange ? `${meta.key}-timeout-help` : undefined}
-                          type={timeoutRange ? "text" : "number"}
-                          inputMode="numeric"
-                          pattern={timeoutRange && row.originalTimeout === undefined ? "[0-9]+" : undefined}
-                          min={timeoutRange ? undefined : 5}
-                          className="h-8 font-mono text-xs"
-                          value={row.timeout_seconds}
-                          placeholder={String(meta.default_timeout_seconds)}
-                          onChange={(e) => updateRow(meta.key, { timeout_seconds: e.target.value })}
-                        />
-                        {timeoutRange ? (
-                          <p id={`${meta.key}-timeout-help`} className="text-[11px] leading-4 text-muted-foreground">
-                            {runLimitHelp(timeoutRange.min, timeoutRange.max, "秒", row.originalTimeout !== undefined)}{" "}
-                            {timeoutRange.description}
-                          </p>
+                    {!isPromptCache ? (
+                      <div className="grid gap-2.5 sm:grid-cols-2">
+                        {budgetField ? (
+                          <DynamicParamControl
+                            field={budgetField}
+                            value={row.params.max_tokens}
+                            legacy={row.originalBudget !== undefined}
+                            supportsReasoning={meta.supports_reasoning}
+                            onChange={(value) => updateParam(meta.key, "max_tokens", value)}
+                          />
                         ) : null}
+                        {timeoutControl}
                       </div>
-                    </div>
-                  </div>
-
-                  <div className="mt-3 flex flex-wrap items-center gap-4 border-t border-border/60 pt-3">
-                    <label className="flex items-center gap-2 text-xs">
-                      <Switch
-                        checked={row.alert_enabled}
-                        onCheckedChange={(v) =>
-                          updateRow(meta.key, { alert_enabled: v })
-                        }
-                      />
-                      <span>异常推送告警</span>
-                    </label>
-                    <div className="flex items-center gap-1.5 text-xs">
-                      <span className="text-muted-foreground">连续异常</span>
-                      <Input
-                        type="number"
-                        min={1}
-                        max={20}
-                        className="h-7 w-16 font-mono text-xs"
-                        value={row.alert_threshold}
-                        onChange={(e) =>
-                          updateRow(meta.key, {
-                            alert_threshold: e.target.value,
-                          })
-                        }
-                      />
-                      <span className="text-muted-foreground">次触发</span>
-                    </div>
-                    {meta.supports_embed ? (
-                      <label className="ml-auto flex items-center gap-2 text-xs">
-                        <Switch
-                          checked={row.embed_visible}
-                          onCheckedChange={(v) =>
-                            updateRow(meta.key, { embed_visible: v })
-                          }
-                        />
-                        <span>对外 Embed 可见</span>
-                      </label>
                     ) : null}
                   </div>
 
-                  {otherFields.length > 0 ? (
+                  <div className="mt-3 space-y-1.5 border-t border-border/60 pt-3">
+                    <div className="flex flex-wrap items-center gap-4">
+                      <label className="flex items-center gap-2 text-xs">
+                        <Switch
+                          checked={row.alert_enabled}
+                          onCheckedChange={(v) =>
+                            updateRow(meta.key, { alert_enabled: v })
+                          }
+                        />
+                        <span>异常推送告警</span>
+                      </label>
+                      <div className="flex items-center gap-1.5 text-xs">
+                        <span className="text-muted-foreground">连续异常</span>
+                        <Input
+                          type="number"
+                          min={isPromptCache ? 3 : 1}
+                          max={20}
+                          className="h-7 w-16 font-mono text-xs"
+                          value={row.alert_threshold}
+                          onChange={(e) =>
+                            updateRow(meta.key, {
+                              alert_threshold: e.target.value,
+                            })
+                          }
+                        />
+                        <span className="text-muted-foreground">次触发</span>
+                      </div>
+                      {meta.supports_embed ? (
+                        <label className="ml-auto flex items-center gap-2 text-xs">
+                          <Switch
+                            checked={row.embed_visible}
+                            onCheckedChange={(v) =>
+                              updateRow(meta.key, { embed_visible: v })
+                            }
+                          />
+                          <span>对外 Embed 可见</span>
+                        </label>
+                      ) : null}
+                    </div>
+                    {isPromptCache ? (
+                      <p className="text-[11px] leading-4 text-muted-foreground">
+                        默认关闭通知；开启后至少连续 3 次定时异常才推送，手动测试与无缓存字段不会触发告警。
+                      </p>
+                    ) : null}
+                  </div>
+
+                  {isPromptCache ? (
+                    <div className="mt-3 rounded-lg border border-border/70 bg-muted/25">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAdvancedOpen((prev) => ({
+                            ...prev,
+                            [meta.key]: !prev[meta.key],
+                          }))
+                        }
+                        className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          {promptCacheAdvancedOpen ? (
+                            <ChevronDown className="size-3.5" />
+                          ) : (
+                            <ChevronRight className="size-3.5" />
+                          )}
+                          高级参数
+                          {hasCustomAdvanced ? (
+                            <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-normal">
+                              已自定义
+                            </Badge>
+                          ) : null}
+                        </span>
+                        <span className="text-[11px] font-normal opacity-80">
+                          {promptCacheAdvancedOpen ? "收起" : "测试次数、间隔、内容长度与对照策略"}
+                        </span>
+                      </button>
+                      {promptCacheAdvancedOpen ? (
+                        <div className="grid gap-2.5 border-t border-border/60 p-3 sm:grid-cols-2">
+                          {otherFields.map((field) => (
+                            <DynamicParamControl
+                              key={field.key}
+                              field={field}
+                              value={row.params[field.key]}
+                              onChange={(val) =>
+                                updateParam(meta.key, field.key, val)
+                              }
+                            />
+                          ))}
+                          {timeoutControl}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : otherFields.length > 0 ? (
                     <div className="mt-3 space-y-2.5 rounded-lg border border-border/70 bg-muted/30 p-3">
                       <p className="text-[11px] font-medium text-muted-foreground">
                         插件专属参数
@@ -989,21 +1094,44 @@ export function DetectorsDrawer({
   )
 }
 
+const SELECT_OPTION_LABELS: Record<string, Record<string, string>> = {
+  control_round: {
+    auto: "按需追加（推荐）",
+    always: "每次都做对照",
+    off: "关闭对照",
+  },
+  prefix_tokens_mode: {
+    auto: "自动（按协议与模型选择）",
+    "1500": "约 1500 Token（常规模型）",
+    "2600": "约 2600 Token（Opus 4）",
+    "4800": "约 4800 Token（Responses / Haiku 4.5 / Opus 4.6+）",
+  },
+  session_mode: {
+    sticky: "发送同一会话标识（推荐）",
+    bare: "不发送会话标识（排查用）",
+  },
+}
+
 function DynamicParamControl({
   field,
   value,
   onChange,
   legacy = false,
+  supportsReasoning = false,
 }: {
   field: DetectorParamField
   value: unknown
   onChange: (val: unknown) => void
   legacy?: boolean
+  supportsReasoning?: boolean
 }) {
   const inputId = useId()
   const helpId = field.description || field.max !== undefined ? `${inputId}-help` : undefined
   const fullWidth = field.type === "textarea"
   const bounded = field.type === "number" && field.max !== undefined
+  const isZeroDefaultBudget = field.key === "max_tokens" && bounded
+  const optionLabels = SELECT_OPTION_LABELS[field.key]
+  const minVal = Math.max(1, field.min ?? 1)
   return (
     <div className={cn("space-y-1", fullWidth && "sm:col-span-2")}>
       <Label htmlFor={inputId} className="text-xs">
@@ -1031,7 +1159,7 @@ function DynamicParamControl({
           <SelectContent>
             {(field.options ?? []).map((opt) => (
               <SelectItem key={opt} value={opt}>
-                {opt}
+                {optionLabels?.[opt] ?? opt}
               </SelectItem>
             ))}
           </SelectContent>
@@ -1074,11 +1202,18 @@ function DynamicParamControl({
       )}
       {field.description || bounded ? (
         <p id={helpId} className="text-[11px] leading-4 text-muted-foreground">
-          {field.max !== undefined && bounded
-            ? runLimitHelp(Math.max(1, field.min ?? 1), field.max, field.unit ?? "", legacy)
+          {isZeroDefaultBudget && field.max !== undefined
+            ? runLimitHelp(minVal, field.max, field.unit ?? "", legacy)
+            : bounded && field.max !== undefined
+              ? `有效范围 ${minVal}–${field.max}${field.unit ? ` ${field.unit}` : ""}${field.default !== undefined ? `（默认 ${field.default}）` : ""}。`
+              : null}
+          {field.description &&
+          !(isZeroDefaultBudget && field.description.trim() === "留空或设为 0 使用默认值。")
+            ? ` ${field.description}`
             : null}
-          {" "}{field.description}
-          {field.key === "max_tokens" ? " Responses 的思考 Token 可能计入此预算。" : null}
+          {field.key === "max_tokens" && supportsReasoning
+            ? " Responses 的思考 Token 可能计入此预算。"
+            : null}
         </p>
       ) : null}
     </div>

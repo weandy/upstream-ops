@@ -9,6 +9,26 @@ import type {
 } from "@/lib/api-types"
 import { cn } from "@/lib/utils"
 
+export {
+  formatPromptCacheCardBadge,
+  formatPromptCacheCompatNote,
+  formatPromptCacheListBadge,
+  formatPromptCacheListTooltip,
+  formatPromptCachePercent,
+  formatPromptCacheRoundDisplay,
+  formatPromptCacheRoundName,
+  getPromptCacheReasonCode,
+  isPromptCacheHitRateAvailable,
+  isPromptCacheV2,
+  parsePromptCacheDetail,
+  PROMPT_CACHE_ANOMALY_LABELS,
+  PROMPT_CACHE_CONTROL_MODE_LABELS,
+  PROMPT_CACHE_CONTROL_REASON_LABELS,
+  PROMPT_CACHE_REASON_LABELS,
+  PROMPT_CACHE_SESSION_MODE_LABELS,
+  PROMPT_CACHE_USAGE_SEMANTIC_LABELS,
+} from "@/lib/prompt-cache-format"
+
 export const FAMILY_META: Record<
   ProbeFamily,
   { label: string; badgeClass: string; dotClass: string }
@@ -79,9 +99,27 @@ export function statusBadgeProps(status?: IntelligenceStatus | string): {
         className:
           "border-amber-500/30 bg-amber-500/15 text-amber-700 dark:text-amber-300",
       }
+    case "abnormal":
+      return {
+        label: "异常",
+        className:
+          "border-rose-500/30 bg-rose-500/15 text-rose-700 dark:text-rose-300",
+      }
+    case "unobservable":
+      return {
+        label: "暂无数据",
+        className:
+          "border-slate-500/30 bg-slate-500/10 text-slate-700 dark:text-slate-300",
+      }
+    case "unsupported":
+      return {
+        label: "不支持",
+        className:
+          "border-border bg-muted/70 text-muted-foreground",
+      }
     case "error":
       return {
-        label: "探测出错",
+        label: "检测出错",
         className:
           "border-rose-500/30 bg-rose-500/15 text-rose-700 dark:text-rose-300",
       }

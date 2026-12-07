@@ -122,6 +122,7 @@ func NewService(
 	_ = reg.Register(NewLMFPDDetector(lmfpdMgr))
 	_ = reg.Register(NewPelicanDetector())
 	_ = reg.Register(NewCustomPromptDetector())
+	_ = reg.Register(NewPromptCacheDetector())
 
 	return &Service{
 		db:             db,
@@ -461,6 +462,8 @@ type resolvedEndpoint struct {
 	UserAgent    string
 	ExtraHeaders map[string]string
 	ProxyURL     string
+
+	userAgentInherited bool
 }
 
 func (s *Service) resolveEndpoint(target *storage.ProbeTarget) (*resolvedEndpoint, error) {
@@ -499,7 +502,8 @@ func (s *Service) resolveEndpoint(target *storage.ProbeTarget) (*resolvedEndpoin
 		return nil, err
 	}
 	ua := strings.TrimSpace(target.UserAgent)
-	if ua == "" {
+	userAgentInherited := ua == ""
+	if userAgentInherited {
 		ua = s.currentUpstreamConfig().UserAgent
 	}
 	var extra map[string]string
@@ -515,6 +519,8 @@ func (s *Service) resolveEndpoint(target *storage.ProbeTarget) (*resolvedEndpoin
 		UserAgent:    ua,
 		ExtraHeaders: extra,
 		ProxyURL:     proxyURL,
+
+		userAgentInherited: userAgentInherited,
 	}, nil
 }
 

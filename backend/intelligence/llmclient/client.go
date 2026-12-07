@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -55,45 +56,80 @@ type Endpoint struct {
 
 // Request 一次流式模型探测请求参数。
 type Request struct {
-	BaseURL           string
-	APIKey            string
-	Protocol          string
-	AuthStyle         string
-	Model             string
-	SystemPrompt      string
-	Prompt            string
-	ReasoningEffort   string
-	MaxTokens         int
-	ExplicitMaxTokens bool // Keep a configured probe budget as the total output limit.
-	Temperature       *float64
-	UserAgent         string
-	ExtraHeaders      map[string]string
-	ProxyURL          string
-	Timeout           time.Duration
+	BaseURL                 string
+	APIKey                  string
+	Protocol                string
+	AuthStyle               string
+	Model                   string
+	SystemPrompt            string
+	Prompt                  string
+	ReasoningEffort         string
+	MaxTokens               int
+	ExplicitMaxTokens       bool // Keep a configured probe budget as the total output limit.
+	Temperature             *float64
+	UserAgent               string
+	ExtraHeaders            map[string]string
+	ProxyURL                string
+	Timeout                 time.Duration
+	SystemBlocks            []ContentBlock
+	Turns                   []Turn
+	PromptCacheKey          string
+	Store                   *bool
+	AnthropicMetadataUserID string
+	DisableStreamOptions    bool
+	UseMaxCompletionTokens  bool
+}
+
+// ContentBlock is text with an optional Anthropic cache breakpoint.
+type ContentBlock struct {
+	Text         string
+	CacheControl *CacheControl
+}
+
+type CacheControl struct {
+	Type string `json:"type"`
+}
+
+type Turn struct {
+	Role   string
+	Blocks []ContentBlock
 }
 
 // Response 一次探测的结构化结果（含延迟、首字、速率与思考分离文本）。
 type Response struct {
-	Content        string  `json:"content"`
-	Reasoning      string  `json:"reasoning,omitempty"`
-	Complete       bool    `json:"complete"`
-	FinishReason   string  `json:"finish_reason,omitempty"`
-	HTTPStatus     int     `json:"http_status"`
-	FirstTokenMS   int64   `json:"first_token_ms"`
-	LatencyMS      int64   `json:"latency_ms"`
-	GenerationMS   int64   `json:"generation_ms"`
-	InputTokens    int     `json:"input_tokens"`
-	OutputTokens   int     `json:"output_tokens"`
-	UsageEstimated bool    `json:"usage_estimated,omitempty"`
-	TPS            float64 `json:"tps"`
-	ErrorClass     string  `json:"error_class"`
-	ErrorMessage   string  `json:"error_message,omitempty"`
-	RetryAfterSec  int     `json:"retry_after_sec,omitempty"`
+	Content                string  `json:"content"`
+	Reasoning              string  `json:"reasoning,omitempty"`
+	Complete               bool    `json:"complete"`
+	FinishReason           string  `json:"finish_reason,omitempty"`
+	HTTPStatus             int     `json:"http_status"`
+	FirstTokenMS           int64   `json:"first_token_ms"`
+	FirstVisibleTextMS     int64   `json:"first_visible_text_ms,omitempty"`
+	LatencyMS              int64   `json:"latency_ms"`
+	GenerationMS           int64   `json:"generation_ms"`
+	InputTokens            int     `json:"input_tokens"`
+	OutputTokens           int     `json:"output_tokens"`
+	UsageEstimated         bool    `json:"usage_estimated,omitempty"`
+	UsageReported          bool    `json:"usage_reported"`
+	CacheReadFieldPresent  bool    `json:"cache_read_field_present"`
+	CacheWriteFieldPresent bool    `json:"cache_write_field_present"`
+	CacheReadTokens        int     `json:"cache_read_tokens"`
+	CacheCreationTokens    int     `json:"cache_creation_tokens"`
+	CacheCreation5mTokens  int     `json:"cache_creation_5m_tokens"`
+	CacheCreation1hTokens  int     `json:"cache_creation_1h_tokens"`
+	ReasoningTokens        int     `json:"reasoning_tokens"`
+	StreamBuffered         bool    `json:"stream_buffered"`
+	TPS                    float64 `json:"tps"`
+	ErrorClass             string  `json:"error_class"`
+	ErrorMessage           string  `json:"error_message,omitempty"`
+	ErrorParam             string  `json:"-"`
+	ErrorCode              string  `json:"-"`
+	RetryAfterSec          int     `json:"retry_after_sec,omitempty"`
 }
 
 // Client 三协议流式客户端。
 type Client struct {
 	baseTransport *http.Transport
+	scoped        bool
 }
 
 // New 创建客户端实例。
@@ -112,10 +148,7 @@ func New() *Client {
 	}
 }
 
-func (c *Client) httpClient(proxyURL string, timeout time.Duration) (*http.Client, error) {
-	if timeout <= 0 {
-		timeout = DefaultTimeout
-	}
+func (c *Client) newTransport(proxyURL string) (*http.Transport, error) {
 	tr := c.baseTransport.Clone()
 	if raw := strings.TrimSpace(proxyURL); raw != "" {
 		u, err := url.Parse(raw)
@@ -124,10 +157,33 @@ func (c *Client) httpClient(proxyURL string, timeout time.Duration) (*http.Clien
 		}
 		tr.Proxy = http.ProxyURL(u)
 	}
-	return &http.Client{
-		Transport: tr,
-		Timeout:   timeout,
-	}, nil
+	return tr, nil
+}
+
+// NewScopedSession shares a transport at a fixed proxy URL for one probe run.
+// Each request still has its own context and timeout.
+func (c *Client) NewScopedSession(proxyURL string) (*Client, error) {
+	tr, err := c.newTransport(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{baseTransport: tr, scoped: true}, nil
+}
+
+func (c *Client) CloseIdleConnections() {
+	c.baseTransport.CloseIdleConnections()
+}
+
+func (c *Client) httpClient(proxyURL string, timeout time.Duration) (*http.Client, error) {
+	tr := c.baseTransport
+	if !c.scoped {
+		var err error
+		tr, err = c.newTransport(proxyURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &http.Client{Transport: tr, Timeout: timeout}, nil
 }
 
 // ListModels 调用 GET /v1/models 拉取上游可用模型 ID 列表。
@@ -144,6 +200,9 @@ func (c *Client) ListModels(ctx context.Context, ep Endpoint) ([]string, error) 
 	hc, err := c.httpClient(ep.ProxyURL, timeout)
 	if err != nil {
 		return nil, err
+	}
+	if !c.scoped {
+		defer hc.CloseIdleConnections()
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -213,6 +272,9 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
 	if err != nil {
 		return &Response{ErrorClass: ErrorClassConfig, ErrorMessage: err.Error()}, err
 	}
+	if !c.scoped {
+		defer hc.CloseIdleConnections()
+	}
 
 	endpointPath, payload, err := buildRequestBody(proto, req)
 	if err != nil {
@@ -253,11 +315,14 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
 		latency := time.Since(started).Milliseconds()
 		errClass := classifyHTTPStatus(httpResp.StatusCode)
 		msg := extractErrorMessage(errBody, httpResp.Status)
+		param, code := extractHTTPErrorFields(errBody)
 		res := &Response{
 			HTTPStatus:    httpResp.StatusCode,
 			LatencyMS:     latency,
 			ErrorClass:    errClass,
 			ErrorMessage:  msg,
+			ErrorParam:    param,
+			ErrorCode:     code,
 			RetryAfterSec: parseRetryAfterSeconds(httpResp.Header.Get("Retry-After"), time.Now()),
 		}
 		return res, fmt.Errorf("HTTP %d: %s", httpResp.StatusCode, msg)
@@ -417,8 +482,17 @@ func buildRequestBody(proto string, req Request) (string, []byte, error) {
 			"input":             req.Prompt,
 			"max_output_tokens": maxTokens,
 		}
-		if strings.TrimSpace(req.SystemPrompt) != "" {
-			body["instructions"] = req.SystemPrompt
+		if len(req.Turns) > 0 {
+			body["input"] = requestTurns(proto, req.Turns)
+		}
+		if instructions := requestSystemText(req); strings.TrimSpace(instructions) != "" {
+			body["instructions"] = instructions
+		}
+		if req.PromptCacheKey != "" {
+			body["prompt_cache_key"] = req.PromptCacheKey
+		}
+		if req.Store != nil {
+			body["store"] = *req.Store
 		}
 		if effort != "" {
 			body["reasoning"] = map[string]any{"effort": effort}
@@ -438,8 +512,16 @@ func buildRequestBody(proto string, req Request) (string, []byte, error) {
 				{"role": "user", "content": req.Prompt},
 			},
 		}
-		if strings.TrimSpace(req.SystemPrompt) != "" {
+		if len(req.Turns) > 0 {
+			body["messages"] = requestTurns(proto, req.Turns)
+		}
+		if len(req.SystemBlocks) > 0 {
+			body["system"] = requestTextBlocks(req.SystemBlocks, "text", true)
+		} else if strings.TrimSpace(req.SystemPrompt) != "" {
 			body["system"] = req.SystemPrompt
+		}
+		if req.AnthropicMetadataUserID != "" {
+			body["metadata"] = map[string]string{"user_id": req.AnthropicMetadataUserID}
 		}
 		thinkingEnabled, err := applyAnthropicReasoning(body, req.Model, effort, maxTokens, req.ExplicitMaxTokens)
 		if err != nil {
@@ -453,16 +535,32 @@ func buildRequestBody(proto string, req Request) (string, []byte, error) {
 
 	default:
 		messages := make([]map[string]any, 0, 2)
-		if strings.TrimSpace(req.SystemPrompt) != "" {
-			messages = append(messages, map[string]any{"role": "system", "content": req.SystemPrompt})
+		if system := requestSystemText(req); strings.TrimSpace(system) != "" {
+			messages = append(messages, map[string]any{"role": "system", "content": system})
 		}
-		messages = append(messages, map[string]any{"role": "user", "content": req.Prompt})
+		if len(req.Turns) > 0 {
+			messages = append(messages, requestTurns(proto, req.Turns)...)
+		} else {
+			messages = append(messages, map[string]any{"role": "user", "content": req.Prompt})
+		}
 		body := map[string]any{
-			"model":          strings.TrimSpace(req.Model),
-			"stream":         true,
-			"stream_options": map[string]any{"include_usage": true},
-			"max_tokens":     maxTokens,
-			"messages":       messages,
+			"model":    strings.TrimSpace(req.Model),
+			"stream":   true,
+			"messages": messages,
+		}
+		if !req.DisableStreamOptions {
+			body["stream_options"] = map[string]any{"include_usage": true}
+		}
+		if req.UseMaxCompletionTokens {
+			body["max_completion_tokens"] = maxTokens
+		} else {
+			body["max_tokens"] = maxTokens
+		}
+		if req.PromptCacheKey != "" {
+			body["prompt_cache_key"] = req.PromptCacheKey
+		}
+		if req.Store != nil {
+			body["store"] = *req.Store
 		}
 		if effort != "" {
 			body["reasoning_effort"] = effort
@@ -473,6 +571,61 @@ func buildRequestBody(proto string, req Request) (string, []byte, error) {
 		raw, err := json.Marshal(body)
 		return "/v1/chat/completions", raw, err
 	}
+}
+
+func requestSystemText(req Request) string {
+	if len(req.SystemBlocks) == 0 {
+		return req.SystemPrompt
+	}
+	return joinBlockText(req.SystemBlocks)
+}
+
+func joinBlockText(blocks []ContentBlock) string {
+	var text strings.Builder
+	for _, block := range blocks {
+		text.WriteString(block.Text)
+	}
+	return text.String()
+}
+
+type requestTextBlock struct {
+	Type         string        `json:"type"`
+	Text         string        `json:"text"`
+	CacheControl *CacheControl `json:"cache_control,omitempty"`
+}
+
+func requestTextBlocks(blocks []ContentBlock, textType string, useCacheControl bool) []requestTextBlock {
+	out := make([]requestTextBlock, 0, len(blocks))
+	for _, block := range blocks {
+		part := requestTextBlock{Type: textType, Text: block.Text}
+		if useCacheControl {
+			part.CacheControl = block.CacheControl
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
+func requestTurns(proto string, turns []Turn) []map[string]any {
+	out := make([]map[string]any, 0, len(turns))
+	for _, turn := range turns {
+		message := map[string]any{"role": turn.Role}
+		switch proto {
+		case storage.ProbeProtocolAnthropic:
+			message["content"] = requestTextBlocks(turn.Blocks, "text", true)
+		case storage.ProbeProtocolOpenAIResponses:
+			textType := "input_text"
+			if turn.Role == "assistant" {
+				textType = "output_text"
+			}
+			message["type"] = "message"
+			message["content"] = requestTextBlocks(turn.Blocks, textType, false)
+		default:
+			message["content"] = joinBlockText(turn.Blocks)
+		}
+		out = append(out, message)
+	}
+	return out
 }
 
 func joinEndpointPath(baseURL, path string) string {
@@ -513,17 +666,28 @@ func applyCommonHeaders(req *http.Request, ua string, extra map[string]string) {
 		agent = DefaultUserAgent
 	}
 	req.Header.Set("User-Agent", agent)
-	for k, v := range extra {
-		k = strings.TrimSpace(k)
-		if k == "" {
-			continue
-		}
-		lower := strings.ToLower(k)
-		if lower == "authorization" || lower == "x-api-key" || lower == "content-length" || lower == "host" {
+	for k, v := range CloneExtraHeaders(extra) {
+		if k == "authorization" || k == "x-api-key" || k == "content-length" || k == "host" {
 			continue
 		}
 		req.Header.Set(k, v)
 	}
+}
+
+// CloneExtraHeaders copies and folds header names for case-insensitive edits.
+func CloneExtraHeaders(extra map[string]string) map[string]string {
+	keys := make([]string, 0, len(extra))
+	for key := range extra {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make(map[string]string, len(keys))
+	for _, key := range keys {
+		if name := strings.ToLower(strings.TrimSpace(key)); name != "" {
+			out[name] = extra[key]
+		}
+	}
+	return out
 }
 
 func parseRetryAfterSeconds(raw string, now time.Time) int {
@@ -541,14 +705,14 @@ func parseRetryAfterSeconds(raw string, now time.Time) int {
 		return secs
 	}
 	if t, err := http.ParseTime(s); err == nil {
-		diff := int(t.Sub(now).Seconds())
-		if diff <= 0 {
+		delay := t.Sub(now)
+		if delay <= 0 {
 			return 0
 		}
-		if diff > 86400 {
+		if delay >= 24*time.Hour {
 			return 86400
 		}
-		return diff
+		return int((delay + time.Second - 1) / time.Second)
 	}
 	return 0
 }

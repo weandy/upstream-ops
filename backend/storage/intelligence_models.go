@@ -20,9 +20,12 @@ const (
 	ProbeFamilyDomestic = "domestic"
 	ProbeFamilyOther    = "other"
 
-	IntelligenceStatusNormal    = "normal"
-	IntelligenceStatusSuspected = "suspected"
-	IntelligenceStatusError     = "error"
+	IntelligenceStatusNormal       = "normal"
+	IntelligenceStatusSuspected    = "suspected"
+	IntelligenceStatusAbnormal     = "abnormal"
+	IntelligenceStatusError        = "error"
+	IntelligenceStatusUnobservable = "unobservable"
+	IntelligenceStatusUnsupported  = "unsupported"
 )
 
 // ProbeTarget 监测目标（外挂式纯运维对象，独立于转发网关）。

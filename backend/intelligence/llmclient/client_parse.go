@@ -40,19 +40,21 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	var (
-		contentBuf   strings.Builder
-		reasoningBuf strings.Builder
-		eventName    string
-		dataLines    []string
-		usage        gateway.UsageTokens
-		eventAt      time.Time
-		firstOutput  time.Time
-		lastOutput   time.Time
-		deltaCount   int
-		terminalOK   bool
-		finishReason string
-		streamErrMsg string
-		sawDeltaText bool
+		contentBuf    strings.Builder
+		reasoningBuf  strings.Builder
+		eventName     string
+		dataLines     []string
+		usage         gateway.UsageTokens
+		usageReported bool
+		eventAt       time.Time
+		firstOutput   time.Time
+		firstVisible  time.Time
+		lastOutput    time.Time
+		deltaCount    int
+		terminalOK    bool
+		finishReason  string
+		streamErrMsg  string
+		sawDeltaText  bool
 	)
 
 	markOutput := func() {
@@ -88,15 +90,25 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 		if t, _ := obj["type"].(string); t != "" {
 			ev = strings.ToLower(strings.TrimSpace(t))
 		}
+		var counters gateway.UsageTokens
+		var reported bool
+		if proto == storage.ProbeProtocolAnthropic {
+			counters, reported = gateway.ParseAnthropicUsageObject(obj)
+		} else {
+			counters, reported = gateway.ParseOpenAIUsageObject(obj)
+		}
+		usage = gateway.MergeCumulativeUsage(usage, counters)
+		usageReported = usageReported || reported
 
 		switch proto {
 		case storage.ProbeProtocolOpenAIResponses:
-			u := gateway.ParseOpenAIUsage([]byte(data))
-			usage = mergeUsage(usage, u)
 			switch ev {
 			case "response.output_text.delta":
 				if delta, _ := obj["delta"].(string); delta != "" {
 					markOutput()
+					if firstVisible.IsZero() {
+						firstVisible = eventAt
+					}
 					sawDeltaText = true
 					contentBuf.WriteString(delta)
 				}
@@ -138,8 +150,6 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 			}
 
 		case storage.ProbeProtocolAnthropic:
-			u := parseAnthropicEventUsage(obj, []byte(data))
-			usage = mergeUsage(usage, u)
 			switch ev {
 			case "content_block_delta":
 				deltaObj, _ := obj["delta"].(map[string]any)
@@ -149,6 +159,9 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 					case "text_delta":
 						if txt := asString(deltaObj["text"]); txt != "" {
 							markOutput()
+							if firstVisible.IsZero() {
+								firstVisible = eventAt
+							}
 							contentBuf.WriteString(txt)
 						}
 					case "thinking_delta":
@@ -174,8 +187,6 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 			}
 
 		default: // openai_chat
-			u := gateway.ParseOpenAIUsage([]byte(data))
-			usage = mergeUsage(usage, u)
 			if errObj, _ := obj["error"].(map[string]any); errObj != nil {
 				streamErrMsg = extractNestedError(obj, "upstream stream error")
 				terminalOK = false
@@ -199,6 +210,9 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 						content := asString(delta["content"])
 						if content != "" || reasoningContent != "" || reasoning != "" {
 							markOutput()
+							if content != "" && firstVisible.IsZero() {
+								firstVisible = eventAt
+							}
 							contentBuf.WriteString(content)
 							reasoningBuf.WriteString(reasoningContent)
 							reasoningBuf.WriteString(reasoning)
@@ -235,15 +249,21 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 			generationMS = span.Milliseconds()
 		}
 	}
+	// A body delivered in one read has no observable text-to-end interval.
+	// Keep the established TTFT and TPS fields for the other detectors.
+	streamBuffered := buffered || (deltaCount > 0 && firstOutput.Equal(eventAt))
 	if err := sc.Err(); err != nil {
-		return &Response{
-			Content:      contentBuf.String(),
-			Reasoning:    reasoningBuf.String(),
-			LatencyMS:    time.Since(started).Milliseconds(),
-			FirstTokenMS: firstTokenMS,
-			ErrorClass:   classifyTransportError(err),
-			ErrorMessage: truncateString(err.Error(), 500),
-		}, err
+		res := &Response{
+			Content:        contentBuf.String(),
+			Reasoning:      reasoningBuf.String(),
+			LatencyMS:      time.Since(started).Milliseconds(),
+			FirstTokenMS:   firstTokenMS,
+			StreamBuffered: streamBuffered,
+			ErrorClass:     classifyTransportError(err),
+			ErrorMessage:   truncateString(err.Error(), 500),
+		}
+		res.setUsage(usage, usageReported)
+		return res, err
 	}
 
 	content, inlineReasoning := stripThinkTags(contentBuf.String())
@@ -263,19 +283,24 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 	if latency <= 0 {
 		latency = 1
 	}
+	var firstVisibleTextMS int64
+	if !buffered && !firstVisible.IsZero() && inlineReasoning == "" {
+		firstVisibleTextMS = max(1, firstVisible.Sub(started).Milliseconds())
+	}
 
 	res := &Response{
-		Content:      content,
-		Reasoning:    reasoningBuf.String(),
-		Complete:     terminalOK && streamErrMsg == "",
-		FinishReason: finishReason,
-		FirstTokenMS: firstTokenMS,
-		LatencyMS:    latency,
-		GenerationMS: generationMS,
-		InputTokens:  usage.InputTokens,
-		OutputTokens: usage.OutputTokens,
-		ErrorClass:   ErrorClassOK,
+		Content:            content,
+		Reasoning:          reasoningBuf.String(),
+		Complete:           terminalOK && streamErrMsg == "",
+		FinishReason:       finishReason,
+		FirstTokenMS:       firstTokenMS,
+		FirstVisibleTextMS: firstVisibleTextMS,
+		LatencyMS:          latency,
+		GenerationMS:       generationMS,
+		StreamBuffered:     streamBuffered,
+		ErrorClass:         ErrorClassOK,
 	}
+	res.setUsage(usage, usageReported)
 	if streamErrMsg != "" {
 		res.Complete = false
 		res.ErrorClass = ErrorClassUpstream
@@ -297,8 +322,9 @@ func parseNonStreamJSON(raw []byte, proto string, started time.Time) *Response {
 		latency = 1
 	}
 	res := &Response{
-		LatencyMS:  latency,
-		ErrorClass: ErrorClassOK,
+		LatencyMS:      latency,
+		ErrorClass:     ErrorClassOK,
+		StreamBuffered: true,
 	}
 
 	var obj map[string]any
@@ -310,21 +336,20 @@ func parseNonStreamJSON(raw []byte, proto string, started time.Time) *Response {
 	if errObj, _ := obj["error"].(map[string]any); errObj != nil {
 		res.ErrorClass = ErrorClassUpstream
 		res.ErrorMessage = extractNestedError(obj, "upstream error")
+		res.ErrorParam, res.ErrorCode = errorObjectFields(obj)
 		return res
 	}
 
 	var rawContent, rawReasoning string
 	switch proto {
 	case storage.ProbeProtocolOpenAIResponses:
-		u := gateway.ParseOpenAIUsage(raw)
-		res.InputTokens, res.OutputTokens = u.InputTokens, u.OutputTokens
+		res.setUsage(gateway.ParseOpenAIUsageObject(obj))
 		rawContent = extractResponsesOutputText(obj)
 		status := strings.ToLower(strings.TrimSpace(asString(obj["status"])))
 		res.FinishReason = status
 		res.Complete = status == "" || status == "completed"
 	case storage.ProbeProtocolAnthropic:
-		u := gateway.ParseAnthropicUsage(raw)
-		res.InputTokens, res.OutputTokens = u.InputTokens, u.OutputTokens
+		res.setUsage(gateway.ParseAnthropicUsageObject(obj))
 		res.FinishReason = strings.TrimSpace(asString(obj["stop_reason"]))
 		if blocks, _ := obj["content"].([]any); len(blocks) > 0 {
 			var cb, rb strings.Builder
@@ -345,8 +370,7 @@ func parseNonStreamJSON(raw []byte, proto string, started time.Time) *Response {
 		}
 		res.Complete = res.FinishReason != "max_tokens" && rawContent != ""
 	default:
-		u := gateway.ParseOpenAIUsage(raw)
-		res.InputTokens, res.OutputTokens = u.InputTokens, u.OutputTokens
+		res.setUsage(gateway.ParseOpenAIUsageObject(obj))
 		if choices, _ := obj["choices"].([]any); len(choices) > 0 {
 			c0, _ := choices[0].(map[string]any)
 			if c0 != nil {
@@ -440,32 +464,16 @@ func extractResponsesOutputText(obj map[string]any) string {
 	return b.String()
 }
 
-func parseAnthropicEventUsage(obj map[string]any, raw []byte) gateway.UsageTokens {
-	u := gateway.ParseAnthropicUsage(raw)
-	if u.InputTokens > 0 || u.OutputTokens > 0 {
-		return u
-	}
-	if msg, _ := obj["message"].(map[string]any); msg != nil {
-		if usageObj, _ := msg["usage"].(map[string]any); usageObj != nil {
-			b, _ := json.Marshal(map[string]any{"usage": usageObj})
-			return gateway.ParseAnthropicUsage(b)
-		}
-	}
-	return u
-}
-
-func mergeUsage(prev, next gateway.UsageTokens) gateway.UsageTokens {
-	out := prev
-	if next.InputTokens > 0 {
-		out.InputTokens = next.InputTokens
-	}
-	if next.OutputTokens > 0 {
-		out.OutputTokens = next.OutputTokens
-	}
-	if next.ReasoningTokens > 0 {
-		out.ReasoningTokens = next.ReasoningTokens
-	}
-	return out
+func (r *Response) setUsage(u gateway.UsageTokens, reported bool) {
+	r.UsageReported = reported
+	r.CacheReadFieldPresent, r.CacheWriteFieldPresent = u.CacheReadFieldPresent, u.CacheWriteFieldPresent
+	r.InputTokens = u.InputTokens
+	r.OutputTokens = u.OutputTokens
+	r.CacheReadTokens = u.CacheReadTokens
+	r.CacheCreationTokens = u.CacheCreationTokens
+	r.CacheCreation5mTokens = u.CacheCreation5mTokens
+	r.CacheCreation1hTokens = u.CacheCreation1hTokens
+	r.ReasoningTokens = u.ReasoningTokens
 }
 
 func looksLikeSSE(raw []byte) bool {
@@ -521,6 +529,36 @@ func extractErrorMessage(body []byte, fallback string) string {
 		return fallback
 	}
 	return truncateString(string(trimmed), 500)
+}
+
+func extractHTTPErrorFields(body []byte) (param, code string) {
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return "", ""
+	}
+	param, code = errorObjectFields(obj)
+	if param == "" {
+		// Some OpenAI-compatible servers use a validation error with a field path.
+		if issues, ok := obj["detail"].([]any); ok && len(issues) == 1 {
+			issue, _ := issues[0].(map[string]any)
+			path, _ := issue["loc"].([]any)
+			if len(path) >= 2 && asString(path[0]) == "body" {
+				return asString(path[1]), asString(issue["type"])
+			}
+		}
+	}
+	return param, code
+}
+
+func errorObjectFields(obj map[string]any) (param, code string) {
+	if nested, ok := obj["error"].(map[string]any); ok {
+		obj = nested
+	}
+	code = asString(obj["code"])
+	if code == "" {
+		code = asString(obj["type"])
+	}
+	return asString(obj["param"]), code
 }
 
 func extractNestedError(obj map[string]any, fallback string) string {

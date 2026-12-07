@@ -958,7 +958,13 @@ export type ProbeAPIKeySource = "manual" | "auto_channel_key"
 export type ProbeProtocol = "openai_chat" | "openai_responses" | "anthropic"
 export type ProbeAuthStyle = "bearer" | "x-api-key" | "both"
 export type ProbeFamily = "claude" | "codex" | "grok" | "domestic" | "other"
-export type IntelligenceStatus = "normal" | "suspected" | "error"
+export type IntelligenceStatus =
+  | "normal"
+  | "suspected"
+  | "abnormal"
+  | "error"
+  | "unobservable"
+  | "unsupported"
 export type EmbedTheme = "paper" | "light" | "dark"
 
 export interface DetectorParamField {
@@ -984,9 +990,103 @@ export interface DetectorMeta {
   default_timeout_seconds: number
   timeout_range?: { min: number; max: number; description: string }
   default_alert_threshold: number
+  default_alert_enabled?: boolean
+  disable_shared_reuse?: boolean
   supports_embed: boolean
   supports_reasoning: boolean
   params_schema?: DetectorParamField[]
+}
+
+export type PromptCacheReasonCode =
+  | "healthy"
+  | "healthy_with_single_miss"
+  | "zero_hit"
+  | "degraded_sticky"
+  | "no_read_after_write"
+  | "no_cache_field"
+  | "incomplete_cache_field"
+  | "no_usage"
+  | "threshold_unmet"
+  | "usage_conflict"
+  | "control_invalidated"
+  | "echo_replay"
+  | "cache_count_mismatch"
+  | "echo_mismatch"
+  | "unsupported_protocol"
+  | "upstream_error"
+  | string
+
+export interface PromptCacheMetrics {
+  cache_available: boolean
+  cold_write_confirmed: boolean
+  warm_rounds_planned: number
+  warm_rounds_completed: number
+  warm_rounds_hit: number
+  warm_rounds_cache_read_reported?: number
+  sticky_hit_rate: number
+  sticky_flaps: number
+  warm_token_hit_rate: number
+  warm_token_hit_rate_available?: boolean
+  hit_round_token_hit_rate?: number | null
+  cold_baseline_read_tokens: number
+  cold_ttft_ms: number
+  warm_ttft_median_ms: number
+  ttft_speedup_ratio: number
+  total_input_tokens: number
+  total_cache_read_tokens: number
+  total_cache_creation_tokens: number
+  total_output_tokens: number
+  estimated_cost_usd: number | null
+}
+
+export interface PromptCacheRoundDetail {
+  index: number
+  kind: "cold" | "warm" | "control" | string
+  http_status: number
+  stream_buffered: boolean
+  first_token_ms: number
+  latency_ms: number
+  finish_reason: string
+  echo_ok: boolean
+  usage_reported: boolean
+  cache_read_field_present?: boolean
+  cache_write_field_present?: boolean
+  raw_input_tokens: number
+  normalized_total_input: number
+  cache_read_tokens: number
+  net_cache_read_tokens: number
+  cache_creation_tokens: number
+  cache_creation_5m_tokens: number
+  cache_creation_1h_tokens: number
+  output_tokens: number
+  hit_ratio: number
+  hit: boolean
+  error_class: string
+  error_message: string
+}
+
+export interface PromptCacheRunDetail {
+  schema_version?: number
+  trigger: "manual" | "scheduled" | string
+  reason_code?: PromptCacheReasonCode
+  verdict: PromptCacheReasonCode
+  root_cause_hint: string
+  session_mode: string
+  control_mode: string
+  control_triggered_reason: string
+  protocol: string
+  usage_semantic: string
+  prefix_tokens_mode: string
+  expected_min_threshold: number
+  prior_cache_hit_seen?: boolean
+  prior_cache_field_seen?: boolean
+  default_user_agent_used?: boolean
+  /** 仅 V1 旧历史记录可能存在 */
+  has_verified_baseline?: boolean
+  compat_notes: string[]
+  anomalies: string[]
+  metrics: PromptCacheMetrics
+  rounds: PromptCacheRoundDetail[]
 }
 
 export interface ProbeTarget {

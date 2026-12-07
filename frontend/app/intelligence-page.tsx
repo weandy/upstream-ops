@@ -40,6 +40,8 @@ import type {
 } from "@/lib/api-types"
 import {
   FAMILY_META,
+  formatPromptCacheListBadge,
+  formatPromptCacheListTooltip,
   formatSuccessRateClass,
   PelicanSandboxFrame,
   PROTOCOL_LABELS,
@@ -221,13 +223,24 @@ export default function IntelligencePage() {
       if (keys.length === 0) {
         toast.info(`${target.name} 尚未启用任何检测插件，请先点击「插件配置」`)
       } else {
-        const failed = keys.filter((k) => results[k]?.status !== "normal")
-        if (failed.length === 0) {
-          toast.success(`${target.name} 全部 ${keys.length} 项检测通过`)
-        } else {
+        const issues = keys.filter((k) => {
+          const st = results[k]?.status
+          return st === "suspected" || st === "abnormal" || st === "error"
+        })
+        const neutral = keys.filter((k) => {
+          const st = results[k]?.status
+          return st === "unobservable" || st === "unsupported"
+        })
+        if (issues.length > 0) {
           toast.warning(
-            `${target.name} 完成 ${keys.length} 项检测，其中 ${failed.length} 项异常`,
+            `${target.name} 完成 ${keys.length} 项检测，其中 ${issues.length} 项异常`,
           )
+        } else if (neutral.length > 0) {
+          toast.info(
+            `${target.name} 完成 ${keys.length} 项检测（${neutral.length} 项暂无法判定）`,
+          )
+        } else {
+          toast.success(`${target.name} 全部 ${keys.length} 项检测通过`)
         }
       }
       overviewsQuery.refetch()
@@ -490,6 +503,7 @@ export default function IntelligencePage() {
             const lmfpdRun = ov?.latest_runs?.lmfpd
             const pelicanRun = ov?.latest_runs?.pelican
             const customRun = ov?.latest_runs?.custom_prompt
+            const promptCacheRun = ov?.latest_runs?.prompt_cache
             const sourceText =
               target.source_kind === "channel"
                 ? `${channelNameMap.get(target.channel_id) ?? `渠道 #${target.channel_id}`}${target.source_group_name ? ` / ${target.source_group_name}` : ""}`
@@ -795,6 +809,30 @@ export default function IntelligencePage() {
                       </button>
                     ) : null}
 
+                    {enabledKeys.has("prompt_cache") ? (
+                      <button
+                        type="button"
+                        title={formatPromptCacheListTooltip(promptCacheRun)}
+                        onClick={() =>
+                          setHistoryState({ target, tab: "prompt_cache" })
+                        }
+                        className="cursor-pointer"
+                      >
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "text-[11px] tabular-nums hover:opacity-80",
+                            statusBadgeProps(promptCacheRun?.status).className,
+                          )}
+                        >
+                          {formatPromptCacheListBadge(
+                            promptCacheRun?.status,
+                            promptCacheRun?.detail_json,
+                          )}
+                        </Badge>
+                      </button>
+                    ) : null}
+
                     {!enabledCfgs.some((c) => c.detector_key !== "liveness") ? (
                       <span className="text-[11px] text-muted-foreground">
                         暂未开启智力监测插件，点击「插件配置」自由勾选
@@ -922,6 +960,7 @@ const DETECTOR_SHORT_LABELS: Record<string, string> = {
   lmfpd: "指纹",
   pelican: "画鹈鹕",
   custom_prompt: "自定义题",
+  prompt_cache: "提示词缓存",
 }
 
 const ERROR_CLASS_LABELS: Record<string, string> = {
@@ -948,7 +987,7 @@ function hasEnabledDetectorIssue(overview: TargetOverview) {
   const enabledCfgs = (overview.detector_configs ?? []).filter((cfg) => cfg.enabled)
   return enabledCfgs.some(({ detector_key }) => {
     const status = overview.latest_runs?.[detector_key]?.status
-    return status === "suspected" || status === "error"
+    return status === "suspected" || status === "abnormal" || status === "error"
   })
 }
 

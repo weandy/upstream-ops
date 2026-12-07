@@ -6,6 +6,7 @@ import {
   Calendar,
   ChevronDown,
   ChevronRight,
+  DatabaseZap,
   Fingerprint,
   Image as ImageIcon,
   Loader2,
@@ -23,17 +24,40 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { apiFetch } from "@/lib/api"
-import { dateTime, formatDurationMS, fullDateTime } from "@/lib/format"
+import {
+  dateTime,
+  formatDurationMS,
+  formatTokens,
+  fullDateTime,
+  money,
+} from "@/lib/format"
 import type {
   DetectorRunResult,
   ProbeIntelligenceRun,
+  ProbeProtocol,
   ProbeTarget,
   TargetOverview,
 } from "@/lib/api-types"
 import {
   FAMILY_META,
+  formatPromptCacheCardBadge,
+  formatPromptCacheCompatNote,
+  formatPromptCachePercent,
+  formatPromptCacheRoundDisplay,
+  formatPromptCacheRoundName,
   formatSuccessRateClass,
+  getPromptCacheReasonCode,
+  isPromptCacheHitRateAvailable,
+  isPromptCacheV2,
+  parsePromptCacheDetail,
   PelicanSandboxFrame,
+  PROMPT_CACHE_ANOMALY_LABELS,
+  PROMPT_CACHE_CONTROL_MODE_LABELS,
+  PROMPT_CACHE_CONTROL_REASON_LABELS,
+  PROMPT_CACHE_REASON_LABELS,
+  PROMPT_CACHE_SESSION_MODE_LABELS,
+  PROMPT_CACHE_USAGE_SEMANTIC_LABELS,
+  PROTOCOL_LABELS,
   statusBadgeProps,
   TrendStrip,
   trendWindowLabel,
@@ -147,9 +171,19 @@ export function HistoryDrawer({
     void loadData()
   }, [open, target, tab, loadData])
 
+  const DETECTOR_NAMES: Record<string, string> = {
+    liveness: "主动测活",
+    candy: "Candy",
+    lmfpd: "数字指纹",
+    pelican: "画鹈鹕",
+    custom_prompt: "自定义题",
+    prompt_cache: "提示词缓存",
+  }
+
   async function handleRunDetector(detectorKey: string) {
     if (!target) return
     setRunningKey(detectorKey)
+    const label = DETECTOR_NAMES[detectorKey] ?? detectorKey
     try {
       const res = await apiFetch<DetectorRunResult>(
         `/intelligence/targets/${target.id}/run`,
@@ -159,11 +193,15 @@ export function HistoryDrawer({
         },
       )
       if (res.status === "normal") {
-        toast.success(`${detectorKey} 检测通过：${res.summary}`)
+        toast.success(`${label} 检测通过：${res.summary}`)
       } else if (res.status === "suspected") {
-        toast.warning(`${detectorKey} 疑似异常：${res.summary}`)
+        toast.warning(`${label}：${res.summary}`)
+      } else if (res.status === "abnormal") {
+        toast.error(`${label}：${res.summary}`)
+      } else if (res.status === "unobservable" || res.status === "unsupported") {
+        toast.info(`${label}：${res.summary || statusBadgeProps(res.status).label}`)
       } else {
-        toast.error(`${detectorKey} 探测失败：${res.error_message || res.summary}`)
+        toast.error(`${label} 检测失败：${res.error_message || res.summary}`)
       }
       await loadData()
       setTrendRefreshKey((k) => k + 1)
@@ -282,6 +320,10 @@ export function HistoryDrawer({
                 <TabsTrigger value="custom_prompt" className="gap-1.5 text-xs">
                   <SlidersHorizontal className="size-3.5" />
                   自定义题
+                </TabsTrigger>
+                <TabsTrigger value="prompt_cache" className="gap-1.5 text-xs">
+                  <DatabaseZap className="size-3.5" />
+                  提示词缓存
                 </TabsTrigger>
               </TabsList>
 
@@ -567,6 +609,12 @@ export function HistoryDrawer({
                   })
                 )}
               </TabsContent>
+              <TabsContent value="prompt_cache" className="mt-0 space-y-2.5">
+                <PromptCacheHistoryPanel
+                  runs={visibleRuns}
+                  runsReady={runsReady}
+                />
+              </TabsContent>
             </div>
           </Tabs>
         </div>
@@ -601,14 +649,20 @@ function RunStatusStrip({ runs }: { runs: ProbeIntelligenceRun[] }) {
       {runs.map((r) => (
         <span
           key={r.id}
-          title={`${fullDateTime(r.observed_at)} · ${r.summary}`}
+          title={`${fullDateTime(r.observed_at)} · ${statusBadgeProps(r.status).label} · ${r.summary}`}
           className={cn(
             "h-5 w-3 rounded-[3px]",
             r.status === "normal"
               ? "bg-emerald-500/85"
               : r.status === "suspected"
                 ? "bg-amber-500/90"
-                : "bg-rose-500/90",
+                : r.status === "abnormal"
+                  ? "bg-rose-500/90"
+                  : r.status === "unobservable"
+                    ? "bg-slate-400/80 dark:bg-slate-500/80"
+                    : r.status === "unsupported"
+                      ? "bg-muted-foreground/40"
+                      : "bg-rose-500/90",
           )}
         />
       ))}
@@ -891,6 +945,555 @@ function PelicanDayGroupedGallery({
             })}
           </div>
         </>
+      )}
+    </div>
+  )
+}
+
+function roundToneClass(tone: "emerald" | "amber" | "rose" | "muted"): string {
+  switch (tone) {
+    case "emerald":
+      return "text-emerald-600 dark:text-emerald-400"
+    case "amber":
+      return "text-amber-600 dark:text-amber-400"
+    case "rose":
+      return "text-rose-600 dark:text-rose-400"
+    default:
+      return "text-muted-foreground"
+  }
+}
+
+function PromptCacheHistoryPanel({
+  runs,
+  runsReady,
+}: {
+  runs: ProbeIntelligenceRun[]
+  runsReady: boolean
+}) {
+  const [toggledIDs, setToggledIDs] = useState<Record<number, boolean>>({})
+  const [techExpandedIDs, setTechExpandedIDs] = useState<Record<number, boolean>>({})
+
+  function isExpanded(id: number, index: number): boolean {
+    if (id in toggledIDs) return toggledIDs[id]
+    return index === 0
+  }
+
+  function toggleCard(id: number, index: number) {
+    const next = !isExpanded(id, index)
+    setToggledIDs((prev) => ({ ...prev, [id]: next }))
+  }
+
+  function toggleTech(id: number) {
+    setTechExpandedIDs((prev) => ({ ...prev, [id]: !prev[id] }))
+  }
+
+  return (
+    <div className="space-y-2.5">
+      <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+        <p className="leading-5">
+          每次检测先发出 1 次基准请求，再连续发出多次相同开头的重复请求，检查上游提示词缓存率、连续命中稳定性与首次响应耗时。定时通知默认关闭，上游未返回缓存字段时不会误报。
+        </p>
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+          <span className="inline-flex items-center gap-1">
+            <span className="size-2 rounded-xs bg-emerald-500/85" />
+            缓存正常
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="size-2 rounded-xs bg-amber-500/90" />
+            未命中 / 不稳定
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="size-2 rounded-xs bg-rose-500/90" />
+            数据可疑 / 出错
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="size-2 rounded-xs bg-slate-400/80 dark:bg-slate-500/80" />
+            无缓存字段 / 暂无法判定
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="size-2 rounded-xs bg-muted-foreground/40" />
+            不支持
+          </span>
+        </div>
+      </div>
+
+      <RunStatusStrip runs={runs} />
+
+      {!runsReady ? (
+        <PendingHint />
+      ) : runs.length === 0 ? (
+        <EmptyHint text="暂无提示词缓存检测记录。请在插件配置中开启「提示词缓存」，或点击右上角「立即测本项」。" />
+      ) : (
+        runs.map((r, runIdx) => {
+          const detail = parsePromptCacheDetail(r.detail_json)
+          const cardBadge = formatPromptCacheCardBadge(r.status, detail)
+          const expanded = isExpanded(r.id, runIdx)
+          const techExpanded = Boolean(techExpandedIDs[r.id])
+          const isV2 = isPromptCacheV2(detail)
+          const reasonCode = getPromptCacheReasonCode(detail)
+          const m = detail?.metrics
+          const hitRateReady = isPromptCacheHitRateAvailable(r.status, detail)
+          const controlReasonLabel = detail?.control_triggered_reason
+            ? (PROMPT_CACHE_CONTROL_REASON_LABELS[detail.control_triggered_reason] ??
+              detail.control_triggered_reason)
+            : ""
+          const hasTTFTCompare = Boolean(
+            m && m.cold_ttft_ms > 0 && m.warm_ttft_median_ms > 0,
+          )
+          const rounds = detail?.rounds ?? []
+          const reportedWarm = m?.warm_rounds_cache_read_reported
+          const partialFieldCoverage = Boolean(
+            isV2 &&
+              m &&
+              m.warm_rounds_completed > 0 &&
+              reportedWarm !== undefined &&
+              reportedWarm < m.warm_rounds_completed,
+          )
+          let warmCounter = 0
+
+          return (
+            <div
+              key={r.id}
+              className="overflow-hidden rounded-lg border border-border bg-card text-xs"
+            >
+              <button
+                type="button"
+                onClick={() => toggleCard(r.id, runIdx)}
+                className="flex w-full items-start justify-between gap-2 px-3 py-2.5 text-left transition-colors hover:bg-muted/25"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {expanded ? (
+                      <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                    )}
+                    <Badge variant="outline" className={cardBadge.className}>
+                      {cardBadge.label}
+                    </Badge>
+                    {detail?.trigger ? (
+                      <Badge variant="outline" className="text-[10px] text-muted-foreground">
+                        {detail.trigger === "manual" ? "手动" : "定时"}
+                      </Badge>
+                    ) : null}
+                    <span className="min-w-0 break-words font-medium text-foreground">
+                      {r.summary}
+                    </span>
+                  </div>
+                  <p className="pl-5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                    模型：{r.model_name}
+                    {detail?.protocol
+                      ? ` · ${PROTOCOL_LABELS[detail.protocol as ProbeProtocol] ?? detail.protocol}`
+                      : ""}
+                  </p>
+                </div>
+                <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                  {formatDurationMS(r.latency_ms)} · {fullDateTime(r.observed_at)}
+                </span>
+              </button>
+
+              {expanded ? (
+                <div className="space-y-2.5 border-t border-border/70 px-3 py-2.5">
+                  {m ? (
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <MetricTile
+                        label={
+                          reasonCode === "healthy_with_single_miss" &&
+                          m.hit_round_token_hit_rate != null
+                            ? `命中轮缓存率（综合 ${formatPromptCachePercent(m.warm_token_hit_rate, 0)}）`
+                            : partialFieldCoverage
+                              ? `缓存率（${reportedWarm}/${m.warm_rounds_completed} 轮返回字段）`
+                              : m.hit_round_token_hit_rate != null &&
+                                  m.warm_rounds_hit > 0 &&
+                                  m.warm_rounds_hit < m.warm_rounds_completed
+                                ? `综合缓存率（命中轮 ${formatPromptCachePercent(m.hit_round_token_hit_rate, 0)}）`
+                                : "缓存率"
+                        }
+                        value={
+                          reasonCode === "healthy_with_single_miss" &&
+                          m.hit_round_token_hit_rate != null
+                            ? formatPromptCachePercent(m.hit_round_token_hit_rate, 1)
+                            : hitRateReady
+                              ? formatPromptCachePercent(m.warm_token_hit_rate, 1)
+                              : "—"
+                        }
+                        valueClass={
+                          !(
+                            hitRateReady ||
+                            (reasonCode === "healthy_with_single_miss" &&
+                              m.hit_round_token_hit_rate != null)
+                          )
+                            ? "text-muted-foreground"
+                            : r.status === "normal"
+                              ? "text-emerald-600 dark:text-emerald-400"
+                              : r.status === "suspected"
+                                ? "text-amber-600 dark:text-amber-400"
+                                : "text-muted-foreground"
+                        }
+                      />
+                      <MetricTile
+                        label={
+                          m.sticky_flaps > 0
+                            ? `连续命中（波动 ${m.sticky_flaps} 次）`
+                            : m.cold_write_confirmed && m.warm_rounds_hit === 0
+                              ? "连续命中（已确认写入）"
+                              : "连续命中"
+                        }
+                        value={
+                          m.warm_rounds_completed > 0
+                            ? `${m.warm_rounds_hit}/${m.warm_rounds_completed} 轮`
+                            : "—"
+                        }
+                      />
+                      <MetricTile
+                        label="首次响应耗时"
+                        value={
+                          hasTTFTCompare
+                            ? `${formatDurationMS(m.cold_ttft_ms)} → ${formatDurationMS(m.warm_ttft_median_ms)}${m.ttft_speedup_ratio > 0 ? ` (${m.ttft_speedup_ratio.toFixed(1)}×)` : ""}`
+                            : m.cold_ttft_ms > 0
+                              ? `首次 ${formatDurationMS(m.cold_ttft_ms)}`
+                              : "—"
+                        }
+                      />
+                      <MetricTile
+                        label={`预估费用（${formatTokens(m.total_input_tokens)} 入 / ${formatTokens(m.total_output_tokens)} 出）`}
+                        value={
+                          m.estimated_cost_usd != null
+                            ? money(m.estimated_cost_usd, { precise: true })
+                            : "—"
+                        }
+                      />
+                    </div>
+                  ) : null}
+
+                  {detail && (detail.root_cause_hint || !isV2 || r.error_message) ? (
+                    <div className="space-y-1 rounded-md border border-border/70 bg-muted/25 px-2.5 py-2 text-[11px] leading-5">
+                      {detail.root_cause_hint ? (
+                        <p className="text-foreground">
+                          <span className="font-medium text-muted-foreground">说明：</span>
+                          {detail.root_cause_hint}
+                        </p>
+                      ) : null}
+                      {!isV2 ? (
+                        <p className="text-muted-foreground">
+                          注：该记录为旧版格式，未区分「字段未返回」与「明确返回 0」，无法确认的零值显示为 —。
+                        </p>
+                      ) : null}
+                      {r.error_message ? (
+                        <p className="break-all font-mono text-rose-600 dark:text-rose-400">
+                          {r.error_message}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {rounds.length > 0 ? (
+                    <div className="overflow-x-auto rounded-md border border-border">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="border-b border-border bg-muted/40 text-muted-foreground">
+                          <tr>
+                            <th className="px-2.5 py-1.5 font-medium">请求</th>
+                            <th className="px-2.5 py-1.5 font-medium">缓存结果</th>
+                            <th className="px-2.5 py-1.5 text-right font-medium">输入复用量</th>
+                            <th className="px-2.5 py-1.5 text-right font-medium">首次响应耗时</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border tabular-nums">
+                          {rounds.map((rd) => {
+                            if (rd.kind === "warm") warmCounter += 1
+                            const rdName = formatPromptCacheRoundName(rd, warmCounter)
+                            const disp = formatPromptCacheRoundDisplay(rd, isV2)
+                            const failed = rd.error_class !== "" && rd.error_class !== "ok"
+                            return (
+                              <tr
+                                key={`${r.id}-${rd.index}`}
+                                className={cn(
+                                  failed
+                                    ? "bg-rose-500/5"
+                                    : rd.kind === "warm" && rd.hit
+                                      ? "bg-emerald-500/[0.04]"
+                                      : "hover:bg-muted/20",
+                                )}
+                              >
+                                <td className="px-2.5 py-1.5 font-medium text-foreground">
+                                  {rdName}
+                                </td>
+                                <td className="px-2.5 py-1.5">
+                                  <span
+                                    className={cn(
+                                      "font-medium",
+                                      roundToneClass(disp.resultTone),
+                                    )}
+                                  >
+                                    {disp.resultLabel}
+                                  </span>
+                                  {rd.error_message ? (
+                                    <p className="mt-0.5 max-w-[16rem] break-all font-mono text-[10px] text-rose-600 dark:text-rose-400">
+                                      {rd.error_message}
+                                    </p>
+                                  ) : null}
+                                </td>
+                                <td className="px-2.5 py-1.5 text-right font-mono text-foreground">
+                                  {disp.reuseText}
+                                </td>
+                                <td
+                                  className="px-2.5 py-1.5 text-right font-mono text-muted-foreground"
+                                  title={
+                                    rd.stream_buffered
+                                      ? `上游整包返回，无法测得首次响应耗时；总耗时 ${formatDurationMS(rd.latency_ms)}`
+                                      : `总耗时 ${formatDurationMS(rd.latency_ms)}`
+                                  }
+                                >
+                                  {rd.stream_buffered
+                                    ? "—"
+                                    : rd.first_token_ms > 0
+                                      ? formatDurationMS(rd.first_token_ms)
+                                      : "—"}
+                                </td>
+                              </tr>
+                            )
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : null}
+
+                  {detail ? (
+                    <div className="rounded-md border border-border/70 bg-muted/15">
+                      <button
+                        type="button"
+                        onClick={() => toggleTech(r.id)}
+                        className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+                      >
+                        <span className="inline-flex items-center gap-1">
+                          {techExpanded ? (
+                            <ChevronDown className="size-3.5" />
+                          ) : (
+                            <ChevronRight className="size-3.5" />
+                          )}
+                          {techExpanded ? "收起技术详情" : "展开技术详情"}
+                        </span>
+                        <span className="font-mono text-[10px] opacity-80">
+                          {detail.anomalies.length > 0
+                            ? `${detail.anomalies.length} 条异常证据`
+                            : detail.compat_notes.length > 0
+                              ? `${detail.compat_notes.length} 条兼容调整`
+                              : "原始用量与协议参数"}
+                        </span>
+                      </button>
+
+                      {techExpanded ? (
+                        <div className="space-y-2.5 border-t border-border/70 px-2.5 py-2.5 text-[11px]">
+                          <div className="grid gap-x-4 gap-y-1 text-muted-foreground sm:grid-cols-2">
+                            <p>
+                              判定原因：
+                              <span className="text-foreground">
+                                {PROMPT_CACHE_REASON_LABELS[reasonCode] ?? (reasonCode || "—")}
+                              </span>
+                              {reasonCode ? (
+                                <span className="ml-1 font-mono text-[10px] opacity-75">
+                                  ({reasonCode})
+                                </span>
+                              ) : null}
+                            </p>
+                            <p>
+                              计费口径：
+                              <span className="text-foreground">
+                                {PROMPT_CACHE_USAGE_SEMANTIC_LABELS[detail.usage_semantic] ??
+                                  detail.usage_semantic}
+                              </span>
+                            </p>
+                            <p>
+                              会话标识：
+                              <span className="text-foreground">
+                                {PROMPT_CACHE_SESSION_MODE_LABELS[detail.session_mode] ??
+                                  detail.session_mode}
+                              </span>
+                            </p>
+                            <p>
+                              对照策略：
+                              <span className="text-foreground">
+                                {PROMPT_CACHE_CONTROL_MODE_LABELS[detail.control_mode] ??
+                                  detail.control_mode}
+                              </span>
+                              {controlReasonLabel ? `（${controlReasonLabel}）` : ""}
+                            </p>
+                            <p>
+                              测试内容档位：
+                              <span className="font-mono text-foreground">
+                                {detail.prefix_tokens_mode}
+                              </span>
+                              {detail.expected_min_threshold > 0
+                                ? `（模型缓存门槛 ${detail.expected_min_threshold} tokens）`
+                                : ""}
+                            </p>
+                            <p>
+                              字段返回覆盖：
+                              <span className="font-mono text-foreground">
+                                {isV2 && m
+                                  ? `${m.warm_rounds_cache_read_reported ?? 0}/${m.warm_rounds_completed} 轮`
+                                  : "旧记录未记录"}
+                              </span>
+                              {m && m.cold_baseline_read_tokens > 0
+                                ? ` · 基准扣除 ${m.cold_baseline_read_tokens.toLocaleString()}`
+                                : ""}
+                            </p>
+                            {isV2 ? (
+                              <p>
+                                默认探测 UA：
+                                <span className="text-foreground">
+                                  {detail.default_user_agent_used ? "是" : "否（目标自定义）"}
+                                </span>
+                              </p>
+                            ) : null}
+                            {isV2 ? (
+                              <p>
+                                历史参考：
+                                <span className="text-foreground">
+                                  {detail.prior_cache_hit_seen
+                                    ? "此前曾命中"
+                                    : detail.prior_cache_field_seen
+                                      ? "此前返回过字段"
+                                      : "暂无历史记录"}
+                                </span>
+                              </p>
+                            ) : null}
+                          </div>
+
+                          {detail.anomalies.length > 0 ? (
+                            <div className="space-y-1">
+                              <p className="font-medium text-muted-foreground">异常证据：</p>
+                              <div className="flex flex-wrap gap-1">
+                                {detail.anomalies.map((item) => (
+                                  <Badge
+                                    key={item}
+                                    variant="outline"
+                                    title={item}
+                                    className="border-amber-500/35 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
+                                  >
+                                    {PROMPT_CACHE_ANOMALY_LABELS[item] ?? item}
+                                  </Badge>
+                                ))}
+                              </div>
+                            </div>
+                          ) : null}
+
+                          {detail.compat_notes.length > 0 ? (
+                            <div className="space-y-1">
+                              <p className="font-medium text-muted-foreground">协议兼容处理：</p>
+                              <div className="flex flex-wrap gap-1">
+                                {detail.compat_notes.map((note) => (
+                                  <Badge
+                                    key={note}
+                                    variant="secondary"
+                                    title={note}
+                                    className="text-[10px] font-normal"
+                                  >
+                                    {formatPromptCacheCompatNote(note)}
+                                  </Badge>
+                                ))}
+                              </div>
+                            </div>
+                          ) : null}
+
+                          {rounds.length > 0 ? (
+                            <div className="overflow-x-auto rounded border border-border/80 bg-card">
+                              <table className="w-full min-w-[36rem] text-left text-[10px]">
+                                <thead className="border-b border-border bg-muted/40 text-muted-foreground">
+                                  <tr>
+                                    <th className="px-2 py-1 font-medium">轮次</th>
+                                    <th className="px-2 py-1 font-medium">HTTP / 核验</th>
+                                    <th className="px-2 py-1 text-right font-medium">总输入</th>
+                                    <th className="px-2 py-1 text-right font-medium">原始读 / 净读</th>
+                                    <th className="px-2 py-1 text-right font-medium">缓存写入</th>
+                                    <th className="px-2 py-1 text-center font-medium">字段返回</th>
+                                    <th className="px-2 py-1 text-right font-medium">首响 / 总耗时</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-border font-mono tabular-nums">
+                                  {rounds.map((rd, idx) => {
+                                    const warmIdx =
+                                      rd.kind === "warm"
+                                        ? rounds
+                                            .slice(0, idx + 1)
+                                            .filter((x) => x.kind === "warm").length
+                                        : 0
+                                    const label = formatPromptCacheRoundName(rd, warmIdx)
+                                    const hasBuckets =
+                                      rd.cache_creation_5m_tokens > 0 ||
+                                      rd.cache_creation_1h_tokens > 0
+                                    return (
+                                      <tr key={`tech-${r.id}-${rd.index}`}>
+                                        <td className="px-2 py-1 font-sans">{label}</td>
+                                        <td className="px-2 py-1">
+                                          <span>{rd.http_status || "—"}</span>
+                                          <span
+                                            className={cn(
+                                              "ml-1",
+                                              rd.echo_ok
+                                                ? "text-muted-foreground"
+                                                : "text-amber-600 dark:text-amber-400",
+                                            )}
+                                          >
+                                            {rd.echo_ok ? "核验✓" : "核验✗"}
+                                          </span>
+                                          {rd.stream_buffered ? (
+                                            <span className="ml-1 text-muted-foreground">整包</span>
+                                          ) : null}
+                                        </td>
+                                        <td className="px-2 py-1 text-right">
+                                          {rd.usage_reported
+                                            ? rd.normalized_total_input.toLocaleString()
+                                            : "—"}
+                                        </td>
+                                        <td className="px-2 py-1 text-right">
+                                          {rd.usage_reported
+                                            ? rd.kind === "warm"
+                                              ? `${rd.cache_read_tokens.toLocaleString()} / ${rd.net_cache_read_tokens.toLocaleString()}`
+                                              : rd.cache_read_tokens.toLocaleString()
+                                            : "—"}
+                                        </td>
+                                        <td className="px-2 py-1 text-right">
+                                          {rd.usage_reported ? (
+                                            <>
+                                              <span>{rd.cache_creation_tokens.toLocaleString()}</span>
+                                              {hasBuckets ? (
+                                                <span className="ml-1 text-muted-foreground">
+                                                  {rd.cache_creation_1h_tokens > 0 ? "1h" : "5m"}
+                                                </span>
+                                              ) : null}
+                                            </>
+                                          ) : (
+                                            "—"
+                                          )}
+                                        </td>
+                                        <td className="px-2 py-1 text-center text-muted-foreground">
+                                          {isV2
+                                            ? `读${rd.cache_read_field_present ? "✓" : "✗"} 写${rd.cache_write_field_present ? "✓" : "✗"}`
+                                            : "旧记录"}
+                                        </td>
+                                        <td className="px-2 py-1 text-right text-muted-foreground">
+                                          {rd.first_token_ms > 0
+                                            ? formatDurationMS(rd.first_token_ms)
+                                            : "—"}{" "}
+                                          / {formatDurationMS(rd.latency_ms)}
+                                        </td>
+                                      </tr>
+                                    )
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          )
+        })
       )}
     </div>
   )

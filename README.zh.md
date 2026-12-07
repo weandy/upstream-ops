@@ -29,6 +29,7 @@
 | `lmfpd` | 3600 秒 | 120 秒 | 每轮 2048 | 3 轮数字序列，和参考库全部模型排名。`claimed_model` 留空时用本目标选定的模型名查找名次；排第 1 为正常，在库里但不是第 1 为疑似降智，库里没有这个名字则仍显示最像谁。名称会做大小写和分隔符归一，`gpt-6.1-sol`、`deepseek-flash` 有固定别名 |
 | `pelican` | 3600 秒 | 180 秒 | 4096 | 要求模型直接回复「鹈鹕原版html」：鹈鹕骑自行车的 HTML 动画，内联 SVG，不调用工具。只保存完整且不超过 256KiB 的画面 |
 | `custom_prompt` | 3600 秒 | 90 秒 | 1024 | 自定义题目。匹配方式为 `exact_number`、`contains` 或 `regex`，可加禁止词。未启用时不会因为空参数拦住其他插件保存；启用后题目和期望答案必填。不进入公开页 |
+| `prompt_cache` | 3600 秒 | 120 秒 | 64 | 提示词缓存探测，支持 OpenAI Chat、OpenAI Responses 与 Anthropic（`/v1/messages`）。默认 1 轮首次写入 + 3 轮连续复用（按需追加独立冷对照），展示净缓存率、逐轮复用量与首次响应耗时对比；默认关闭告警，不进入公开页 |
 
 智力插件支持 `reasoning_effort`。Anthropic `/v1/messages` 会按模型代际转换：旧代 Claude 使用 `thinking.budget_tokens`，4.6+ / 5.x 使用 adaptive effort；`none` 关闭思考，`omit` 不传该字段。
 使用手动思考预算的模型开启思考时，显式输出预算须大于 1024 Token。

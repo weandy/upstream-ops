@@ -148,8 +148,12 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 			threshold = meta.DefaultAlertThresh
 		}
 		effort := strings.ToLower(strings.TrimSpace(in.ReasoningEffort))
-		if effort == "" {
+		if effort == "" || key == DetectorKeyPromptCache {
 			effort = "omit"
+		}
+		if key == DetectorKeyPromptCache {
+			in.EmbedVisible = false
+			threshold = max(threshold, promptCacheMinAlertThreshold)
 		}
 
 		var nextRunAt *time.Time
@@ -278,6 +282,9 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 	if effort == "" {
 		effort = cfg.ReasoningEffort
 	}
+	if key == DetectorKeyPromptCache {
+		effort = "omit"
+	}
 	params := strings.TrimSpace(opts.ParamsOverride)
 	fromConfig := params == ""
 	if fromConfig {
@@ -307,6 +314,7 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 		res, runErr := det.Run(ctx, s.Client, DetectorRunRequest{
 			TargetID:   target.ID,
 			ParamsJSON: params,
+			Manual:     opts.Manual,
 			Request: llmclient.Request{
 				BaseURL:      ep.BaseURL,
 				APIKey:       ep.APIKey,
@@ -340,10 +348,13 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 	}
 
 	// 智力检测：支持同源 SHA-256 共享去重（数据库 TTL 复用 + singleflight 并发合并）。
-	sharedKey := computeSharedCacheKey(ep, key, model, effort, params, timeout)
+	var sharedKey string
+	if !meta.DisableSharedReuse {
+		sharedKey = computeSharedCacheKey(ep, key, model, effort, params, timeout)
+	}
 	now := time.Now().UTC()
 
-	if !opts.Manual {
+	if !opts.Manual && !meta.DisableSharedReuse {
 		cached, err := s.Runs.FindLatestFreshBySharedKey(sharedKey, now.Add(-interval), target.ID)
 		if err != nil {
 			return nil, err
@@ -380,11 +391,22 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 		}
 	}
 
-	res, shared, runErr := s.inflight.Do(sharedKey, func() (*DetectorRunResult, error) {
+	var cacheHistory storage.PromptCacheHistory
+	if key == DetectorKeyPromptCache {
+		cacheHistory, err = s.Runs.FindPromptCacheHistory(target.ID, key, model, ep.Protocol)
+		if err != nil {
+			return nil, err
+		}
+	}
+	runProbe := func() (*DetectorRunResult, error) {
 		return det.Run(ctx, s.Client, DetectorRunRequest{
-			TargetID:          target.ID,
-			ParamsJSON:        params,
-			allowLegacyBudget: fromConfig && key == DetectorKeyCustomPrompt,
+			TargetID:            target.ID,
+			ParamsJSON:          params,
+			Manual:              opts.Manual,
+			PriorCacheHitSeen:   cacheHistory.HitSeen,
+			PriorCacheFieldSeen: cacheHistory.FieldSeen,
+			allowLegacyBudget:   fromConfig && key == DetectorKeyCustomPrompt,
+			userAgentInherited:  ep.userAgentInherited,
 			Request: llmclient.Request{
 				BaseURL:         ep.BaseURL,
 				APIKey:          ep.APIKey,
@@ -398,7 +420,17 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 				Timeout:         timeout,
 			},
 		})
-	})
+	}
+	var (
+		res    *DetectorRunResult
+		shared bool
+		runErr error
+	)
+	if meta.DisableSharedReuse {
+		res, runErr = runProbe()
+	} else {
+		res, shared, runErr = s.inflight.Do(sharedKey, runProbe)
+	}
 	if runErr != nil {
 		return nil, runErr
 	}

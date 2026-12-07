@@ -280,7 +280,7 @@ func (rt *Runtime) mergeStreamUsage(dst *UsageTokens, data string, kind protocol
 		u = ParseOpenAIUsage([]byte(data))
 	}
 	if usageNonEmpty(u) {
-		*dst = mergeUsagePreferNewer(*dst, u)
+		*dst = MergeCumulativeUsage(*dst, u)
 	}
 }
 

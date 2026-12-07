@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -315,6 +316,101 @@ func (r *ProbeIntelligenceRuns) ListByTargetAndDetector(targetID uint, detectorK
 		return nil, err
 	}
 	return list, nil
+}
+
+type PromptCacheHistory struct {
+	HitSeen   bool
+	FieldSeen bool
+}
+
+// FindPromptCacheHistory reads evidence from original runs for the same target,
+// model and protocol. Decoding in Go keeps the query portable across dialects.
+func (r *ProbeIntelligenceRuns) FindPromptCacheHistory(targetID uint, detectorKey, modelName, protocol string) (PromptCacheHistory, error) {
+	var history PromptCacheHistory
+	rows, err := r.db.Model(&ProbeIntelligenceRun{}).Select("model_name", "detail_json").
+		Where("target_id = ? AND detector_key = ? AND model_name = ? AND reused_from_run_id IS NULL",
+			targetID, detectorKey, modelName).
+		Order("observed_at DESC").Order("id DESC").Rows()
+	if err != nil {
+		return history, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var model, detailJSON string
+		if err := rows.Scan(&model, &detailJSON); err != nil {
+			return history, err
+		}
+		var detail struct {
+			SchemaVersion int    `json:"schema_version"`
+			Protocol      string `json:"protocol"`
+			Verdict       string `json:"verdict"`
+			Metrics       struct {
+				CacheAvailable bool `json:"cache_available"`
+			} `json:"metrics"`
+			Rounds []struct {
+				Kind                  string `json:"kind"`
+				EchoOK                bool   `json:"echo_ok"`
+				CacheReadFieldPresent bool   `json:"cache_read_field_present"`
+				CacheReadTokens       int    `json:"cache_read_tokens"`
+				NetCacheReadTokens    int    `json:"net_cache_read_tokens"`
+			} `json:"rounds"`
+		}
+		if model != modelName || json.Unmarshal([]byte(detailJSON), &detail) != nil || detail.Protocol != protocol {
+			continue
+		}
+		if detail.SchemaVersion >= 2 {
+			history.HitSeen = history.HitSeen || detail.Metrics.CacheAvailable
+			for _, round := range detail.Rounds {
+				history.FieldSeen = history.FieldSeen || round.CacheReadFieldPresent
+			}
+		} else {
+			// A positive legacy count proves presence. Legacy cache_available
+			// also included write-only runs, so require a verified warm read.
+			validLegacyHit := detail.Metrics.CacheAvailable
+			switch detail.Verdict {
+			case "fake_hit_suspected", "usage_conflict", "control_invalidated", "echo_mismatch":
+				validLegacyHit = false
+			}
+			for _, round := range detail.Rounds {
+				history.FieldSeen = history.FieldSeen || round.CacheReadTokens > 0
+				history.HitSeen = history.HitSeen || (validLegacyHit && round.Kind == "warm" && round.EchoOK && round.NetCacheReadTokens > 0)
+			}
+		}
+		if history.HitSeen && history.FieldSeen {
+			break
+		}
+	}
+	return history, rows.Err()
+}
+
+// ListRecentScheduledStatuses continues past manual rows until it has limit
+// samples or exhausts the history. Rows without a trigger count as scheduled.
+func (r *ProbeIntelligenceRuns) ListRecentScheduledStatuses(targetID uint, detectorKey string, limit int) ([]string, error) {
+	rows, err := r.db.Model(&ProbeIntelligenceRun{}).Select("status", "detail_json").
+		Where("target_id = ? AND detector_key = ?", targetID, detectorKey).
+		Order("observed_at DESC").Order("id DESC").Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var statuses []string
+	for len(statuses) < limit && rows.Next() {
+		var status, detailJSON string
+		if err := rows.Scan(&status, &detailJSON); err != nil {
+			return nil, err
+		}
+		if !IsManualIntelligenceRun(detailJSON) {
+			statuses = append(statuses, status)
+		}
+	}
+	return statuses, rows.Err()
+}
+
+func IsManualIntelligenceRun(detailJSON string) bool {
+	var detail struct {
+		Trigger string `json:"trigger"`
+	}
+	return json.Unmarshal([]byte(detailJSON), &detail) == nil && detail.Trigger == "manual"
 }
 
 // ListByTargetAndDetectorSince 按时间窗口列出历史记录（跳过 artifact_svg）。

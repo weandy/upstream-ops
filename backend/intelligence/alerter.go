@@ -184,33 +184,42 @@ func (a *Alerter) handleIntelligenceAlert(
 	res *DetectorRunResult,
 	threshold int,
 ) {
+	isPromptCache := cfg.DetectorKey == DetectorKeyPromptCache
+	if isPromptCache {
+		if storage.IsManualIntelligenceRun(res.DetailJSON) {
+			return
+		}
+		threshold = max(threshold, promptCacheMinAlertThreshold)
+	}
 	var event storage.NotificationEvent
-	var targetStatus string
 	var titlePrefix string
 	switch res.Status {
-	case storage.IntelligenceStatusSuspected:
+	case storage.IntelligenceStatusSuspected, storage.IntelligenceStatusAbnormal:
+		if !isPromptCache && res.Status == storage.IntelligenceStatusAbnormal {
+			return
+		}
 		event = storage.EventIntelligenceSuspected
-		targetStatus = storage.IntelligenceStatusSuspected
 		titlePrefix = "疑似降智/模型偏移"
+		if isPromptCache {
+			titlePrefix = "提示词缓存异常"
+		}
 	case storage.IntelligenceStatusError:
 		event = storage.EventIntelligenceError
-		targetStatus = storage.IntelligenceStatusError
 		titlePrefix = "智力检测连续报错"
-	default:
+		if isPromptCache {
+			titlePrefix = "提示词缓存探测连续报错"
+		}
+	case storage.IntelligenceStatusNormal:
 		// 恢复正常时清掉对应事件的冷却（含内存与持久化），方便下次再出异常时及时通知。
 		a.resetCooldown(target.ID, cfg.DetectorKey, storage.EventIntelligenceSuspected)
 		a.resetCooldown(target.ID, cfg.DetectorKey, storage.EventIntelligenceError)
 		return
-	}
-
-	recent, err := a.runs.ListByTargetAndDetector(target.ID, cfg.DetectorKey, threshold)
-	if err != nil || len(recent) < threshold {
+	default:
 		return
 	}
-	for _, r := range recent {
-		if r.Status != targetStatus {
-			return
-		}
+
+	if !a.hasConsecutiveIntelligenceStatus(target.ID, cfg.DetectorKey, res.Status, threshold) {
+		return
 	}
 
 	if !a.claimCooldown(target.ID, cfg.DetectorKey, event) {
@@ -232,6 +241,35 @@ func (a *Alerter) handleIntelligenceAlert(
 		Extra: map[string]any{"target_id": target.ID, "target_name": target.Name, "detector": cfg.DetectorKey},
 	}
 	a.dispatch(ctx, msg)
+}
+
+func (a *Alerter) hasConsecutiveIntelligenceStatus(targetID uint, detectorKey, status string, threshold int) bool {
+	if detectorKey == DetectorKeyPromptCache {
+		recent, err := a.runs.ListRecentScheduledStatuses(targetID, detectorKey, threshold)
+		if err != nil || len(recent) < threshold {
+			return false
+		}
+		cacheAnomaly := status == storage.IntelligenceStatusSuspected || status == storage.IntelligenceStatusAbnormal
+		for _, sample := range recent {
+			if cacheAnomaly && (sample == storage.IntelligenceStatusSuspected || sample == storage.IntelligenceStatusAbnormal) {
+				continue
+			}
+			if sample != status {
+				return false
+			}
+		}
+		return true
+	}
+	recent, err := a.runs.ListByTargetAndDetector(targetID, detectorKey, threshold)
+	if err != nil || len(recent) < threshold {
+		return false
+	}
+	for _, sample := range recent {
+		if sample.Status != status {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *Alerter) claimCooldown(targetID uint, detectorKey string, event storage.NotificationEvent) bool {

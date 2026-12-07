@@ -33,32 +33,38 @@ type ParamField struct {
 
 // DetectorMeta 描述检测插件的展示元信息与默认运行参数。
 type DetectorMeta struct {
-	Key                string                `json:"key"`
-	Name               string                `json:"name"`
-	Category           string                `json:"category"` // liveness | intelligence
-	Description        string                `json:"description"`
-	DefaultIntervalSec int                   `json:"default_interval_seconds"`
-	DefaultTimeoutSec  int                   `json:"default_timeout_seconds"`
-	TimeoutRange       *DetectorTimeoutRange `json:"timeout_range,omitempty"`
-	DefaultAlertThresh int                   `json:"default_alert_threshold"`
-	SupportsEmbed      bool                  `json:"supports_embed"`
-	SupportsReasoning  bool                  `json:"supports_reasoning"`
-	ParamsSchema       []ParamField          `json:"params_schema,omitempty"`
+	Key                 string                `json:"key"`
+	Name                string                `json:"name"`
+	Category            string                `json:"category"` // liveness | intelligence
+	Description         string                `json:"description"`
+	DefaultIntervalSec  int                   `json:"default_interval_seconds"`
+	DefaultTimeoutSec   int                   `json:"default_timeout_seconds"`
+	TimeoutRange        *DetectorTimeoutRange `json:"timeout_range,omitempty"`
+	DefaultAlertThresh  int                   `json:"default_alert_threshold"`
+	DefaultAlertEnabled *bool                 `json:"default_alert_enabled,omitempty"`
+	DisableSharedReuse  bool                  `json:"disable_shared_reuse,omitempty"`
+	SupportsEmbed       bool                  `json:"supports_embed"`
+	SupportsReasoning   bool                  `json:"supports_reasoning"`
+	ParamsSchema        []ParamField          `json:"params_schema,omitempty"`
 }
 
 // DetectorRunRequest 单次插件执行上下文入参。
 type DetectorRunRequest struct {
-	TargetID          uint
-	Request           llmclient.Request
-	ParamsJSON        string
-	allowLegacyBudget bool
+	TargetID            uint
+	Request             llmclient.Request
+	ParamsJSON          string
+	Manual              bool
+	PriorCacheHitSeen   bool
+	PriorCacheFieldSeen bool
+	allowLegacyBudget   bool
+	userAgentInherited  bool
 }
 
 // DetectorRunResult 单次插件执行的统一输出。
 //   - Category=liveness 时填充 LivenessSample；
 //   - Category=intelligence 时填充 Status/Summary/DetailJSON/ArtifactSVG 等字段。
 type DetectorRunResult struct {
-	Status         string                       `json:"status"` // normal | suspected | error
+	Status         string                       `json:"status"` // normal | suspected | abnormal | error | unobservable | unsupported
 	Summary        string                       `json:"summary"`
 	ClaimedRank    int                          `json:"claimed_rank,omitempty"`
 	TopCandidate   string                       `json:"top_candidate,omitempty"`

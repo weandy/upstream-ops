@@ -25,6 +25,7 @@ const (
 	directLMFPDTimeoutSec         = 90
 	defaultPelicanTimeoutSec      = 180
 	defaultCustomPromptTimeoutSec = 90
+	defaultPromptCacheTimeoutSec  = 120
 )
 
 type DetectorTimeoutRange struct {
@@ -109,7 +110,7 @@ func effectiveDetectorTimeout(meta DetectorMeta, seconds int, allowLegacy bool) 
 }
 
 func validateDetectorConfigParams(det Detector, meta DetectorMeta, raw string, enabled, allowLegacyBudget bool) error {
-	if enabled {
+	if enabled || meta.Key == DetectorKeyPromptCache {
 		if meta.Key == DetectorKeyCustomPrompt && allowLegacyBudget {
 			return validateCustomPrompt(raw, true)
 		}

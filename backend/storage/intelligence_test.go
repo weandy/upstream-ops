@@ -5,6 +5,59 @@ import (
 	"time"
 )
 
+func TestIntelligenceRunHistoryFilters(t *testing.T) {
+	repo := NewProbeIntelligenceRuns(openTestDB(t))
+	at := time.Now().UTC()
+	appendRun := func(targetID uint, model, status, detail string, reused *uint) {
+		t.Helper()
+		if err := repo.Append(&ProbeIntelligenceRun{
+			TargetID: targetID, DetectorKey: "prompt_cache", ModelName: model, Status: status,
+			DetailJSON: detail, ReusedFromRunID: reused, ObservedAt: at,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reused := uint(7)
+	appendRun(1, "model", IntelligenceStatusSuspected, `{"schema_version":2,"protocol":"openai_chat","trigger":"manual","metrics":{"cache_available":true,"warm_rounds_hit":1,"warm_rounds_completed":3},"rounds":[{"kind":"warm","cache_read_field_present":true,"cache_read_tokens":1500}]}`, nil)
+	appendRun(1, "model", IntelligenceStatusNormal, `{"schema_version":2,"protocol":"openai_responses","metrics":{"cache_available":true},"rounds":[{"cache_read_field_present":true}]}`, &reused)
+	appendRun(2, "model", IntelligenceStatusNormal, `{"schema_version":2,"protocol":"anthropic","metrics":{"cache_available":true},"rounds":[{"cache_read_field_present":true}]}`, nil)
+	appendRun(1, "other", IntelligenceStatusSuspected, `{"schema_version":1,"protocol":"anthropic","verdict":"degraded_sticky","metrics":{"cache_available":true},"rounds":[{"kind":"warm","echo_ok":true,"cache_read_tokens":1500,"net_cache_read_tokens":1400}]}`, nil)
+	appendRun(1, "model", IntelligenceStatusSuspected, `{"schema_version":2,"protocol":"anthropic","reason_code":"zero_hit","rounds":[{"kind":"warm","cache_read_field_present":true,"cache_read_tokens":0}]}`, nil)
+	appendRun(1, "model", IntelligenceStatusNormal, "invalid legacy detail", nil)
+	appendRun(1, "legacy-write", IntelligenceStatusSuspected, `{"schema_version":1,"protocol":"anthropic","metrics":{"cache_available":true},"rounds":[{"kind":"cold","cache_creation_tokens":1600,"cache_read_tokens":0}]}`, nil)
+	appendRun(1, "legacy-suspicious", IntelligenceStatusSuspected, `{"schema_version":1,"protocol":"anthropic","verdict":"fake_hit_suspected","metrics":{"cache_available":true},"rounds":[{"kind":"warm","echo_ok":true,"cache_read_tokens":1600,"net_cache_read_tokens":1600}]}`, nil)
+
+	for _, tc := range []struct {
+		target          uint
+		model, protocol string
+		want            PromptCacheHistory
+	}{
+		{1, "model", "openai_chat", PromptCacheHistory{HitSeen: true, FieldSeen: true}},
+		{1, "model", "anthropic", PromptCacheHistory{FieldSeen: true}},
+		{1, "model", "openai_responses", PromptCacheHistory{}},
+		{1, "MODEL", "openai_chat", PromptCacheHistory{}},
+		{1, "legacy-write", "anthropic", PromptCacheHistory{}},
+		{1, "legacy-suspicious", "anthropic", PromptCacheHistory{FieldSeen: true}},
+		{1, "other", "anthropic", PromptCacheHistory{HitSeen: true, FieldSeen: true}},
+		{2, "model", "anthropic", PromptCacheHistory{HitSeen: true, FieldSeen: true}},
+	} {
+		got, err := repo.FindPromptCacheHistory(tc.target, "prompt_cache", tc.model, tc.protocol)
+		if err != nil || got != tc.want {
+			t.Fatalf("history %v: got %v err %v", tc, got, err)
+		}
+	}
+
+	appendRun(1, "model", IntelligenceStatusUnobservable, `{"trigger":"scheduled"}`, nil)
+	for range 20 {
+		appendRun(1, "model", IntelligenceStatusNormal, `{"trigger":"manual"}`, nil)
+	}
+	appendRun(1, "model", IntelligenceStatusSuspected, `{"trigger":"scheduled"}`, nil)
+	got, err := repo.ListRecentScheduledStatuses(1, "prompt_cache", 2)
+	if err != nil || len(got) != 2 || got[0] != IntelligenceStatusSuspected || got[1] != IntelligenceStatusUnobservable {
+		t.Fatalf("unexpected scheduled history: %v, %v", got, err)
+	}
+}
+
 func TestLivenessGenerationDurationMigration(t *testing.T) {
 	db := openTestDB(t)
 	if err := db.Exec("ALTER TABLE probe_liveness_samples DROP COLUMN generation_ms").Error; err != nil {

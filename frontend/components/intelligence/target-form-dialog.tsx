@@ -112,6 +112,18 @@ function initialForm(t?: ProbeTarget | null): FormState {
   }
 }
 
+const USER_AGENT_PRESETS: Array<{ label: string; value: string }> = [
+  { label: "默认", value: "" },
+  {
+    label: "Codex CLI",
+    value: "codex_cli_rs/0.163.0 (Windows 11; x86_64) WindowsTerminal",
+  },
+  {
+    label: "Claude Code",
+    value: "claude-cli/2.1.161 (external, cli)",
+  },
+]
+
 export function TargetFormDialog({
   open,
   onOpenChange,
@@ -598,16 +610,43 @@ export function TargetFormDialog({
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <Label htmlFor="pt-ua">自定义 User-Agent（可选）</Label>
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <Label htmlFor="pt-ua">自定义 User-Agent（可选）</Label>
+                <div className="flex flex-wrap items-center gap-1">
+                  {USER_AGENT_PRESETS.map((preset) => {
+                    const active = form.user_agent.trim() === preset.value
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        disabled={submitting}
+                        onClick={() =>
+                          setForm({ ...form, user_agent: preset.value })
+                        }
+                        className={
+                          active
+                            ? "rounded border border-primary/45 bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary transition-colors"
+                            : "rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
+                        }
+                      >
+                        {preset.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
               <Input
                 id="pt-ua"
-                placeholder="留空使用全局上游 UA"
+                placeholder="留空使用默认探测 User-Agent"
                 value={form.user_agent}
                 onChange={(e) =>
                   setForm({ ...form, user_agent: e.target.value })
                 }
                 disabled={submitting}
               />
+              <p className="text-[11px] leading-4 text-muted-foreground">
+                点击预设仅填入上方输入框，保存后对该目标全部检测生效；部分客户端专属路由还可能检查其他请求信息。
+              </p>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="pt-headers">额外请求头 JSON（可选）</Label>
