@@ -99,7 +99,13 @@ const (
 	actionProbe
 )
 
+type pollRefreshResult struct {
+	outcome string
+	retryAt *time.Time
+}
+
 type pollRequest struct {
+	refresh   pollRefreshResult
 	done      chan struct{}
 	cancel    context.CancelFunc
 	waiters   int
@@ -377,27 +383,27 @@ func (p *Poller) startWorkerLocked(inst storage.SiteOpsInstance) {
 }
 
 func (p *Poller) TriggerRefresh(ctx context.Context, id uint) error {
-	_, err := p.request(ctx, id, actionRefresh)
+	_, _, err := p.request(ctx, id, actionRefresh)
 	return err
 }
 
-func (p *Poller) request(ctx context.Context, id uint, action pollAction) (*ProbeReport, error) {
+func (p *Poller) request(ctx context.Context, id uint, action pollAction) (*ProbeReport, pollRefreshResult, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, pollRefreshResult{}, err
 	}
 	p.mu.Lock()
 	if !p.allowed {
 		p.mu.Unlock()
-		return nil, ErrAuthRequired
+		return nil, pollRefreshResult{}, ErrAuthRequired
 	}
 	if _, exists := p.instances[id]; !exists {
 		p.mu.Unlock()
-		return nil, ErrInstanceNotFound
+		return nil, pollRefreshResult{}, ErrInstanceNotFound
 	}
 	w := p.workers[id]
 	if w == nil {
 		p.mu.Unlock()
-		return nil, ErrInvalidInput
+		return nil, pollRefreshResult{}, ErrInvalidInput
 	}
 	req := w.requests[action]
 	if req == nil {
@@ -418,16 +424,16 @@ func (p *Poller) request(ctx context.Context, id uint, action pollAction) (*Prob
 			}
 		}
 		p.mu.Unlock()
-		return nil, ctx.Err()
+		return nil, pollRefreshResult{}, ctx.Err()
 	case <-w.ctx.Done():
-		return nil, ErrGenerationMismatch
+		return nil, pollRefreshResult{}, ErrGenerationMismatch
 	case <-req.done:
 		if req.report == nil {
-			return nil, req.err
+			return nil, req.refresh, req.err
 		}
 		report := *req.report
 		report.Capabilities = maps.Clone(report.Capabilities)
-		return &report, req.err
+		return &report, req.refresh, req.err
 	}
 }
 
@@ -487,11 +493,12 @@ func (w *instanceWorker) execute(action pollAction, automatic bool) {
 	batch, endBatch := context.WithTimeout(ctx, time.Duration(cfg.BatchTimeoutSeconds)*time.Second)
 	err := w.initialize(batch)
 	var report *ProbeReport
+	var refresh pollRefreshResult
 	if err == nil {
 		if action == actionProbe {
 			report, err = w.probe(ctx, batch)
 		} else {
-			err = w.collect(ctx, batch, time.Duration(cfg.GroupArchiveIntervalSeconds)*time.Second)
+			refresh, err = w.collect(ctx, batch, time.Duration(cfg.GroupArchiveIntervalSeconds)*time.Second)
 		}
 	}
 	endBatch()
@@ -500,7 +507,7 @@ func (w *instanceWorker) execute(action pollAction, automatic bool) {
 	}
 
 	p.mu.Lock()
-	req.report, req.err = report, err
+	req.report, req.refresh, req.err = report, refresh, err
 	if w.requests[action] == req {
 		delete(w.requests, action)
 	}
@@ -590,15 +597,17 @@ func (w *instanceWorker) unlockTarget(target *TargetEndpoint) error {
 }
 
 type collectionRound struct {
-	w             *instanceWorker
-	now           time.Time
-	patch         InstanceRuntimePatch
-	caps          CapabilitiesMap
-	security      pollSecurity
-	backoff       *time.Time
-	adminErr      error
-	haltAdmin     bool
-	authenticated bool
+	w                             *instanceWorker
+	now                           time.Time
+	patch                         InstanceRuntimePatch
+	caps                          CapabilitiesMap
+	security                      pollSecurity
+	backoff                       *time.Time
+	adminErr                      error
+	haltAdmin                     bool
+	authenticated                 bool
+	concurrencyAt, availabilityAt time.Time
+	forecastUpdated               bool
 }
 
 func (p *Poller) LatestGroupMetadataFresh(id uint, now time.Time) ([]SanitizedGroupInfo, time.Time, bool) {
@@ -737,7 +746,7 @@ func roundFetch[T any](r *collectionRound, ctx context.Context, endpoint, domain
 	return value, meta
 }
 
-func (w *instanceWorker) collect(commitCtx, batch context.Context, archiveInterval time.Duration) error {
+func (w *instanceWorker) collect(commitCtx, batch context.Context, archiveInterval time.Duration) (pollRefreshResult, error) {
 	r := w.newRound()
 	client := w.poller.deps.Client
 	in := AnalyzeInput{InstanceID: w.instance.ID, Now: r.now, FieldQuality: make(FieldQualityMap),
@@ -752,81 +761,118 @@ func (w *instanceWorker) collect(commitCtx, batch context.Context, archiveInterv
 	if err != nil {
 		r.recordError(err)
 	}
-	status := StatusOffline
-	if in.Health != nil && in.Health.Reachable {
-		status = StatusOnline
-	}
+	reachable := in.Health != nil && in.Health.Reachable
 	var overviewMeta UpstreamFetchMeta
-	if status == StatusOnline && batch.Err() == nil {
+	if reachable && batch.Err() == nil {
 		overviewMeta = r.collectAdmin(batch, target, &in)
 	}
-	if status == StatusOnline && (in.Overview == nil || r.adminErr != nil ||
-		(in.Overview.OpsEnabled != nil && !*in.Overview.OpsEnabled) ||
-		(in.Overview.DBOK != nil && !*in.Overview.DBOK) || (in.Overview.RedisOK != nil && !*in.Overview.RedisOK)) {
-		status = StatusDegraded
+	unchanged := notModified(overviewMeta) && in.FieldQuality[DomainOpsOverview] == ""
+	matchesLast := unchanged && w.last != nil &&
+		decodeFieldQuality(w.last.FieldQualityJSON)[DomainOpsOverview] == QualityTrusted &&
+		(overviewMeta.ObservedAt.IsZero() || w.last.ObservedAt.Equal(overviewMeta.ObservedAt))
+	if !overviewMeta.ObservedAt.IsZero() {
+		in.ObservedAt = overviewMeta.ObservedAt
+	} else if matchesLast {
+		in.ObservedAt = w.last.ObservedAt
+	}
+	in.VerifiedAt = overviewMeta.VerifiedAt
+	out := AnalyzeCollection(in)
+	if matchesLast && in.Overview == nil {
+		priorQuality, priorDetail := decodeFieldQuality(w.last.FieldQualityJSON), decodeSnapshotDetail(w.last.DetailJSON)
+		out.FieldQuality[DomainOpsOverview], out.FieldQuality[DomainInfraMetrics] = priorQuality[DomainOpsOverview], priorQuality[DomainInfraMetrics]
+		out.Detail.SystemMetricsAt, out.Detail.JobHeartbeats = priorDetail.SystemMetricsAt, priorDetail.JobHeartbeats
+		if priorDetail.SystemMetricsAt != nil && r.now.Sub(*priorDetail.SystemMetricsAt) > 180*time.Second {
+			out.FieldQuality[DomainInfraMetrics] = QualityStale
+		}
+		out.Snapshot.DBOK, out.Snapshot.RedisOK, out.Snapshot.QueueDepth = w.last.DBOK, w.last.RedisOK, w.last.QueueDepth
+		out.Snapshot.ReqTotal1h, out.Snapshot.SLAPercent1h, out.Snapshot.UpstreamErrorRatePct1h = w.last.ReqTotal1h, w.last.SLAPercent1h, w.last.UpstreamErrorRatePct1h
+		out.Snapshot.AccountSwitchCount1m, out.Snapshot.QPSCurrent = w.last.AccountSwitchCount1m, w.last.QPSCurrent
+	}
+	snap := &out.Snapshot
+	overviewOK := out.FieldQuality[DomainOpsOverview] == QualityTrusted && (in.Overview != nil || matchesLast)
+	status := StatusOffline
+	if reachable {
+		status = StatusOnline
+		if !overviewOK || r.adminErr != nil || batch.Err() != nil ||
+			(snap.DBOK != nil && !*snap.DBOK) || (snap.RedisOK != nil && !*snap.RedisOK) ||
+			out.FieldQuality[DomainConcurrency] == QualityUnverifiedZero || out.FieldQuality[DomainInfraMetrics] == QualityStale {
+			status = StatusDegraded
+		}
 	}
 	if r.security.unauthorized >= 2 {
 		status = StatusAuthError
 	}
 	if in.Version != nil && in.Version.Version != "" {
 		r.patch.LastVersion = &in.Version.Version
-	} else if in.FieldQuality[DomainSystemVersion] == "" && in.Health != nil && in.Health.Reachable && r.adminErr == nil {
+	} else if in.FieldQuality[DomainSystemVersion] == "" && reachable && r.adminErr == nil {
 		version := r.caps[EndpointSystemVersion]
-		in.FieldQuality[DomainSystemVersion] = capabilityQuality(version)
+		out.FieldQuality[DomainSystemVersion] = capabilityQuality(version)
 		if version.State == CapabilitySupported && w.instance.LastVersion != "" {
-			in.FieldQuality[DomainSystemVersion] = QualityTrusted
+			out.FieldQuality[DomainSystemVersion] = QualityTrusted
 		}
+		snap.FieldQualityJSON = jsonString(out.FieldQuality)
 	}
 	if r.adminErr != nil {
 		r.recordError(r.adminErr)
 	}
 	r.setStatus(status, in.Health)
-	if notModified(overviewMeta) && (w.last != nil || in.Overview == nil || overviewMeta.ObservedAt.IsZero()) {
-		verified := overviewMeta.VerifiedAt
-		if verified.IsZero() {
-			verified = r.now
-		}
-		if w.last != nil && decodeFieldQuality(w.last.FieldQualityJSON)[DomainOpsOverview] == QualityTrusted &&
-			(overviewMeta.ObservedAt.IsZero() || w.last.ObservedAt.Equal(overviewMeta.ObservedAt)) {
-			if (w.last.DBOK == nil || *w.last.DBOK) && (w.last.RedisOK == nil || *w.last.RedisOK) && r.adminErr == nil &&
-				w.last.ConcTrustState != string(QualityUnverifiedZero) && decodeFieldQuality(w.last.FieldQualityJSON)[DomainInfraMetrics] != QualityStale {
-				r.patch.LastStatus = ptr(string(StatusOnline))
-			}
-			return r.persist(commitCtx, nil, nil, &verified, nil, nil)
-		}
-		return r.persist(commitCtx, nil, nil, nil, nil, nil)
+
+	var overview *storage.SiteOpsSnapshot
+	var verified *time.Time
+	if matchesLast {
+		verified = &snap.VerifiedAt
+	} else if overviewOK && (!unchanged || w.last == nil && !overviewMeta.ObservedAt.IsZero()) &&
+		(w.last == nil || !snap.ObservedAt.Before(w.last.ObservedAt)) {
+		overview = snap
+		r.patch.LastObservedAt, r.patch.LastVerifiedAt, r.patch.LastHealthScore = &snap.ObservedAt, &snap.VerifiedAt, &snap.HealthScore
 	}
-	if in.Overview != nil && !overviewMeta.ObservedAt.IsZero() {
-		in.ObservedAt = overviewMeta.ObservedAt
-	}
-	if !overviewMeta.VerifiedAt.IsZero() {
-		in.VerifiedAt = overviewMeta.VerifiedAt
-	}
-	out := AnalyzeCollection(in)
-	snap := &out.Snapshot
-	if status == StatusOnline && (out.FieldQuality[DomainConcurrency] == QualityUnverifiedZero || out.FieldQuality[DomainInfraMetrics] == QualityStale) {
-		r.patch.LastStatus = ptr(string(StatusDegraded))
-	}
-	if w.last != nil && snap.ObservedAt.Before(w.last.ObservedAt) {
-		return r.persist(commitCtx, nil, nil, nil, nil, nil)
-	}
-	r.patch.LastObservedAt, r.patch.LastVerifiedAt, r.patch.LastHealthScore = &snap.ObservedAt, &snap.VerifiedAt, &snap.HealthScore
-	w.enrichGroupsP1B(out.Groups)
-	live := groupsView(w.instance.ID, &snap.ObservedAt, out.FieldQuality[DomainGroupCapacity], out.Detail.ConcTrustReason, out.Detail.PlatformBreakdown, out.Groups)
-	var liveAccounts *AccountsStatusResponse
-	if in.Availability != nil || in.Concurrency != nil || len(w.accountsDir) > 0 {
-		fused := buildLiveAccountsStatus(w.instance.ID, snap.ObservedAt, out.FieldQuality[DomainAccountAvailability], in.Availability, in.Concurrency, w.accountsDir)
-		liveAccounts = &fused
-	}
+
 	var archive []storage.SiteOpsGroupSnapshot
-	if len(out.Groups) > 0 && (w.lastArchive.IsZero() || snap.ObservedAt.Sub(w.lastArchive) >= archiveInterval) {
-		archive = archiveGroups(w.instance.ID, out.Groups)
+	var live *GroupsResponse
+	var liveAccounts *AccountsStatusResponse
+	accountsAt := r.concurrencyAt
+	if r.availabilityAt.After(accountsAt) {
+		accountsAt = r.availabilityAt
 	}
-	if err := r.persist(commitCtx, snap, archive, nil, &live, liveAccounts); err != nil {
-		return err
+	if !accountsAt.IsZero() {
+		for i := range out.Groups {
+			out.Groups[i].ObservedAt = accountsAt
+		}
+		w.enrichGroupsP1B(out.Groups)
+		groups := groupsView(w.instance.ID, &accountsAt, out.FieldQuality[DomainGroupCapacity], out.Detail.ConcTrustReason, out.Detail.PlatformBreakdown, out.Groups)
+		live = &groups
+		fused := buildLiveAccountsStatus(w.instance.ID, accountsAt, out.FieldQuality[DomainAccountAvailability], in.Availability, in.Concurrency, w.accountsDir)
+		liveAccounts = &fused
+		if len(out.Groups) > 0 && (w.lastArchive.IsZero() || accountsAt.Sub(w.lastArchive) >= archiveInterval) {
+			archive = archiveGroups(w.instance.ID, out.Groups)
+		}
+	}
+	if err := r.persist(commitCtx, overview, archive, verified, live, liveAccounts); err != nil {
+		return pollRefreshResult{}, err
+	}
+	if overview == nil && !r.concurrencyAt.IsZero() && snap.ConcTrustState == string(QualityTrusted) {
+		w.trusted = snap
 	}
 	w.evaluateAfterCollect(commitCtx, r, snap, out.Detail, out.FieldQuality, out.Groups, in.Availability)
-	return nil
+	switch {
+	case errors.Is(r.adminErr, ErrRateLimited):
+		return pollRefreshResult{outcome: "backoff", retryAt: r.backoff}, nil
+	case !overviewOK && accountsAt.IsZero():
+		result := pollRefreshResult{outcome: "failed"}
+		if r.security.unauthorized >= 2 && r.security.authRetryAt.After(r.now) {
+			result.retryAt = &r.security.authRetryAt
+		}
+		return result, nil
+	case status != StatusOnline ||
+		out.FieldQuality[DomainConcurrency] != QualityTrusted ||
+		out.FieldQuality[DomainAccountAvailability] != QualityTrusted ||
+		(overview == nil && verified == nil):
+		return pollRefreshResult{outcome: "partial"}, nil
+	case unchanged:
+		return pollRefreshResult{outcome: "verified_unchanged"}, nil
+	default:
+		return pollRefreshResult{outcome: "updated"}, nil
+	}
 }
 
 func (r *collectionRound) collectAdmin(ctx context.Context, target TargetEndpoint, in *AnalyzeInput) UpstreamFetchMeta {
@@ -880,10 +926,6 @@ func (r *collectionRound) collectAdmin(ctx context.Context, target TargetEndpoin
 		quality[DomainInfraMetrics] = quality[DomainOpsOverview]
 	}
 	in.FallbackUsed = approvedFallback(meta.FallbackUsed)
-	if notModified(meta) && w.last != nil {
-		w.collectAnalyticsConcurrency(ctx, r, target)
-		return meta
-	}
 	var concurrencyMeta, availabilityMeta UpstreamFetchMeta
 	in.Concurrency, concurrencyMeta = roundFetch(r, ctx, EndpointOpsConcurrency, DomainConcurrency, quality, func() (*SanitizedConcurrencyPayload, UpstreamFetchMeta, error) {
 		value, meta, err := client.FetchConcurrency(ctx, target)
@@ -909,8 +951,13 @@ func (r *collectionRound) collectAdmin(ctx context.Context, target TargetEndpoin
 	if w.last != nil && notModified(availabilityMeta) && (in.Availability == nil || availabilityMeta.ObservedAt.IsZero() || r.now.Sub(availabilityMeta.ObservedAt) > 180*time.Second) {
 		in.Availability, quality[DomainAccountAvailability] = nil, QualityStale
 	}
-	if (len(w.groupMetadata) == 0 || r.now.Sub(r.caps[EndpointGroupsAll].CheckedAt) >= metadataRefreshPeriod) &&
-		(in.Concurrency != nil || in.Availability != nil) {
+	if in.Concurrency != nil && (in.Concurrency.Enabled == nil || *in.Concurrency.Enabled) && (!in.Concurrency.RawEmpty || in.Concurrency.Enabled != nil) {
+		r.concurrencyAt = sampledAt(concurrencyMeta, r.now)
+	}
+	if in.Availability != nil {
+		r.availabilityAt = sampledAt(availabilityMeta, r.now)
+	}
+	if len(w.groupMetadata) == 0 || r.now.Sub(r.caps[EndpointGroupsAll].CheckedAt) >= metadataRefreshPeriod {
 		groups, groupMeta := roundFetch(r, ctx, EndpointGroupsAll, "", make(FieldQualityMap), func() ([]SanitizedGroupInfo, UpstreamFetchMeta, error) {
 			return pollerAnalyticsProjection(ctx, w.poller.deps.Analytics, target, EndpointAnalyticsGroups, leafOptions{
 				force: true,
@@ -954,7 +1001,9 @@ func (r *collectionRound) collectAdmin(ctx context.Context, target TargetEndpoin
 			_, _ = roundFetch(r, ctx, EndpointOpsAlertEvents, "", make(FieldQualityMap), func() ([]SanitizedOpsAlertEvent, UpstreamFetchMeta, error) {
 				return p1a.FetchOpsAlertEvents(ctx, target)
 			})
-			w.lastL2At = r.now
+			if !r.haltAdmin && ctx.Err() == nil {
+				w.lastL2At = r.now
+			}
 		}
 		if w.lastAccountsAt.IsZero() || r.now.Sub(w.lastAccountsAt) >= l3AccountsRefreshPeriod {
 			dir, _ := roundFetch(r, ctx, EndpointAccounts, "", make(FieldQualityMap), func() ([]SanitizedAccountSummary, UpstreamFetchMeta, error) {
@@ -1032,6 +1081,13 @@ func (w *instanceWorker) collectAnalyticsConcurrency(ctx context.Context, r *col
 	}
 }
 
+func sampledAt(meta UpstreamFetchMeta, now time.Time) time.Time {
+	if !meta.ObservedAt.IsZero() || notModified(meta) {
+		return meta.ObservedAt
+	}
+	return now
+}
+
 func notModified(meta UpstreamFetchMeta) bool { return meta.NotModified || meta.HTTPStatus == 304 }
 
 func (r *collectionRound) setStatus(status InstanceStatus, health *HealthProbeResult) {
@@ -1085,7 +1141,7 @@ func (r *collectionRound) persist(ctx context.Context, snap *storage.SiteOpsSnap
 	}
 	var err error
 	if verified != nil {
-		err = p.deps.Store.TouchSnapshotVerified(ctx, id, generation, *verified, r.patch)
+		err = p.deps.Store.TouchSnapshotVerified(ctx, id, generation, *verified, r.patch, archive...)
 	} else {
 		err = p.deps.Store.CommitCollection(ctx, id, generation, r.patch, snap, archive)
 	}
@@ -1127,10 +1183,8 @@ func (r *collectionRound) persist(ctx context.Context, snap *storage.SiteOpsSnap
 		p.groupMeta[id] = gm
 		p.groupMetaAt[id] = w.groupVerifiedAt
 	}
-	if w.latestForecast != nil {
+	if r.forecastUpdated {
 		p.forecasts[id] = livePoolForecastSample{response: *clonePoolForecastResponse(*w.latestForecast), cachedAt: p.now()}
-	}
-	if len(w.latestUsageWindows) > 0 {
 		p.usageWindows[id] = cloneUsageWindowsMap(w.latestUsageWindows)
 	}
 	return nil
@@ -1635,6 +1689,7 @@ func (w *instanceWorker) collectPassivePoolForecast(
 
 	ts := r.now
 	resp := BuildPoolForecast(w.instance.ID, &ts, quality[DomainPoolForecast], w.accountsDir, w.groupMetadata, windowViews)
+	r.forecastUpdated = true
 	w.latestForecast = &resp
 	w.latestUsageWindows = rawWindows
 	w.lastPassiveUsageAt = r.now
@@ -1662,13 +1717,15 @@ func (p *Poller) LatestAccountsDirectory(instanceID uint) []SanitizedAccountSumm
 	return cloneAccountsDir(p.accountsDir[instanceID])
 }
 
-func (p *Poller) CacheAccountsDirectory(instanceID uint, dir []SanitizedAccountSummary) {
-	if len(dir) == 0 {
-		return
-	}
+func (p *Poller) cacheAccountsDirectory(inst storage.SiteOpsInstance, dir []SanitizedAccountSummary) bool {
 	p.mu.Lock()
-	p.accountsDir[instanceID] = cloneAccountsDir(dir)
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	current, ok := p.instances[inst.ID]
+	if !ok || current.Generation != inst.Generation || current.CredGen != inst.CredGen {
+		return false
+	}
+	p.accountsDir[inst.ID] = cloneAccountsDir(dir)
+	return true
 }
 
 func (p *Poller) LatestGroupMetadata(instanceID uint) []SanitizedGroupInfo {

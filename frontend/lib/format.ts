@@ -9,6 +9,80 @@ const RELATIVE_THRESHOLDS: Array<{ limit: number; unit: string; divisor: number 
   { limit: 30 * 24 * 60 * 60, unit: "天前", divisor: 24 * 60 * 60 },
 ]
 
+const BEIJING_PARTS_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+})
+
+function parseDateInput(input?: string | number | Date | null): Date | null {
+  if (input == null || input === "") return null
+  const d = input instanceof Date ? input : new Date(input)
+  return Number.isFinite(d.getTime()) ? d : null
+}
+
+/**
+ * 固定北京时间（Asia/Shanghai, UTC+8）格式化：
+ * 默认返回 `YYYY-MM-DD HH:mm:ss`，`withSeconds: false` 时返回 `YYYY-MM-DD HH:mm`。
+ */
+export function formatBeijingTime(
+  input?: string | number | Date | null,
+  opts?: { withSeconds?: boolean; fallback?: string },
+): string {
+  const fallback = opts?.fallback ?? "—"
+  const d = parseDateInput(input)
+  if (!d) return fallback
+  const parts = BEIJING_PARTS_FORMATTER.formatToParts(d)
+  const map = new Map(parts.map((part) => [part.type, part.value]))
+  const year = map.get("year") ?? "0000"
+  const month = map.get("month") ?? "00"
+  const day = map.get("day") ?? "00"
+  const rawHour = map.get("hour") ?? "00"
+  const hour = rawHour === "24" ? "00" : rawHour
+  const minute = map.get("minute") ?? "00"
+  if (opts?.withSeconds === false) {
+    return `${year}-${month}-${day} ${hour}:${minute}`
+  }
+  const second = map.get("second") ?? "00"
+  return `${year}-${month}-${day} ${hour}:${minute}:${second}`
+}
+
+/**
+ * 固定北京时间体系的相对时间描述（如「刚刚」「3 分钟前」「2 小时前」），
+ * 超过 30 天回落为 `YYYY-MM-DD HH:mm`（UTC+8）。
+ */
+export function formatBeijingRelative(
+  input?: string | number | Date | null,
+  now: Date | number = Date.now(),
+  opts?: { fallback?: string },
+): string {
+  const fallback = opts?.fallback ?? "—"
+  const d = parseDateInput(input)
+  if (!d) return fallback
+  const nowMs = now instanceof Date ? now.getTime() : now
+  if (!Number.isFinite(nowMs)) return formatBeijingTime(d, { withSeconds: false, fallback })
+  const diffSec = Math.floor((nowMs - d.getTime()) / 1000)
+  if (diffSec < -5) {
+    const ahead = Math.abs(diffSec)
+    if (ahead < 60) return `${ahead} 秒后`
+    if (ahead < 3600) return `${Math.ceil(ahead / 60)} 分钟后`
+    if (ahead < 86400) return `${Math.ceil(ahead / 3600)} 小时后`
+    return formatBeijingTime(d, { withSeconds: false, fallback })
+  }
+  if (diffSec < 5) return "刚刚"
+  for (const r of RELATIVE_THRESHOLDS) {
+    if (diffSec < r.limit) {
+      return `${Math.floor(diffSec / r.divisor)} ${r.unit}`
+    }
+  }
+  return formatBeijingTime(d, { withSeconds: false, fallback })
+}
+
 /** 把 ISO 时间转成"X 分钟前"等相对描述。 */
 export function relativeTime(iso?: string | null, now: Date = new Date()): string {
   if (!iso) return "—"

@@ -8,6 +8,7 @@ require (
 	github.com/glebarez/sqlite v1.11.0
 	github.com/go-resty/resty/v2 v2.16.2
 	github.com/google/uuid v1.4.0
+	github.com/lionsoul2014/ip2region/binding/golang v0.0.0-20261208031543-90ffc814a235
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/spf13/viper v1.19.0
 	golang.org/x/text v0.21.0

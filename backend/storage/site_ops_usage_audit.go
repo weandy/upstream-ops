@@ -440,6 +440,9 @@ type UsageAuditLogFilter struct {
 	APIKeyID, GroupID  *int64
 	BillingType        *int
 	Model              string
+	UpstreamModel      string
+	InboundEndpoint    string
+	IPAmbiguous        *bool
 	IPFamily           uint8
 	IPFrom, IPTo       string
 	IPRaw, UA, UAExact *string
@@ -481,6 +484,15 @@ func (s *SiteOpsStore) usageAuditLogs(ctx context.Context, f UsageAuditLogFilter
 	if f.Model != "" {
 		q = q.Where("model = ?", []byte(f.Model))
 	}
+	if f.UpstreamModel != "" {
+		q = q.Where("upstream_model = ?", []byte(f.UpstreamModel))
+	}
+	if f.InboundEndpoint != "" {
+		q = q.Where("inbound_endpoint = ?", []byte(f.InboundEndpoint))
+	}
+	if f.IPAmbiguous != nil {
+		q = q.Where("ip_ambiguous = ?", *f.IPAmbiguous)
+	}
 	if f.IPFamily != 0 {
 		q = q.Where("ip_family = ? AND ip_key BETWEEN ? AND ?", f.IPFamily, f.IPFrom, f.IPTo)
 	}
@@ -496,11 +508,16 @@ func (s *SiteOpsStore) usageAuditLogs(ctx context.Context, f UsageAuditLogFilter
 	if f.ClientFamily != "" {
 		q = q.Where("client_family = ?", f.ClientFamily)
 	}
-	return q.Order("created_at_ns DESC, upstream_log_id DESC")
+	return q
+}
+
+func (s *SiteOpsStore) CountUsageAuditLogs(ctx context.Context, f UsageAuditLogFilter) (total int64, err error) {
+	err = s.usageAuditLogs(ctx, f).Count(&total).Error
+	return
 }
 
 func (s *SiteOpsStore) ReadUsageAuditLogs(ctx context.Context, f UsageAuditLogFilter, visit func(SiteOpsUsageAuditLog)) error {
-	return readUsageAuditRows(s.usageAuditLogs(ctx, f), visit)
+	return readUsageAuditRows(s.usageAuditLogs(ctx, f).Order("created_at_ns DESC, upstream_log_id DESC"), visit)
 }
 
 func readUsageAuditRows[T any](q *gorm.DB, visit func(T)) error {
@@ -520,7 +537,7 @@ func readUsageAuditRows[T any](q *gorm.DB, visit func(T)) error {
 }
 
 func (s *SiteOpsStore) UsageAuditLogPage(ctx context.Context, f UsageAuditLogFilter, offset, size int) (rows []SiteOpsUsageAuditLog, err error) {
-	err = s.usageAuditLogs(ctx, f).Offset(offset).Limit(size).Find(&rows).Error
+	err = s.usageAuditLogs(ctx, f).Order("created_at_ns DESC, upstream_log_id DESC").Offset(offset).Limit(size).Find(&rows).Error
 	return
 }
 

@@ -17,6 +17,7 @@ import (
 	embedsvc "github.com/bejix/upstream-ops/backend/embed"
 	"github.com/bejix/upstream-ops/backend/gateway"
 	"github.com/bejix/upstream-ops/backend/intelligence"
+	"github.com/bejix/upstream-ops/backend/ipgeo"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/bejix/upstream-ops/backend/siteops"
@@ -76,6 +77,7 @@ type Deps struct {
 	Intelligence  *intelligence.Service
 	Embed         *embedsvc.Service
 	SiteOps       *siteops.Service
+	IPGeo         ipgeo.Locator
 	Log           *slog.Logger
 
 	// Frontend 可选：传入嵌入的前端 dist 文件系统。nil 表示不挂载（本地开发用 vite dev server）。

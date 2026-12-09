@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/ipgeo"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/google/uuid"
 )
@@ -37,6 +38,7 @@ var usageAuditLocation = func() *time.Location {
 
 type usageAuditCoordinator struct {
 	store            *storage.SiteOpsStore
+	locator          ipgeo.Locator
 	mu               sync.Mutex
 	retentionDays    int
 	active           map[uint]context.CancelFunc
@@ -46,6 +48,13 @@ type usageAuditCoordinator struct {
 	cancel           context.CancelFunc
 	done             chan struct{}
 	policy           uint64
+}
+
+func (s *Service) SetIPLocator(locator ipgeo.Locator) {
+	a := &s.usageAudit
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.locator = locator
 }
 
 func (a *usageAuditCoordinator) signal() {

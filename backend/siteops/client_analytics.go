@@ -147,9 +147,13 @@ func (c *Client) recordAdminLocked(inst TargetEndpoint, key flightKey, start tim
 		return
 	}
 	if errors.Is(r.err, ErrUnauthorized) || errors.Is(r.err, ErrForbidden) {
+		c.analytics.mu.Lock()
+		if c.analytics.revisions[projectionEndpoint{inst.InstanceID, key.endpoint}].number != key.projectionRevision {
+			c.analytics.mu.Unlock()
+			return
+		}
 		before := c.p2Caps[inst.InstanceID]
 		delete(c.p2Caps, inst.InstanceID)
-		c.analytics.mu.Lock()
 		scope := analyticsScope{id: inst.InstanceID, gen: inst.Generation, cred: inst.CredGen, binding: analyticsTargetBinding(key.baseURL)}
 		c.analytics.revokeLocked(newLeafKey(scope, key.endpoint, key.method, nil), r.err)
 		c.analytics.mu.Unlock()

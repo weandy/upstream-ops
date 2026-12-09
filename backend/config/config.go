@@ -30,7 +30,15 @@ type Config struct {
 	Intelligence  IntelligenceConfig  `mapstructure:"intelligence" yaml:"intelligence" json:"intelligence"`
 	Embed         EmbedConfig         `mapstructure:"embed" yaml:"embed" json:"embed"`
 	SiteOps       SiteOpsConfig       `mapstructure:"siteOps" yaml:"siteOps" json:"siteOps"`
+	GeoIP         GeoIPConfig         `mapstructure:"geoIP" yaml:"geoIP" json:"geoIP"`
 	Log           LogConfig           `mapstructure:"log" yaml:"log" json:"log"`
+}
+
+// GeoIPConfig 配置离线 IP 归属地查询及本地数据库路径。
+type GeoIPConfig struct {
+	Enabled  bool   `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
+	IPv4Path string `mapstructure:"ipv4Path" yaml:"ipv4Path" json:"ipv4Path"`
+	IPv6Path string `mapstructure:"ipv6Path" yaml:"ipv6Path" json:"ipv6Path"`
 }
 
 type AppConfig struct {
@@ -631,7 +639,7 @@ func (c SiteOpsConfig) WithDefaults() SiteOpsConfig {
 
 // Load 读取配置文件并按两层规则合并环境变量：
 //
-//  1. 基础设施层（security.appSecret / database.* / server.* / log.*）：
+//  1. 基础设施层（security.appSecret / database.* / server.* / log.* / geoIP.*）：
 //     始终允许环境变量覆盖配置文件（适用于 Docker .env 与重启切换基础设施参数）。
 //  2. 动态业务层（app / auth / scheduler / notifications / proxy / upstream / gateway / pricing / intelligence / embed / siteOps）：
 //     - 首次启动（配置文件尚不存在）：允许使用环境变量作为一次性初始化种子（Bootstrap-Once）；
@@ -671,6 +679,9 @@ func bindInfraEnv(v *viper.Viper) {
 	_ = v.BindEnv("server.baseURL", "SERVER_BASEURL")
 	_ = v.BindEnv("log.level", "LOG_LEVEL")
 	_ = v.BindEnv("log.format", "LOG_FORMAT")
+	_ = v.BindEnv("geoIP.enabled", "GEOIP_ENABLED")
+	_ = v.BindEnv("geoIP.ipv4Path", "GEOIP_IPV4_PATH")
+	_ = v.BindEnv("geoIP.ipv6Path", "GEOIP_IPV6_PATH")
 }
 
 // bindBootstrapDynamicEnv 仅在配置文件尚不存在时绑定动态业务层初始化环境变量。
@@ -943,6 +954,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("siteOps.batchTimeoutSeconds", DefaultSiteOpsBatchTimeoutSeconds)
 	v.SetDefault("siteOps.maxResponseBytes", DefaultSiteOpsMaxResponseBytes)
 	v.SetDefault("siteOps.groupArchiveIntervalSeconds", DefaultSiteOpsGroupArchiveIntervalSecond)
+
+	v.SetDefault("geoIP.enabled", true)
+	v.SetDefault("geoIP.ipv4Path", "./data/geoip/ip2region_v4.xdb")
+	v.SetDefault("geoIP.ipv6Path", "./data/geoip/ip2region_v6.xdb")
 
 	v.SetDefault("log.level", "info")
 	v.SetDefault("log.format", "text")

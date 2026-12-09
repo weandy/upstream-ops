@@ -1,3 +1,4 @@
+import { formatIPGeoText, resolveIPMeta } from "@/components/site-ops/ip-geo-display"
 import type {
   SiteOpsUsageAuditAnomalyBillingType,
   SiteOpsUsageAuditAnomalyConfigInput,
@@ -377,6 +378,12 @@ export function buildAnomalyEvidenceReport(detail: SiteOpsUsageAuditAnomalyDetai
     }
   }
 
+  const ipWithGeo = (ip?: string, ipRaw?: string): string => {
+    const base = ipRaw || ip || "—"
+    const geo = formatIPGeoText(resolveIPMeta(detail.ip_meta, ip, ipRaw))
+    return geo ? `${base}（${geo}）` : base
+  }
+
   if (detail.collision_windows.length > 0) {
     lines.push("", `【短时跨网段并发时段（展示前 ${Math.min(detail.collision_windows.length, 5)} 条）】`)
     for (const cw of detail.collision_windows.slice(0, 5)) {
@@ -387,7 +394,7 @@ export function buildAnomalyEvidenceReport(detail: SiteOpsUsageAuditAnomalyDetai
             ? `${cw.api_key_name} (#${cw.api_key_id})`
             : `Key #${cw.api_key_id}`
       const ipList = cw.ips
-        .map((entry) => `${entry.ip_raw || entry.ip}[${entry.subnet}](${entry.requests}次)`)
+        .map((entry) => `${ipWithGeo(entry.ip, entry.ip_raw)}[${entry.subnet}](${entry.requests}次)`)
         .join("、")
       lines.push(
         `- ${fmtTime(cw.start_at)} ~ ${fmtTime(cw.end_at)} | ${keyTag} | ${cw.subnet_count} 网段 / ${cw.ip_count} IP / ${cw.requests} 次：${ipList}`,
@@ -402,7 +409,7 @@ export function buildAnomalyEvidenceReport(detail: SiteOpsUsageAuditAnomalyDetai
         .map((u) => `${u.email || `U#${u.user_id}`}(U#${u.user_id}, ${u.requests}次)`)
         .join("、")
       lines.push(
-        `- IP ${sip.ip_raw || sip.ip}（本人 ${sip.user_requests} / 总计 ${sip.total_requests} 次）关联账号：${peers}`,
+        `- IP ${ipWithGeo(sip.ip, sip.ip_raw)}（本人 ${sip.user_requests} / 总计 ${sip.total_requests} 次）关联账号：${peers}`,
       )
     }
   }

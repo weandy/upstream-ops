@@ -21,6 +21,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/gateway"
 	"github.com/bejix/upstream-ops/backend/intelligence"
 	"github.com/bejix/upstream-ops/backend/intelligence/llmclient"
+	"github.com/bejix/upstream-ops/backend/ipgeo"
 	"github.com/bejix/upstream-ops/backend/logger"
 	"github.com/bejix/upstream-ops/backend/monitor"
 	"github.com/bejix/upstream-ops/backend/notify"
@@ -158,6 +159,19 @@ func main() {
 	embedSvc.UpdateRuntimeConfig(cfg.Embed.WithDefaults())
 	intelligenceSvc.SetOnPublicDataChanged(embedSvc.InvalidateSnapshots)
 
+	var ipLocator ipgeo.Locator = ipgeo.NopLocator{}
+	geoCfg := cfg.GeoIP
+	if geoSvc, err := ipgeo.New(ipgeo.Options{
+		Enabled:  geoCfg.Enabled,
+		IPv4Path: geoCfg.IPv4Path,
+		IPv6Path: geoCfg.IPv6Path,
+	}); err != nil {
+		log.Warn("init ipgeo service failed, continuing without ip attribution", "err", err)
+	} else {
+		ipLocator = geoSvc
+		defer func() { _ = geoSvc.Close() }()
+	}
+
 	siteOpsSvc, siteOpsStore := siteops.NewDefaultService(
 		db,
 		cipher,
@@ -168,6 +182,7 @@ func main() {
 		log,
 	)
 	siteOpsSvc.SetNotifier(dispatcher)
+	siteOpsSvc.SetIPLocator(ipLocator)
 	siteOpsSvc.SetUsageAuditRetention(cfg.Scheduler.Retention.SiteOpsUsageAuditDays)
 	if err := siteOpsSvc.Start(); err != nil {
 		log.Error("start siteops service failed", "err", err)
@@ -245,6 +260,7 @@ func main() {
 		Intelligence:  intelligenceSvc,
 		Embed:         embedSvc,
 		SiteOps:       siteOpsSvc,
+		IPGeo:         ipLocator,
 		Log:           log,
 		Frontend:      frontendFS,
 	})

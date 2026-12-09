@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/storage"
 )
 
 type siteOpsTestClient struct {
@@ -145,7 +146,11 @@ func TestPollerRejectsLateResponsesAfterReconciliation(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			rows, err := store.ListSnapshotsSince(ctx, inst.ID, clock.now().Add(-time.Hour), 0)
-			if err != nil || len(rows) != 1 || !rows[0].ObservedAt.Equal(clock.now()) {
+			wantRows := 1
+			if change == "key" {
+				wantRows = 0 // The new key failed authentication, so no overview was observed.
+			}
+			if err != nil || len(rows) != wantRows || (wantRows > 0 && !rows[0].ObservedAt.Equal(clock.now())) {
 				t.Fatalf("old response affected trend: %+v, %v", rows, err)
 			}
 			if change == "key" {
@@ -192,8 +197,11 @@ func TestPollerUnauthorizedPausesOnlyAdminAndCanRecover(t *testing.T) {
 		t.Fatalf("second 401 should pause: %+v", got)
 	}
 	clock.add(time.Minute)
-	if got := refreshTestSiteOps(t, ctx, svc, inst.ID); got.Status != StatusAuthError || !got.Snapshot.Reachable || adminCalls.Load() != 2 || healthCalls.Load() != 3 {
-		t.Fatalf("paused instance should probe health only: %+v, admin=%d health=%d", got, adminCalls.Load(), healthCalls.Load())
+	got := refreshTestSiteOps(t, ctx, svc, inst.ID)
+	overview, err := svc.GetOverview(ctx, inst.ID)
+	if err != nil || got.Status != StatusAuthError || got.Outcome != "failed" || got.RetryAt == nil || got.Snapshot != nil ||
+		overview.Instance.LastReachability != ReachabilityReachable || adminCalls.Load() != 2 || healthCalls.Load() != 3 {
+		t.Fatalf("paused instance should probe health only: %+v, admin=%d health=%d err=%v", got, adminCalls.Load(), healthCalls.Load(), err)
 	}
 	authorized.Store(true)
 	clock.add(14 * time.Minute)
@@ -226,23 +234,40 @@ func TestPollerForbiddenIsEndpointLocal(t *testing.T) {
 }
 
 func TestPollerNotModifiedPreservesObservedAt(t *testing.T) {
-	var calls atomic.Int32
+	var calls, concCalls atomic.Int32
 	observed := testSiteOpsStartTime
-	verified := observed.Add(time.Minute)
+	verified := observed.Add(l2RefreshPeriod)
 	client := &siteOpsTestClient{overview: func(context.Context, TargetEndpoint) (*SanitizedOpsOverview, UpstreamFetchMeta, error) {
 		if calls.Add(1) == 1 {
 			return &SanitizedOpsOverview{HealthScore: ptr(96)}, UpstreamFetchMeta{HTTPStatus: 200, ObservedAt: observed, VerifiedAt: observed}, nil
 		}
 		return nil, UpstreamFetchMeta{HTTPStatus: 304, NotModified: true, ObservedAt: observed, VerifiedAt: verified}, nil
+	}, concurrency: func(context.Context, TargetEndpoint) (*SanitizedConcurrencyPayload, UpstreamFetchMeta, error) {
+		used := int64(concCalls.Add(1))
+		return &SanitizedConcurrencyPayload{Enabled: ptr(true),
+			Accounts: map[int64]SanitizedAccountConcurrency{101: {Platform: "openai", CurrentInUse: used, MaxCapacity: 5}},
+			Groups:   map[int64]SanitizedGroupConcurrency{10: {CurrentInUse: used, MaxCapacity: 5}},
+		}, UpstreamFetchMeta{HTTPStatus: 200}, nil
 	}}
-	svc, _, clock := newTestSiteOpsService(t, client, nil)
+	slow := &pollerSlowTestClient{siteOpsTestClient: client}
+	svc, store, clock := newTestSiteOpsService(t, slow, nil)
 	ctx := context.Background()
 	inst := addTestSiteOpsInstance(t, svc, ctx)
-	refreshTestSiteOps(t, ctx, svc, inst.ID)
-	clock.add(time.Minute)
+	if first := refreshTestSiteOps(t, ctx, svc, inst.ID); first.Outcome != "updated" {
+		t.Fatalf("first refresh = %+v", first)
+	}
+	clock.add(l2RefreshPeriod)
 	got := refreshTestSiteOps(t, ctx, svc, inst.ID)
-	if got.Snapshot == nil || !got.Snapshot.ObservedAt.Equal(observed) || !got.Snapshot.VerifiedAt.Equal(verified) || *got.Snapshot.HealthScore != 96 {
+	if got.Outcome != "verified_unchanged" || got.Snapshot == nil || !got.Snapshot.ObservedAt.Equal(observed) || !got.Snapshot.VerifiedAt.Equal(verified) || *got.Snapshot.HealthScore != 96 {
 		t.Fatalf("304 changed the sample: %+v", got.Snapshot)
+	}
+	groups, err := store.GetLatestGroupSnapshots(ctx, inst.ID)
+	if err != nil || len(groups) != 1 || !groups[0].ObservedAt.Equal(verified) || val(groups[0].ConcUsed) != 2 {
+		t.Fatalf("304 did not archive fresh group data: %+v %v", groups, err)
+	}
+	accounts, ok := svc.poller.LatestAccountsStatus(inst.ID)
+	if !ok || !accounts.ObservedAt.Equal(verified) || concCalls.Load() != 2 || slow.availabilityCalls.Load() != 2 || slow.slowCalls.Load() != 2 {
+		t.Fatalf("304 skipped an independent domain: %+v, concurrency=%d, availability=%d, slow=%d", accounts, concCalls.Load(), slow.availabilityCalls.Load(), slow.slowCalls.Load())
 	}
 	trends, err := svc.GetTrends(ctx, inst.ID, "1h")
 	if err != nil || len(trends.Points) != 1 || !trends.Points[0].ObservedAt.Equal(observed) {
@@ -278,29 +303,26 @@ func TestPollerRateLimitUsesRetryAfterAndExponentialBackoff(t *testing.T) {
 	svc, store, clock := newTestSiteOpsService(t, client, nil)
 	ctx := context.Background()
 	inst := addTestSiteOpsInstance(t, svc, ctx)
-	checkBackoff := func(duration time.Duration) {
+	checkBackoff := func(result *RefreshResult, duration time.Duration) {
 		t.Helper()
 		current, err := store.GetInstance(ctx, inst.ID)
-		if err != nil || current.BackoffUntil == nil || !current.BackoffUntil.Equal(clock.now().Add(duration)) {
+		if err != nil || result.Outcome != "backoff" || result.RetryAt == nil || !result.RetryAt.Equal(clock.now().Add(duration)) ||
+			current.BackoffUntil == nil || !current.BackoffUntil.Equal(clock.now().Add(duration)) {
 			t.Fatalf("backoff should be %s: %+v %v", duration, current, err)
 		}
 	}
-	refreshTestSiteOps(t, ctx, svc, inst.ID)
-	checkBackoff(10 * time.Second)
+	checkBackoff(refreshTestSiteOps(t, ctx, svc, inst.ID), 10*time.Second)
 	clock.add(5 * time.Second)
 	refreshTestSiteOps(t, ctx, svc, inst.ID)
 	if calls.Load() != 1 {
 		t.Fatalf("retried during server backoff: %d", calls.Load())
 	}
 	clock.add(5 * time.Second)
-	refreshTestSiteOps(t, ctx, svc, inst.ID)
-	checkBackoff(30 * time.Second)
+	checkBackoff(refreshTestSiteOps(t, ctx, svc, inst.ID), 30*time.Second)
 	clock.add(30 * time.Second)
-	refreshTestSiteOps(t, ctx, svc, inst.ID)
-	checkBackoff(time.Minute)
+	checkBackoff(refreshTestSiteOps(t, ctx, svc, inst.ID), time.Minute)
 	clock.add(time.Minute)
-	refreshTestSiteOps(t, ctx, svc, inst.ID)
-	checkBackoff(120 * time.Second)
+	checkBackoff(refreshTestSiteOps(t, ctx, svc, inst.ID), 120*time.Second)
 }
 
 func waitSiteOpsSignal(t *testing.T, ctx context.Context, ch <-chan struct{}) {
@@ -309,5 +331,112 @@ func waitSiteOpsSignal(t *testing.T, ctx context.Context, ch <-chan struct{}) {
 	case <-ch:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+}
+
+type pollerSlowTestClient struct {
+	*siteOpsTestClient
+	slowCalls, availabilityCalls atomic.Int32
+}
+
+func (c *pollerSlowTestClient) FetchAccountAvailability(ctx context.Context, target TargetEndpoint) (*SanitizedAvailabilityPayload, UpstreamFetchMeta, error) {
+	c.availabilityCalls.Add(1)
+	return c.siteOpsTestClient.FetchAccountAvailability(ctx, target)
+}
+
+func (c *pollerSlowTestClient) FetchAuthCacheHealth(context.Context, TargetEndpoint) (*SanitizedAuthCacheHealth, UpstreamFetchMeta, error) {
+	c.slowCalls.Add(1)
+	return &SanitizedAuthCacheHealth{}, UpstreamFetchMeta{HTTPStatus: 200}, nil
+}
+
+func (*pollerSlowTestClient) FetchIngressRejectHealth(context.Context, TargetEndpoint) (*SanitizedIngressRejectHealth, UpstreamFetchMeta, error) {
+	return &SanitizedIngressRejectHealth{}, UpstreamFetchMeta{HTTPStatus: 200}, nil
+}
+
+func (*pollerSlowTestClient) FetchOpsAlertEvents(context.Context, TargetEndpoint) ([]SanitizedOpsAlertEvent, UpstreamFetchMeta, error) {
+	return nil, UpstreamFetchMeta{HTTPStatus: 200}, nil
+}
+
+func (*pollerSlowTestClient) FetchAccountsDirectory(context.Context, TargetEndpoint) ([]SanitizedAccountSummary, UpstreamFetchMeta, error) {
+	return []SanitizedAccountSummary{{AccountID: 101, Name: "portal-account"}}, UpstreamFetchMeta{HTTPStatus: 200}, nil
+}
+
+func TestPollerFailedOverviewKeepsLastObservation(t *testing.T) {
+	var offline, overviewBroken atomic.Bool
+	client := &siteOpsTestClient{
+		health: func(context.Context, TargetEndpoint) (*HealthProbeResult, error) {
+			if offline.Load() {
+				return &HealthProbeResult{}, errUpstreamRequest
+			}
+			return &HealthProbeResult{Reachable: true}, nil
+		},
+		overview: func(context.Context, TargetEndpoint) (*SanitizedOpsOverview, UpstreamFetchMeta, error) {
+			if overviewBroken.Load() {
+				return nil, UpstreamFetchMeta{HTTPStatus: 500}, errUpstreamStatus
+			}
+			return &SanitizedOpsOverview{HealthScore: ptr(96)}, UpstreamFetchMeta{HTTPStatus: 200}, nil
+		},
+	}
+	svc, _, clock := newTestSiteOpsService(t, client, nil)
+	ctx := context.Background()
+	inst := addTestSiteOpsInstance(t, svc, ctx)
+	first := refreshTestSiteOps(t, ctx, svc, inst.ID)
+	for _, tc := range []struct {
+		offline bool
+		want    string
+	}{{true, "failed"}, {false, "partial"}} {
+		offline.Store(tc.offline)
+		overviewBroken.Store(true)
+		clock.add(time.Minute)
+		got := refreshTestSiteOps(t, ctx, svc, inst.ID)
+		if got.Outcome != tc.want || got.RetryAt != nil || got.Snapshot == nil ||
+			!got.Snapshot.ObservedAt.Equal(first.Snapshot.ObservedAt) || !got.Snapshot.VerifiedAt.Equal(first.Snapshot.VerifiedAt) {
+			t.Fatalf("refresh changed an unobserved overview: %+v", got)
+		}
+	}
+	trends, err := svc.GetTrends(ctx, inst.ID, "1h")
+	if err != nil || len(trends.Points) != 1 {
+		t.Fatalf("failed overview added trend points: %+v %v", trends, err)
+	}
+}
+
+func TestPollerAccountsDirectoryWriteChecksEpochs(t *testing.T) {
+	p := NewPoller(PollerDeps{})
+	inst := storage.SiteOpsInstance{ID: 1, Generation: 2, CredGen: 2}
+	p.ReconcileInstance(inst)
+	before := []SanitizedAccountSummary{{AccountID: 1}}
+	if !p.cacheAccountsDirectory(inst, before) {
+		t.Fatal("current directory was rejected")
+	}
+	for _, change := range []storage.SiteOpsInstance{
+		{ID: 1, Generation: 1, CredGen: 2}, {ID: 1, Generation: 2, CredGen: 1},
+	} {
+		if p.cacheAccountsDirectory(change, []SanitizedAccountSummary{{AccountID: 2}}) {
+			t.Fatalf("old view accepted: %+v", change)
+		}
+	}
+	if got := p.LatestAccountsDirectory(1); len(got) != 1 || got[0].AccountID != 1 {
+		t.Fatal(got)
+	}
+}
+
+func TestPollerEvaluatesAlertsOnOverviewNotModified(t *testing.T) {
+	var reads atomic.Int32
+	observed := testSiteOpsStartTime
+	client := &siteOpsTestClient{overview: func(context.Context, TargetEndpoint) (*SanitizedOpsOverview, UpstreamFetchMeta, error) {
+		if reads.Add(1) == 1 {
+			return &SanitizedOpsOverview{DBOK: ptr(false), RedisOK: ptr(true)}, UpstreamFetchMeta{HTTPStatus: 200, ObservedAt: observed}, nil
+		}
+		return nil, UpstreamFetchMeta{HTTPStatus: 304, ObservedAt: observed}, nil
+	}}
+	svc, _, clock := newTestSiteOpsService(t, client, nil)
+	ctx := context.Background()
+	inst := addTestSiteOpsInstance(t, svc, ctx)
+	refreshTestSiteOps(t, ctx, svc, inst.ID)
+	clock.add(time.Minute)
+	refreshTestSiteOps(t, ctx, svc, inst.ID)
+	events, err := svc.deps.EventStore.ListActiveEvents(ctx, inst.ID)
+	if err != nil || len(events) != 1 || events[0].RuleKey != RuleInfraDown {
+		t.Fatalf("304 skipped alert evaluation: %+v %v", events, err)
 	}
 }

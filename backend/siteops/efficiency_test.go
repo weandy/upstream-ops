@@ -1,6 +1,7 @@
 package siteops
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"strings"
@@ -213,5 +214,68 @@ func TestEfficiencyNormalAndEdgeCases(t *testing.T) {
 	a4 := byID[4]
 	if a4.StatsSource != "unavailable" || a4.MonetizationRatio != nil || a4.OutputPerConcurrencyUSD != nil {
 		t.Fatalf("no-stats account mismatch: %+v", a4)
+	}
+}
+
+type blockedEfficiencyClient struct {
+	siteOpsTestClient
+	P1BClient
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *blockedEfficiencyClient) FetchAccountStats(context.Context, TargetEndpoint, int64, int) (*SanitizedAccountStats, UpstreamFetchMeta, error) {
+	c.started <- struct{}{}
+	<-c.release
+	return &SanitizedAccountStats{}, UpstreamFetchMeta{HTTPStatus: 200}, nil
+}
+
+type efficiencyWaitContext struct {
+	context.Context
+	calls   int
+	blocked chan struct{}
+}
+
+func (c *efficiencyWaitContext) Done() <-chan struct{} {
+	c.calls++
+	if c.calls == accountStatsFetchConcLimit+1 {
+		close(c.blocked)
+	}
+	return c.Context.Done()
+}
+
+func TestEfficiencyCancellationWhileWaitingForSemaphore(t *testing.T) {
+	fixture := &blockedEfficiencyClient{started: make(chan struct{}, accountStatsFetchConcLimit+1), release: make(chan struct{})}
+	svc, store, _ := newTestSiteOpsService(t, fixture, nil)
+	deadline, finish := context.WithTimeout(context.Background(), 3*time.Second)
+	defer finish()
+	inst := addTestSiteOpsInstance(t, svc, deadline)
+	stored, err := store.GetInstance(deadline, inst.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts := make([]SanitizedAccountSummary, accountStatsFetchConcLimit+1)
+	for i := range accounts {
+		accounts[i].AccountID = int64(i + 1)
+	}
+	work, cancel := context.WithCancel(deadline)
+	defer cancel()
+	ctx := &efficiencyWaitContext{Context: work, blocked: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		svc.fetchAccountStatsBounded(ctx, *stored, accounts)
+		close(done)
+	}()
+	for range accountStatsFetchConcLimit {
+		waitSiteOpsSignal(t, deadline, fixture.started)
+	}
+	waitSiteOpsSignal(t, deadline, ctx.blocked)
+	cancel()
+	// Keep the original requests running while the blocked acquisition sees cancellation.
+	time.Sleep(25 * time.Millisecond)
+	close(fixture.release)
+	waitSiteOpsSignal(t, deadline, done)
+	if len(fixture.started) != 0 {
+		t.Fatal("started an account request without acquiring the semaphore")
 	}
 }

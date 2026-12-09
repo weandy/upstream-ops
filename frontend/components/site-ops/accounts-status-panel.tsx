@@ -18,6 +18,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { formatBeijingTime } from "@/lib/format"
 import type {
   SiteOpsAccountStatusItem,
   SiteOpsAccountsStatusResponse,
@@ -39,24 +40,7 @@ const trustBannerMessages: Partial<Record<SiteOpsFieldQualityState, string>> = {
   stale: "当前账号状态采样已过期，展示结果仅供参考。",
   unauthorized: "当前凭据无权读取账号状态，请检查站点 Admin API Key 权限。",
   disabled: "目标站点未开启账号状态监测。",
-  unavailable: "暂无可信的账号状态采样，请刷新或核查站点可达性。",
-}
-
-function formatUTC8DateTime(iso?: string | null): string {
-  if (!iso) return "—"
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return "—"
-  const parts = new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(d)
-  const map = new Map(parts.map((part) => [part.type, part.value]))
-  return `${map.get("year")}-${map.get("month")}-${map.get("day")} ${map.get("hour")}:${map.get("minute")}`
+  unavailable: "暂无可信的账号状态采样，请采集快照或核查站点可达性。",
 }
 
 function classifyAccount(item: SiteOpsAccountStatusItem): Exclude<StatusFilter, "all"> {
@@ -235,20 +219,14 @@ export function AccountsStatusPanel({
             <h2 className="text-sm font-semibold tracking-tight">上游账号健康分布</h2>
             <FieldQualityBadge quality={trustState} />
             {items.length > 0 && isTrusted && (
-              <Badge variant="outline" className="border-emerald-500/35 bg-emerald-500/10 text-[11px] font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
+              <Badge variant="outline" className="border-emerald-500/35 bg-emerald-500/10 text-xs font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
                 健康率 {healthyPct}%
               </Badge>
             )}
-            <span className="text-xs text-muted-foreground tabular-nums">
-              观测 {formatUTC8DateTime(data.observed_at)}
-            </span>
           </div>
-          {onRefresh && (
-            <Button size="sm" variant="outline" className="h-8 gap-1.5 text-xs" onClick={onRefresh} disabled={loading}>
-              <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
-              刷新
-            </Button>
-          )}
+          <span className="text-xs text-muted-foreground tabular-nums">
+            观测 {formatBeijingTime(data.observed_at)}
+          </span>
         </div>
 
         <div className="space-y-3 p-4">
@@ -374,12 +352,12 @@ export function AccountsStatusPanel({
         <Table>
           <TableHeader>
             <TableRow className="bg-muted/30">
-              <TableHead className="text-[11px]">账号</TableHead>
-              <TableHead className="text-[11px]">当前状态</TableHead>
-              <TableHead className="text-[11px]">调度与到期</TableHead>
-              <TableHead className="text-[11px]">限流与解除时间</TableHead>
-              <TableHead className="text-right text-[11px]">并发</TableHead>
-              <TableHead className="text-[11px]">异常原因</TableHead>
+              <TableHead className="text-xs">账号</TableHead>
+              <TableHead className="text-xs">当前状态</TableHead>
+              <TableHead className="text-xs">调度与到期</TableHead>
+              <TableHead className="text-xs">限流与解除时间</TableHead>
+              <TableHead className="text-right text-xs">并发</TableHead>
+              <TableHead className="text-xs">异常原因</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -393,30 +371,30 @@ export function AccountsStatusPanel({
               filteredItems.map((item) => {
                 const deadlines: string[] = []
                 if (item.rate_limit_reset_at) {
-                  deadlines.push(`限流至 ${formatUTC8DateTime(item.rate_limit_reset_at)}`)
+                  deadlines.push(`限流至 ${formatBeijingTime(item.rate_limit_reset_at, { withSeconds: false })}`)
                 }
                 if (item.overload_until) {
-                  deadlines.push(`过载至 ${formatUTC8DateTime(item.overload_until)}`)
+                  deadlines.push(`过载至 ${formatBeijingTime(item.overload_until, { withSeconds: false })}`)
                 }
                 if (item.temp_unschedulable_until) {
-                  deadlines.push(`暂停至 ${formatUTC8DateTime(item.temp_unschedulable_until)}`)
+                  deadlines.push(`暂停至 ${formatBeijingTime(item.temp_unschedulable_until, { withSeconds: false })}`)
                 }
 
                 return (
                   <TableRow key={item.account_id} className="hover:bg-muted/35">
                     <TableCell>
                       <div className="flex flex-col gap-0.5">
-                        <span className="max-w-48 truncate text-xs font-medium" title={item.name}>
+                        <span className="max-w-48 truncate text-[13px] font-medium" title={item.name}>
                           {item.name || `账号 #${item.account_id}`}
                         </span>
-                        <span className="font-mono text-[11px] text-muted-foreground">
+                        <span className="font-mono text-xs text-muted-foreground">
                           #{item.account_id} · {item.platform || "—"}
                           {item.type ? ` · ${item.type}` : ""}
                         </span>
                       </div>
                     </TableCell>
                     <TableCell>{renderStatusBadge(item, trustState)}</TableCell>
-                    <TableCell className="text-xs">
+                    <TableCell className="text-[13px]">
                       <div className="flex flex-col gap-0.5">
                         <span>
                           {item.schedulable === true
@@ -426,8 +404,8 @@ export function AccountsStatusPanel({
                               : "—"}
                         </span>
                         {item.expires_at && (
-                          <span className="text-[11px] text-muted-foreground tabular-nums">
-                            到期 {formatUTC8DateTime(item.expires_at)}
+                          <span className="text-xs text-muted-foreground tabular-nums">
+                            到期 {formatBeijingTime(item.expires_at, { withSeconds: false })}
                           </span>
                         )}
                       </div>
@@ -435,7 +413,7 @@ export function AccountsStatusPanel({
                     <TableCell className="text-xs text-muted-foreground tabular-nums">
                       {deadlines.length ? deadlines.join(" · ") : "—"}
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-[13px] tabular-nums">
                       {isTrusted && (item.conc_used != null || item.conc_max != null) ? (
                         <>
                           {item.conc_used ?? "—"} / {item.conc_max ?? "—"}

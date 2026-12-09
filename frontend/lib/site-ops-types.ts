@@ -3,6 +3,9 @@
  * 与 backend/siteops/types.go 一一对应；所有缺失/未授权/未证实字段均可能为 null/undefined，绝不伪造为 0。
  */
 
+import type { IPLocation, IPLocationKind } from "@/lib/api-types"
+export type { IPLocation, IPLocationKind }
+
 export type SiteOpsReachabilityState = "reachable" | "unreachable" | "unknown"
 
 export type SiteOpsInstanceStatus =
@@ -138,6 +141,7 @@ export interface SiteOpsInstanceSummaryItem {
   id: number
   name: string
   slug: string
+  sort_order?: number
   enabled: boolean
   last_reachability: SiteOpsReachabilityState
   last_status: SiteOpsInstanceStatus
@@ -150,6 +154,8 @@ export interface SiteOpsInstanceSummaryItem {
   accounts_total?: number | null
   accounts_ops_available?: number | null
   accounts_error?: number | null
+  active_alert_count?: number
+  backoff_until?: string | null
   last_version: string
   last_observed_at?: string | null
   last_verified_at?: string | null
@@ -164,6 +170,8 @@ export interface SiteOpsSummaryResponse {
   online_count: number
   degraded_count: number
   offline_count: number
+  disabled_count?: number
+  pending_count?: number
   instances: SiteOpsInstanceSummaryItem[]
 }
 
@@ -295,11 +303,20 @@ export interface SiteOpsGroupsResponse {
   groups: SiteOpsGroupCapacityItem[]
 }
 
+export type SiteOpsRefreshOutcome =
+  | "updated"
+  | "verified_unchanged"
+  | "partial"
+  | "backoff"
+  | "failed"
+
 export interface SiteOpsRefreshResult {
   instance_id: number
   snapshot?: SiteOpsSnapshotView | null
   status: SiteOpsInstanceStatus
   message?: string
+  outcome?: SiteOpsRefreshOutcome
+  retry_at?: string | null
 }
 
 // ---------- Wave 2 (P1-A: M6 零广播告警 + 运维日报 + 异常号面板) ----------
@@ -1040,18 +1057,23 @@ export interface SiteOpsUsageAuditPage<T> {
   page_size: number
   total: number
   total_pages: number
+  ip_meta?: Record<string, IPLocation>
 }
 
 export type SiteOpsUsageAuditDimension = "ip" | "ua" | "client" | "user" | "clues"
+export type SiteOpsUsageAuditQueryScope = "full" | "detail"
 
 export interface SiteOpsUsageAuditFilters {
   user_ids?: SiteOpsUsageAuditIDInput[]
   api_key_id?: SiteOpsUsageAuditIDInput | null
   group_id?: SiteOpsUsageAuditIDInput | null
   model?: string
+  upstream_model?: string
+  inbound_endpoint?: string
   billing_type?: 0 | 1 | null
   ip?: string
   ip_raw_exact?: string | null
+  ip_ambiguous?: boolean | null
   ua?: string | null
   ua_exact?: string | null
   client_family?: SiteOpsUsageAuditClientFamily
@@ -1124,6 +1146,7 @@ export interface SiteOpsUsageAuditQueryRequest extends SiteOpsUsageAuditEpoch, S
   window: SiteOpsUsageAuditWindow
   filters?: SiteOpsUsageAuditFilters
   snapshot?: string
+  scope?: SiteOpsUsageAuditQueryScope
 }
 
 export interface SiteOpsUsageAuditBreakdownRequest extends SiteOpsUsageAuditEpoch, SiteOpsUsageAuditPagination {
@@ -1149,6 +1172,7 @@ export interface SiteOpsUsageAuditItem {
   upstream_model: string
   inbound_endpoint: string
   billing_type: number
+  ip?: string
   ip_raw: string
   ip_ambiguous: boolean
   ip_family: 0 | 4 | 6
@@ -1217,6 +1241,7 @@ export interface SiteOpsUsageAuditQueryResponse
   client_buckets: SiteOpsUsageAuditPage<SiteOpsUsageAuditClientBucket>
   user_buckets: SiteOpsUsageAuditPage<SiteOpsUsageAuditUserBucket>
   clues: SiteOpsUsageAuditPage<SiteOpsUsageAuditClue>
+  ip_meta?: Record<string, IPLocation>
 }
 
 export type SiteOpsUsageAuditAnomalyPreset = "relaxed" | "standard" | "strict"
@@ -1420,6 +1445,7 @@ export interface SiteOpsUsageAuditAnomalyDetailResult
   top_ips: SiteOpsUsageAuditIPBucket[]
   top_uas: SiteOpsUsageAuditUABucket[]
   evidence_samples: SiteOpsUsageAuditItem[]
+  ip_meta?: Record<string, IPLocation>
 }
 
 // ---------- 风控中心（/api/v1/admin/risk-control/*） ----------

@@ -555,6 +555,7 @@ type MailStore interface {
 
 type MailSettingsStore interface {
 	GetMailOverview(ctx context.Context, scope storage.MailScopeKey) (storage.MailOverviewRows, error)
+	ListConfiguredMailSMTP(ctx context.Context, excludeID uint) ([]storage.MailSMTPSource, error)
 	// Return the winning row on concurrent creation. Never replace an existing seed.
 	EnsureMailScope(ctx context.Context, scope storage.MailScopeKey, seedCipher string) (storage.SiteOpsMailScope, error)
 	GetMailSMTP(ctx context.Context, scope storage.MailScopeKey) (storage.SiteOpsMailSMTP, error)

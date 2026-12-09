@@ -146,6 +146,28 @@ func (s *SiteOpsStore) EnsureMailScope(ctx context.Context, k MailScopeKey, seed
 	return
 }
 
+func (s *SiteOpsStore) ListConfiguredMailSMTP(ctx context.Context, excludeID uint) ([]MailSMTPSource, error) {
+	var rows []MailSMTPSource
+	smtp := (SiteOpsMailSMTP{}).TableName()
+	instances := (SiteOpsInstance{}).TableName()
+	err := s.db.WithContext(ctx).Table(smtp+" AS smtp").
+		Select("smtp.instance_id, smtp.target_binding, smtp.revision, inst.name, inst.base_url, inst.generation, inst.cred_gen").
+		Joins("JOIN "+instances+" AS inst ON inst.id = smtp.instance_id").
+		Where("inst.enabled = ? AND inst.id <> ? AND smtp.revision > ?", true, excludeID, 0).
+		Order("inst.sort_order ASC, inst.id ASC").Scan(&rows).Error
+	return rows, mailError(err)
+}
+
+type MailSMTPSource struct {
+	InstanceID    uint
+	TargetBinding string
+	Revision      int64
+	Name          string
+	BaseURL       string
+	Generation    int64
+	CredGen       int64
+}
+
 func (s *SiteOpsStore) GetMailSMTP(ctx context.Context, k MailScopeKey) (row SiteOpsMailSMTP, err error) {
 	err = s.mailScopeTx(ctx, k, func(tx *gorm.DB) error { return mailOne(mailScopeRows(tx, k), &row) })
 	return

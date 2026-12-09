@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/auth"
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/ipgeo"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/bejix/upstream-ops/backend/siteops"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -313,5 +315,41 @@ func TestSiteOpsUsageAuditInitialSyncRunsInBackground(t *testing.T) {
 		if !strings.Contains(res.Body.String(), want) {
 			t.Fatal(res.Body.String())
 		}
+	}
+}
+
+type gatewayUsageTestLocator struct {
+	ipgeo.NopLocator
+	calls int
+}
+
+func (l *gatewayUsageTestLocator) LookupAddr(addr netip.Addr) (ipgeo.Location, bool) {
+	l.calls++
+	return ipgeo.Location{Label: addr.String()}, true
+}
+
+func TestGatewayUsageIPMetaIsFlatAndDeduplicated(t *testing.T) {
+	_, _, db := setupUsageAuditHTTP(t, config.SiteOpsConfig{})
+	repo := storage.NewGatewayUsageLogs(db)
+	for _, address := range []string{"192.0.2.7", "::ffff:192.0.2.7", "192.0.2.7, 192.0.2.8", ""} {
+		if err := repo.Create(&storage.GatewayUsageLog{IPAddress: address}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	locator := &gatewayUsageTestLocator{}
+	router := gin.New()
+	router.GET("/api/gateway/usage", func(c *gin.Context) {
+		listGatewayUsage(c, &Deps{GatewayUsage: repo, IPGeo: locator})
+	})
+	res := httptest.NewRecorder()
+	router.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/gateway/usage", nil))
+	var body struct {
+		storage.GatewayUsagePage
+		IPMeta map[string]ipgeo.Location `json:"ip_meta"`
+	}
+	err := json.Unmarshal(res.Body.Bytes(), &body)
+	if res.Code != http.StatusOK || err != nil || body.Total != 4 || len(body.Items) != 4 || len(body.IPMeta) != 1 ||
+		body.IPMeta["192.0.2.7"].Label != "192.0.2.7" || locator.calls != 1 {
+		t.Fatalf("unexpected gateway page: %+v lookups=%d status=%d err=%v", body, locator.calls, res.Code, err)
 	}
 }

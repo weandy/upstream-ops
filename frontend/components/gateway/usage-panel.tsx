@@ -690,6 +690,7 @@ export function UsagePanel({
         <div className={cn(usageLoading && "opacity-60 pointer-events-none")}>
           <GatewayUsageTable
             items={usage?.items ?? []}
+            ipMeta={usage?.ip_meta}
             onCleaned={() => {
               setUsagePage(1)
               refreshUsage(1)

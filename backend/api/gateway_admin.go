@@ -5,11 +5,13 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/gateway"
+	"github.com/bejix/upstream-ops/backend/ipgeo"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 )
@@ -553,7 +555,31 @@ func listGatewayUsage(c *gin.Context, d *Deps) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, page)
+	out := struct {
+		*storage.GatewayUsagePage
+		IPMeta map[string]ipgeo.Location `json:"ip_meta,omitempty"`
+	}{GatewayUsagePage: page}
+	if d.IPGeo != nil {
+		seen := make(map[netip.Addr]struct{})
+		for _, item := range page.Items {
+			addr, err := netip.ParseAddr(strings.TrimSpace(item.IPAddress))
+			if err != nil || addr.Zone() != "" {
+				continue
+			}
+			addr = addr.Unmap()
+			if _, ok := seen[addr]; ok {
+				continue
+			}
+			seen[addr] = struct{}{}
+			if loc, ok := d.IPGeo.LookupAddr(addr); ok {
+				if out.IPMeta == nil {
+					out.IPMeta = make(map[string]ipgeo.Location)
+				}
+				out.IPMeta[addr.String()] = loc
+			}
+		}
+	}
+	c.JSON(http.StatusOK, out)
 }
 
 func statsGatewayUsage(c *gin.Context, d *Deps) {

@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useSearchParams } from "react-router-dom"
 import {
   Activity,
   AlertTriangle,
   Bell,
-  CheckCircle2,
   Coins,
   Loader2,
   Mail,
@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   Users,
 } from "lucide-react"
+import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -37,6 +38,7 @@ import { OverviewPanel } from "@/components/site-ops/overview-panel"
 import { PoolForecastPanel } from "@/components/site-ops/pool-forecast-panel"
 import { RiskControlPanel } from "@/components/site-ops/risk-control-panel"
 import { TrendsPanel } from "@/components/site-ops/trends-panel"
+import { formatBeijingTime } from "@/lib/format"
 import { useRefreshTick } from "@/lib/refresh-context"
 import { countAbnormalAccounts, type UsageAuditDraft } from "@/lib/site-ops-analytics"
 import {
@@ -66,6 +68,7 @@ import type {
   SiteOpsOverviewResponse,
   SiteOpsPoolForecastResponse,
   SiteOpsProbeReport,
+  SiteOpsRefreshResult,
   SiteOpsSummaryResponse,
   SiteOpsTrendRange,
   SiteOpsTrendsResponse,
@@ -109,14 +112,76 @@ interface EventsSectionState {
 
 type Action = "refresh" | "probe"
 type DetailSection =
-  | "overview"
-  | "forecast"
-  | "accounts"
-  | "events"
-  | "risk-control"
   | "analytics"
   | "usage-audit"
+  | "risk-control"
   | "mail"
+  | "overview"
+  | "accounts"
+  | "forecast"
+  | "events"
+
+const VALID_SECTIONS = new Set<DetailSection>([
+  "analytics",
+  "usage-audit",
+  "risk-control",
+  "mail",
+  "overview",
+  "accounts",
+  "forecast",
+  "events",
+])
+
+function parseSectionParam(raw: string | null): DetailSection {
+  if (raw && VALID_SECTIONS.has(raw as DetailSection)) {
+    return raw as DetailSection
+  }
+  return "analytics"
+}
+
+function resolveSiteIdFromParam(
+  instances: SiteOpsInstanceView[],
+  siteParam: string | null,
+): number | null {
+  if (!siteParam) return null
+  const trimmed = siteParam.trim()
+  if (!trimmed) return null
+  const byId = instances.find((item) => String(item.id) === trimmed)
+  if (byId) return byId.id
+  const bySlug = instances.find((item) => item.slug && item.slug === trimmed)
+  return bySlug ? bySlug.id : null
+}
+
+function notifyRefreshOutcome(result: SiteOpsRefreshResult) {
+  const message = result.message?.trim()
+  switch (result.outcome) {
+    case "updated":
+      toast.success(message || "站点快照已更新")
+      return
+    case "verified_unchanged":
+      toast.info(message || "快照已验证，数据无变更")
+      return
+    case "partial":
+      toast.warning(message || "部分数据采集成功，可通过能力诊断查看受限接口")
+      return
+    case "backoff": {
+      const retryText = result.retry_at
+        ? `上游限流退避中，预计 ${formatBeijingTime(result.retry_at)} 后重试`
+        : message || "上游限流退避中，请稍后再试"
+      toast.warning(retryText)
+      return
+    }
+    case "failed":
+      toast.error(message || "站点快照采集失败，请检查连通性与凭据")
+      return
+    default:
+      if (result.snapshot) {
+        toast.success(message || "站点快照已更新")
+      } else {
+        toast.warning(message || "采集未返回新样本")
+      }
+  }
+}
 
 function ReadState({ error, loading, empty }: { error?: string; loading: boolean; empty: string }) {
   if (error) {
@@ -153,20 +218,24 @@ function ReadState({ error, loading, empty }: { error?: string; loading: boolean
 
 export default function SiteOpsPage() {
   const tick = useRefreshTick()
+  const [searchParams, setSearchParams] = useSearchParams()
   const { confirm, dialog: confirmDialog } = useConfirm()
   const [reload, setReload] = useState(0)
   const [blocked, setBlocked] = useState(false)
   const [catalog, setCatalog] = useState<{ summary: SiteOpsSummaryResponse; instances: SiteOpsInstanceView[] } | null>(null)
   const [catalogError, setCatalogError] = useState("")
   const [selectedId, setSelectedId] = useState<number | null>(null)
-  const [activeSection, setActiveSection] = useState<DetailSection>("analytics")
+  const [activeSection, setActiveSection] = useState<DetailSection>(() =>
+    parseSectionParam(searchParams.get("tab")),
+  )
   const [mailDraft, setMailDraft] = useState<SiteOpsMailDraft | null>(null)
   const [usageAuditDraft, setUsageAuditDraft] = useState<UsageAuditDraft | null>(null)
   const [mailBadge, setMailBadge] = useState<{ scope: string; id: number } | null>(null)
   const dirtyMail = useRef(false)
   const editingScope = useRef<SiteOpsInstanceView | null>(null)
+  const initialSiteParam = useRef(searchParams.get("site"))
   const onMailDirty = useCallback((dirty: boolean) => { dirtyMail.current = dirty }, [])
-  const consumeMailDraft = useCallback((nonce: string) => setMailDraft(current => clearMailDraft(current, nonce)), [])
+  const consumeMailDraft = useCallback((nonce: string) => setMailDraft((current) => clearMailDraft(current, nonce)), [])
   const consumeUsageAuditDraft = useCallback((nonce: string) => {
     setUsageAuditDraft((current) => (current?.nonce === nonce ? null : current))
   }, [])
@@ -197,7 +266,14 @@ export default function SiteOpsPage() {
   const accountsRequest = useRef(0)
   const eventsRequest = useRef(0)
 
-  const selected = catalog?.instances.find((instance) => instance.id === selectedId) ?? catalog?.instances[0]
+  const selected = useMemo(
+    () => catalog?.instances.find((instance) => instance.id === selectedId) ?? catalog?.instances[0],
+    [catalog?.instances, selectedId],
+  )
+  const selectedSummary = useMemo(
+    () => catalog?.summary.instances?.find((item) => item.id === selected?.id),
+    [catalog?.summary.instances, selected?.id],
+  )
   const mailScopeKey = selected ? `${selected.id}:${selected.generation}:${selected.cred_gen}` : ""
   const updateMailBadge = useCallback((batchId: number | null) => {
     setMailBadge(batchId === null ? null : { scope: mailScopeKey, id: batchId })
@@ -205,24 +281,66 @@ export default function SiteOpsPage() {
   const id = selected?.id
   useEffect(() => { editingScope.current = selected ?? null }, [selected])
   const readOnly = false
-  const currentDetails = details?.id === id ? details : null
-  const currentTrends = currentDetails?.range === range ? currentDetails : null
-  const currentForecast = forecastState?.id === id ? forecastState : null
-  const currentEfficiency = efficiencyState?.id === id ? efficiencyState : null
-  const currentAccounts = accountsState?.id === id ? accountsState : null
-  const currentEvents = eventsState?.id === id ? eventsState : null
-  const currentNotice = notice?.id === id ? notice : null
 
-  const forecastRiskCount =
-    (currentForecast?.data?.will_exhaust_high_count ?? 0) +
-    (currentForecast?.data?.exhausted_count ?? 0)
-
-  const abnormalAccountsCount = countAbnormalAccounts(
-    currentAccounts?.data,
-    currentDetails?.overview?.latest,
+  const syncUrlParams = useCallback(
+    (nextSiteId: number | null | undefined, nextTab: DetailSection) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev)
+          if (nextSiteId != null) {
+            next.set("site", String(nextSiteId))
+          } else {
+            next.delete("site")
+          }
+          next.set("tab", nextTab)
+          if (next.toString() === prev.toString()) return prev
+          return next
+        },
+        { replace: true },
+      )
+    },
+    [setSearchParams],
   )
 
-  const firingEventsCount = currentEvents?.data?.firing_count ?? 0
+  useEffect(() => {
+    if (selected?.id == null) return
+    syncUrlParams(selected.id, activeSection)
+  }, [selected?.id, activeSection, syncUrlParams])
+
+  const currentDetails = details?.id === id ? details : (loadingDetails ? details : null)
+  const detailsTransitioning = details != null && id !== undefined && details.id !== id
+  const currentTrends = currentDetails?.range === range ? currentDetails : null
+  const currentForecast = forecastState?.id === id ? forecastState : (loadingForecast ? forecastState : null)
+  const forecastTransitioning = forecastState != null && id !== undefined && forecastState.id !== id
+  const currentEfficiency = efficiencyState?.id === id ? efficiencyState : (loadingEfficiency ? efficiencyState : null)
+  const efficiencyTransitioning = efficiencyState != null && id !== undefined && efficiencyState.id !== id
+  const currentAccounts = accountsState?.id === id ? accountsState : (loadingAccounts ? accountsState : null)
+  const accountsTransitioning = accountsState != null && id !== undefined && accountsState.id !== id
+  const currentEvents = eventsState?.id === id ? eventsState : (loadingEvents ? eventsState : null)
+  const eventsTransitioning = eventsState != null && id !== undefined && eventsState.id !== id
+  const currentNotice = notice?.id === id ? notice : null
+
+  const matchedForecast = id !== undefined && forecastState?.id === id ? forecastState : null
+  const matchedAccounts = id !== undefined && accountsState?.id === id ? accountsState : null
+  const matchedDetails = id !== undefined && details?.id === id ? details : null
+  const matchedEvents = id !== undefined && eventsState?.id === id ? eventsState : null
+
+  const forecastRiskCount =
+    (matchedForecast?.data?.will_exhaust_high_count ?? 0) +
+    (matchedForecast?.data?.exhausted_count ?? 0)
+
+  const abnormalAccountsCount =
+    matchedAccounts || matchedDetails
+      ? countAbnormalAccounts(
+          matchedAccounts?.data,
+          matchedDetails?.overview?.latest,
+        )
+      : (selectedSummary?.accounts_error ?? 0)
+
+  const firingEventsCount =
+    matchedEvents?.data
+      ? matchedEvents.data.firing_count
+      : (selectedSummary?.active_alert_count ?? 0)
 
   const requireAuth = useCallback(() => {
     catalogRequest.current += 1
@@ -247,24 +365,29 @@ export default function SiteOpsPage() {
     setDrawerId(null)
   }, [])
 
+  // 目录加载：仅在首次加载与显式 reload 时拉取，不随 30s tick 静默轮询
   useEffect(() => {
     const sequence = ++catalogRequest.current
     Promise.all([fetchSiteOpsSummary(), fetchSiteOpsInstances()])
       .then(([summary, instances]) => {
         if (sequence !== catalogRequest.current) return
+        const list = instances ?? []
         const previous = editingScope.current
-        const next = instances?.find(item => item.id === previous?.id)
+        const next = list.find((item) => item.id === previous?.id)
         if (previous && (next?.generation !== previous.generation || next.cred_gen !== previous.cred_gen)) {
           if (!leaveMailDraft(dirtyMail.current, confirmMailDiscard)) return
           setMailDraft(null)
           setUsageAuditDraft(null)
         }
-        setCatalog({ summary, instances: instances ?? [] })
+        setCatalog({ summary, instances: list })
         setCatalogError("")
         setBlocked(false)
         setSelectedId((current) => {
-          if (instances?.some((instance) => instance.id === current)) return current
-          return instances?.[0]?.id ?? null
+          if (current != null && list.some((instance) => instance.id === current)) return current
+          const fromParam = resolveSiteIdFromParam(list, initialSiteParam.current)
+          initialSiteParam.current = null
+          if (fromParam != null) return fromParam
+          return list[0]?.id ?? null
         })
       })
       .catch((err: unknown) => {
@@ -280,10 +403,11 @@ export default function SiteOpsPage() {
         }
       })
     return () => { catalogRequest.current += 1 }
-  }, [tick, reload, requireAuth])
+  }, [reload, requireAuth])
 
+  // 站点监控（overview/trends/groups）：仅在 activeSection === "overview" 时响应全局 30s tick
   useEffect(() => {
-    if (id === undefined || blocked) return
+    if (id === undefined || blocked || activeSection !== "overview") return
     const sequence = ++detailRequest.current
     setLoadingDetails(true)
     function checkAccess<T>(request: Promise<T>) {
@@ -311,7 +435,7 @@ export default function SiteOpsPage() {
       setLoadingDetails(false)
     })
     return () => { detailRequest.current += 1 }
-  }, [id, range, tick, reload, blocked, requireAuth])
+  }, [id, range, activeSection, tick, reload, blocked, requireAuth])
 
   useEffect(() => {
     if (id === undefined || blocked || activeSection !== "forecast") return
@@ -338,7 +462,7 @@ export default function SiteOpsPage() {
         if (sequence === forecastRequest.current) setLoadingForecast(false)
       })
     return () => { forecastRequest.current += 1 }
-  }, [id, activeSection, tick, reload, forecastReload, blocked, requireAuth])
+  }, [id, activeSection, reload, forecastReload, blocked, requireAuth])
 
   useEffect(() => {
     if (id === undefined || blocked || activeSection !== "forecast") return
@@ -365,7 +489,7 @@ export default function SiteOpsPage() {
         if (sequence === efficiencyRequest.current) setLoadingEfficiency(false)
       })
     return () => { efficiencyRequest.current += 1 }
-  }, [id, activeSection, tick, reload, efficiencyReload, blocked, requireAuth])
+  }, [id, activeSection, reload, efficiencyReload, blocked, requireAuth])
 
   useEffect(() => {
     if (id === undefined || blocked || activeSection !== "accounts") return
@@ -392,10 +516,10 @@ export default function SiteOpsPage() {
         if (sequence === accountsRequest.current) setLoadingAccounts(false)
       })
     return () => { accountsRequest.current += 1 }
-  }, [id, activeSection, tick, reload, accountsReload, blocked, requireAuth])
+  }, [id, activeSection, reload, accountsReload, blocked, requireAuth])
 
   useEffect(() => {
-    if (id === undefined || blocked) return
+    if (id === undefined || blocked || activeSection !== "events") return
     const sequence = ++eventsRequest.current
     setLoadingEvents(true)
     fetchSiteOpsEvents(id)
@@ -419,7 +543,7 @@ export default function SiteOpsPage() {
         if (sequence === eventsRequest.current) setLoadingEvents(false)
       })
     return () => { eventsRequest.current += 1 }
-  }, [id, tick, reload, eventsReload, blocked, requireAuth])
+  }, [id, activeSection, reload, eventsReload, blocked, requireAuth])
 
   function selectInstance(nextId: number) {
     if (nextId === id || !leaveMailDraft(dirtyMail.current, confirmMailDiscard)) return
@@ -431,13 +555,14 @@ export default function SiteOpsPage() {
     accountsRequest.current += 1
     eventsRequest.current += 1
     setSelectedId(nextId)
-    setDetails(null)
-    setForecastState(null)
-    setEfficiencyState(null)
-    setAccountsState(null)
-    setEventsState(null)
     setDrawerId(null)
     setNotice(null)
+  }
+
+  function changeSection(next: DetailSection) {
+    if (next === activeSection) return
+    if (!leaveMailDraft(dirtyMail.current, confirmMailDiscard)) return
+    setActiveSection(next)
   }
 
   function changeRange(nextRange: SiteOpsTrendRange) {
@@ -449,13 +574,15 @@ export default function SiteOpsPage() {
   function onSaved(instance: SiteOpsInstanceView) {
     catalogRequest.current += 1
     selectInstance(instance.id)
-    setReport((current) => current?.instance_id === instance.id ? undefined : current)
-    setCatalog((current) => current && {
-      ...current,
-      instances: current.instances.some((item) => item.id === instance.id)
-        ? current.instances.map((item) => item.id === instance.id ? instance : item)
-        : [...current.instances, instance],
-    })
+    setReport((current) => (current?.instance_id === instance.id ? undefined : current))
+    setCatalog((current) =>
+      current && {
+        ...current,
+        instances: current.instances.some((item) => item.id === instance.id)
+          ? current.instances.map((item) => (item.id === instance.id ? instance : item))
+          : [...current.instances, instance],
+      },
+    )
     setForm(null)
     setReload((current) => current + 1)
   }
@@ -469,18 +596,16 @@ export default function SiteOpsPage() {
         setReport(await probeSiteOpsInstance(id))
       } else {
         const result = await refreshSiteOpsInstance(id)
-        setNotice({
-          id,
-          action,
-          message: result.message || (result.snapshot ? "已刷新站点数据。" : "刷新未返回新样本。"),
-          error: !result.snapshot,
-        })
+        notifyRefreshOutcome(result)
       }
     } catch (err) {
       if (isSiteOpsAuthRequiredError(err)) {
         requireAuth()
+      } else if (action === "probe") {
+        setNotice({ id, action, message: "能力探测失败，请重试。", error: true })
+        toast.error("能力探测失败，请重试。")
       } else {
-        setNotice({ id, action, message: action === "probe" ? "能力探测失败，请重试。" : "站点刷新失败，请重试。", error: true })
+        toast.error("站点采集失败，请重试。")
       }
     } finally {
       setActiveAction(null)
@@ -504,7 +629,7 @@ export default function SiteOpsPage() {
       setNotice(null)
       const result = await deleteSiteOpsInstance(deletedId)
       if (!result.deleted) {
-        setNotice({ id: deletedId, action: "delete", message: "删除未确认，正在重新加载站点列表。", error: true })
+        toast.error("删除未确认，正在重新加载站点列表。")
         setReload((current) => current + 1)
         return
       }
@@ -514,55 +639,46 @@ export default function SiteOpsPage() {
       efficiencyRequest.current += 1
       accountsRequest.current += 1
       eventsRequest.current += 1
-      setCatalog((current) => current && {
-        ...current,
-        instances: current.instances.filter((item) => item.id !== deletedId),
-      })
+      setCatalog((current) =>
+        current && {
+          ...current,
+          instances: current.instances.filter((item) => item.id !== deletedId),
+        },
+      )
       setMailDraft(null)
       setUsageAuditDraft(null)
-      setSelectedId((current) => current === deletedId ? null : current)
-      setDetails((current) => current?.id === deletedId ? null : current)
-      setForecastState((current) => current?.id === deletedId ? null : current)
-      setEfficiencyState((current) => current?.id === deletedId ? null : current)
-      setAccountsState((current) => current?.id === deletedId ? null : current)
-      setEventsState((current) => current?.id === deletedId ? null : current)
-      setDrawerId((current) => current === deletedId ? null : current)
-      setReport((current) => current?.instance_id === deletedId ? undefined : current)
-      setForm((current) => current?.instance?.id === deletedId ? null : current)
+      setSelectedId((current) => (current === deletedId ? null : current))
+      setDetails((current) => (current?.id === deletedId ? null : current))
+      setForecastState((current) => (current?.id === deletedId ? null : current))
+      setEfficiencyState((current) => (current?.id === deletedId ? null : current))
+      setAccountsState((current) => (current?.id === deletedId ? null : current))
+      setEventsState((current) => (current?.id === deletedId ? null : current))
+      setDrawerId((current) => (current === deletedId ? null : current))
+      setReport((current) => (current?.instance_id === deletedId ? undefined : current))
+      setForm((current) => (current?.instance?.id === deletedId ? null : current))
+      toast.success(`已删除站点「${name}」`)
       setReload((current) => current + 1)
     } catch (err) {
       if (isSiteOpsAuthRequiredError(err)) {
         requireAuth()
       } else {
         setNotice({ id: deletedId, action: "delete", message: "站点删除失败，请重试。", error: true })
+        toast.error("站点删除失败，请重试。")
       }
     } finally {
       setActiveAction(null)
     }
   }
 
+  function openDiagnoseDrawer() {
+    if (!selected) return
+    setReport(undefined)
+    setDrawerId(selected.id)
+  }
+
   return (
-    <div className="space-y-5 pb-8">
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="flex size-10 shrink-0 items-center justify-center rounded-xl border bg-primary/10 text-primary shadow-xs">
-            <ServerCog className="size-5" />
-          </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-lg font-semibold tracking-tight sm:text-xl">自有站点运维</h1>
-              {catalog && catalog.instances.length > 0 && (
-                <Badge variant="outline" className="border-border bg-muted/40 text-[11px] font-medium text-muted-foreground tabular-nums">
-                  {catalog.instances.length} 个站点
-                </Badge>
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground sm:text-sm">
-              统一查看客户消耗、调用排查（UA / IP）、站点监控、上游账号与号池成本。
-            </p>
-          </div>
-        </div>
-      </header>
+    <div className="space-y-4 pb-8">
+      <h1 className="sr-only">自有站点运维</h1>
 
       {blocked ? (
         <Card className="rounded-xl border-amber-500/35 bg-amber-500/5 shadow-xs">
@@ -573,7 +689,7 @@ export default function SiteOpsPage() {
             <div className="space-y-2">
               <h2 className="text-sm font-semibold">当前操作需要开启管理鉴权</h2>
               <p className="text-xs leading-relaxed text-muted-foreground">
-                请在部署配置中设置 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">auth.enabled: true</code> 并登录后重试。
+                请在部署配置中设置 <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">auth.enabled: true</code> 并登录后重试。
               </p>
               <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => setReload((current) => current + 1)}>
                 重新检查
@@ -597,7 +713,7 @@ export default function SiteOpsPage() {
             <Card className="rounded-xl border-dashed bg-muted/10 shadow-none">
               <CardContent className="flex flex-col items-center space-y-3 py-10 text-center">
                 <div className="flex size-11 items-center justify-center rounded-xl border bg-background text-primary shadow-xs">
-                  <Server className="size-5" />
+                  <ServerCog className="size-5" />
                 </div>
                 <div className="space-y-1">
                   <h2 className="text-base font-semibold">还没有自有站点</h2>
@@ -612,127 +728,155 @@ export default function SiteOpsPage() {
               </CardContent>
             </Card>
           ) : (
-            <Tabs value={String(selected.id)} onValueChange={(value) => selectInstance(Number(value))} className="gap-5">
+            <div className="space-y-4">
               <InstanceSwitcher
                 instances={catalog.instances}
-                summaries={catalog.summary.instances ?? []}
+                summary={catalog.summary}
                 selected={selected}
                 readOnly={readOnly}
                 busy={activeAction !== null}
+                refreshing={activeAction?.id === selected.id && activeAction.action === "refresh"}
+                onSelect={selectInstance}
                 onAdd={() => { if (leaveMailDraft(dirtyMail.current, confirmMailDiscard)) setForm({ instance: null }) }}
                 onEdit={() => { if (leaveMailDraft(dirtyMail.current, confirmMailDiscard)) setForm({ instance: selected }) }}
                 onDelete={() => { void deleteInstance(selected) }}
-                onDiagnose={() => {
-                  setReport(undefined)
-                  setDrawerId(selected.id)
-                }}
+                onDiagnose={openDiagnoseDrawer}
                 onRefresh={() => { void runAction("refresh") }}
               />
-              <TabsContent
-                value={String(selected.id)}
+
+              <section
+                aria-labelledby="site-ops-selected-name"
                 className="space-y-4"
-                {...(catalog.instances.length === 1 ? { role: "region", "aria-labelledby": "site-ops-selected-name" } : {})}
               >
-                {activeAction?.id === selected.id && activeAction.action === "refresh" && (
-                  <div role="status" className="flex items-center gap-2 rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-2.5 text-xs text-foreground">
-                    <Loader2 className="size-3.5 animate-spin text-primary" />
-                    <span>正在刷新站点数据…</span>
-                  </div>
-                )}
-                {currentNotice?.action === "refresh" && (
-                  <div
-                    role={currentNotice.error ? "alert" : "status"}
-                    className={
-                      currentNotice.error
-                        ? "flex items-center gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
-                        : "flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200"
-                    }
-                  >
-                    {currentNotice.error ? <AlertTriangle className="size-3.5 shrink-0" /> : <CheckCircle2 className="size-3.5 shrink-0" />}
-                    <span>{currentNotice.message}</span>
-                  </div>
-                )}
                 {currentNotice?.action === "delete" && (
                   <div role="alert" className="flex items-center gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
                     <AlertTriangle className="size-3.5 shrink-0" />
                     <span>{currentNotice.message}</span>
                   </div>
                 )}
+
                 <Tabs
                   value={activeSection}
-                  onValueChange={(value) => {
-                    if (leaveMailDraft(dirtyMail.current, confirmMailDiscard)) setActiveSection(value as DetailSection)
-                  }}
+                  onValueChange={(value) => changeSection(value as DetailSection)}
                   className="gap-4"
                 >
-                  <TabsList className="h-auto w-fit max-w-full flex-wrap justify-start gap-1 rounded-xl border bg-muted/40 p-1">
-                    <TabsTrigger value="analytics" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                  <TabsList className="h-auto w-fit max-w-full flex-wrap items-center justify-start gap-1 rounded-xl border bg-muted/40 p-1">
+                    {/* 分组 1：运营排查 */}
+                    <span
+                      aria-hidden="true"
+                      className="hidden select-none px-1.5 text-xs font-medium text-muted-foreground/80 xl:inline"
+                    >
+                      运营排查
+                    </span>
+                    <TabsTrigger
+                      value="analytics"
+                      className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
+                    >
                       <Users className="size-3.5" />
                       客户与订阅
                     </TabsTrigger>
-                    <TabsTrigger value="usage-audit" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                    <TabsTrigger
+                      value="usage-audit"
+                      className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
+                    >
                       <Radar className="size-3.5" />
                       调用排查
                     </TabsTrigger>
-                    <TabsTrigger value="overview" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                    <TabsTrigger
+                      value="risk-control"
+                      className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
+                    >
+                      <ShieldCheck className="size-3.5" />
+                      风控中心
+                    </TabsTrigger>
+                    <TabsTrigger
+                      value="mail"
+                      className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
+                    >
+                      <Mail className="size-3.5" />
+                      营销邮件
+                      {activeSection === "mail" && mailBadge?.scope === mailScopeKey && (
+                        <Badge variant="secondary" className="ml-0.5 h-5 px-1.5 text-xs tabular-nums">
+                          活跃 #{mailBadge.id}
+                        </Badge>
+                      )}
+                    </TabsTrigger>
+
+                    <span
+                      aria-hidden="true"
+                      className="mx-1 hidden h-5 w-px bg-border/80 sm:inline-block"
+                    />
+
+                    {/* 分组 2：监控容量 */}
+                    <span
+                      aria-hidden="true"
+                      className="hidden select-none px-1.5 text-xs font-medium text-muted-foreground/80 xl:inline"
+                    >
+                      监控容量
+                    </span>
+                    <TabsTrigger
+                      value="overview"
+                      className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
+                    >
                       <Activity className="size-3.5" />
                       站点监控
                     </TabsTrigger>
-                    <TabsTrigger value="accounts" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                    <TabsTrigger
+                      value="accounts"
+                      className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
+                    >
                       <Server className="size-3.5" />
                       上游账号
                       {abnormalAccountsCount > 0 ? (
                         <Badge
                           variant="outline"
-                          className="ml-0.5 h-4.5 border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] text-amber-700 tabular-nums dark:text-amber-300"
+                          className="ml-0.5 h-5 border-amber-500/40 bg-amber-500/10 px-1.5 text-xs text-amber-700 tabular-nums dark:text-amber-300"
                         >
                           {abnormalAccountsCount}
                         </Badge>
                       ) : null}
                     </TabsTrigger>
-                    <TabsTrigger value="forecast" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                    <TabsTrigger
+                      value="forecast"
+                      className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
+                    >
                       <Coins className="size-3.5" />
                       号池成本
                       {forecastRiskCount > 0 ? (
                         <Badge
                           variant="destructive"
-                          className="ml-0.5 h-4.5 px-1.5 text-[10px] tabular-nums"
+                          className="ml-0.5 h-5 px-1.5 text-xs tabular-nums"
                         >
                           {forecastRiskCount}
                         </Badge>
                       ) : null}
                     </TabsTrigger>
-                    <TabsTrigger value="events" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+                    <TabsTrigger
+                      value="events"
+                      className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
+                    >
                       <Bell className="size-3.5" />
                       告警日报
                       {firingEventsCount > 0 ? (
                         <Badge
                           variant="destructive"
-                          className="ml-0.5 h-4.5 px-1.5 text-[10px] tabular-nums"
+                          className="ml-0.5 h-5 px-1.5 text-xs tabular-nums"
                         >
                           {firingEventsCount}
                         </Badge>
                       ) : null}
                     </TabsTrigger>
-                    <TabsTrigger value="risk-control" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
-                      <ShieldCheck className="size-3.5" />
-                      风控中心
-                    </TabsTrigger>
-                    <TabsTrigger value="mail" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
-                      <Mail className="size-3.5" />
-                      营销邮件
-                      {activeSection === "mail" && mailBadge?.scope === mailScopeKey && (
-                        <Badge variant="secondary" className="ml-0.5 h-4.5 px-1.5 text-[10px] tabular-nums">
-                          活跃 #{mailBadge.id}
-                        </Badge>
-                      )}
-                    </TabsTrigger>
                   </TabsList>
 
-                  <TabsContent value="overview" className="space-y-5">
+                  <TabsContent
+                    value="overview"
+                    className={`space-y-5 transition-opacity duration-150 ${
+                      detailsTransitioning ? "pointer-events-none opacity-60" : ""
+                    }`}
+                  >
                     {currentDetails?.overview
                       ? <OverviewPanel overview={currentDetails.overview} />
-                      : <ReadState error={currentDetails?.overviewError} loading={!currentDetails} empty="暂无实时总览。" />}
+                      : <ReadState error={currentDetails?.overviewError} loading={loadingDetails || !currentDetails} empty="暂无实时总览。" />}
                     <TrendsPanel
                       range={range}
                       onRangeChange={changeRange}
@@ -742,10 +886,15 @@ export default function SiteOpsPage() {
                     />
                     {currentDetails?.groups
                       ? <GroupsMatrixPanel data={currentDetails.groups} />
-                      : <ReadState error={currentDetails?.groupsError} loading={!currentDetails} empty="暂无分组容量。" />}
+                      : <ReadState error={currentDetails?.groupsError} loading={loadingDetails || !currentDetails} empty="暂无分组容量。" />}
                   </TabsContent>
 
-                  <TabsContent value="forecast" className="space-y-5">
+                  <TabsContent
+                    value="forecast"
+                    className={`space-y-5 transition-opacity duration-150 ${
+                      forecastTransitioning || efficiencyTransitioning ? "pointer-events-none opacity-60" : ""
+                    }`}
+                  >
                     <PoolForecastPanel
                       data={currentForecast?.data}
                       loading={loadingForecast}
@@ -769,7 +918,12 @@ export default function SiteOpsPage() {
                     />
                   </TabsContent>
 
-                  <TabsContent value="accounts">
+                  <TabsContent
+                    value="accounts"
+                    className={`transition-opacity duration-150 ${
+                      accountsTransitioning ? "pointer-events-none opacity-60" : ""
+                    }`}
+                  >
                     <AccountsStatusPanel
                       data={currentAccounts?.data}
                       loading={loadingAccounts}
@@ -778,7 +932,12 @@ export default function SiteOpsPage() {
                     />
                   </TabsContent>
 
-                  <TabsContent value="events">
+                  <TabsContent
+                    value="events"
+                    className={`transition-opacity duration-150 ${
+                      eventsTransitioning ? "pointer-events-none opacity-60" : ""
+                    }`}
+                  >
                     <EventsTimelinePanel
                       instanceId={selected.id}
                       instanceName={selected.name}
@@ -804,14 +963,21 @@ export default function SiteOpsPage() {
                       }}
                     />
                   </TabsContent>
+
                   {selected && activeSection === "analytics" && !blocked && (
                     <TabsContent value="analytics">
                       <AnalyticsPanel
                         key={`${selected.id}:${selected.generation}:${selected.cred_gen}`}
                         instance={selected}
                         onComposeMail={(userIds, sourceLabel) => {
-                          setMailDraft({ nonce: mailRequestId(), instanceId: selected.id, generation: selected.generation,
-                            credGen: selected.cred_gen, userIds, sourceLabel })
+                          setMailDraft({
+                            nonce: mailRequestId(),
+                            instanceId: selected.id,
+                            generation: selected.generation,
+                            credGen: selected.cred_gen,
+                            userIds,
+                            sourceLabel,
+                          })
                           setActiveSection("mail")
                         }}
                         onOpenUsageAudit={(seed) => {
@@ -825,10 +991,12 @@ export default function SiteOpsPage() {
                           setActiveSection("usage-audit")
                         }}
                         onOpenRiskControl={() => setActiveSection("risk-control")}
+                        onOpenDiagnose={openDiagnoseDrawer}
                         onAuthRequired={requireAuth}
                       />
                     </TabsContent>
                   )}
+
                   {selected && activeSection === "usage-audit" && !blocked && (
                     <TabsContent value="usage-audit">
                       <AnalyticsUsageAudit
@@ -852,6 +1020,7 @@ export default function SiteOpsPage() {
                       />
                     </TabsContent>
                   )}
+
                   {selected && activeSection === "risk-control" && !blocked && (
                     <TabsContent value="risk-control">
                       <RiskControlPanel
@@ -861,14 +1030,22 @@ export default function SiteOpsPage() {
                       />
                     </TabsContent>
                   )}
+
                   {selected && activeSection === "mail" && !blocked && (
                     <TabsContent value="mail">
-                      <MailPanel key={`${selected.id}:${selected.generation}:${selected.cred_gen}`}
-                        instance={selected} draft={mailDraft} onActiveBatch={updateMailBadge} onConsume={consumeMailDraft} onDirty={onMailDirty} />
+                      <MailPanel
+                        key={`${selected.id}:${selected.generation}:${selected.cred_gen}`}
+                        instance={selected}
+                        draft={mailDraft}
+                        onActiveBatch={updateMailBadge}
+                        onConsume={consumeMailDraft}
+                        onDirty={onMailDirty}
+                      />
                     </TabsContent>
                   )}
                 </Tabs>
-              </TabsContent>
+              </section>
+
               {drawerId === selected.id && (
                 <CapabilityDrawer
                   instance={selected}
@@ -880,9 +1057,16 @@ export default function SiteOpsPage() {
                   onProbe={() => { void runAction("probe") }}
                 />
               )}
-            </Tabs>
+            </div>
           )}
-          {form && !readOnly && <InstanceFormDialog instance={form.instance} onClose={() => setForm(null)} onSaved={onSaved} onAuthRequired={requireAuth} />}
+          {form && !readOnly && (
+            <InstanceFormDialog
+              instance={form.instance}
+              onClose={() => setForm(null)}
+              onSaved={onSaved}
+              onAuthRequired={requireAuth}
+            />
+          )}
         </>
       )}
       {confirmDialog}

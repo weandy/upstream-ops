@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/ipgeo"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -503,9 +505,11 @@ func TestUsageAuditAPIKeyLookupEnrichesHistoricalRowsAndClues(t *testing.T) {
 		result.Items[0].APIKeyName != "  历史 Key  " || result.Items[1].APIKeyName != "  历史 Key  " {
 		t.Fatal("existing snapshot could not resolve historical key names", err)
 	}
+	locator := &testAuditLocator{label: "fixture"}
+	f.svc.SetIPLocator(locator)
 	value, err := f.svc.BreakdownUsageAudit(f.ctx, f.inst.ID, UsageAuditBreakdownRequest{UsageAuditEpoch: req.UsageAuditEpoch, Snapshot: req.Snapshot, Dimension: "clues"})
-	clues, ok := value.(UsageAuditPageData[UsageAuditClue])
-	if err != nil || !ok || clues.Total != 2 {
+	clues, ok := value.(UsageAuditIPPageData[UsageAuditClue])
+	if err != nil || !ok || clues.Total != 2 || len(clues.IPMeta) != 2 || locator.calls != 2 {
 		t.Fatal("could not read clues", err)
 	}
 	for i, clue := range clues.Items {
@@ -604,5 +608,97 @@ func TestPickUsageAuditDayHonorsDesiredTodayIncremental(t *testing.T) {
 	day, _, hi, full := pickUsageAuditDay(days, todayStart.UTC(), now, 1, now.UnixNano())
 	if day == nil || full || !hi.Equal(now) {
 		t.Fatalf("expected incremental today sync, got day=%+v full=%v hi=%v", day, full, hi)
+	}
+}
+
+type testAuditLocator struct {
+	ipgeo.NopLocator
+	calls int
+	label string
+}
+
+func (l *testAuditLocator) LookupAddr(addr netip.Addr) (ipgeo.Location, bool) {
+	l.calls++
+	return ipgeo.Location{Label: l.label}, true
+}
+
+func TestUsageAuditDetailFiltersAndIPMetaOnPinnedRevision(t *testing.T) {
+	f := newAuditFixture(t)
+	start := auditLocalDay(f.now).AddDate(0, 0, -1).UTC()
+	window := UsageAuditWindow{start, start.Add(time.Hour)}
+	upstream := "model-v2"
+	endpoint := "/v1/responses"
+	const ip = "192.0.2.1"
+	const ipv6 = "2001:db8::a"
+	const chain = "192.0.2.1, 192.0.2.2"
+	makeLog := func(id int64, model, path, ipRaw string) storage.SiteOpsUsageAuditLog {
+		return usageAuditStorageLog(UsageAuditRecord{ID: id, UserID: 10, APIKeyID: 11,
+			CreatedAt: start.Add(time.Minute), Model: "model", UpstreamModel: model, InboundEndpoint: path, IPAddress: ipRaw, UserAgent: "curl/8.0"})
+	}
+	f.commit(t, storage.UsageAuditCommit{Logs: []storage.SiteOpsUsageAuditLog{
+		makeLog(1, upstream, endpoint, ip),
+		makeLog(2, upstream, endpoint, "  ::ffff:192.0.2.1  "),
+		makeLog(3, upstream, endpoint, "2001:0DB8::A"),
+		makeLog(4, upstream, endpoint, chain),
+		makeLog(5, "MODEL-V2", endpoint, ip),
+		makeLog(6, upstream, "/v1/messages", ip),
+	}})
+	req := UsageAuditQueryRequest{
+		UsageAuditStatusRequest: UsageAuditStatusRequest{UsageAuditEpoch: UsageAuditEpoch{f.inst.Generation, f.inst.CredGen}, Window: window},
+		UsageAuditPageRequest:   UsageAuditPageRequest{PageSize: ptr(2)},
+		Filters:                 UsageAuditFilters{UpstreamModel: upstream, InboundEndpoint: endpoint, IPAmbiguous: ptr(false)},
+		Scope:                   "detail",
+	}
+	locator := &testAuditLocator{label: "first"}
+	f.svc.SetIPLocator(locator)
+	first, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req)
+	if err != nil || first.Total != 3 || first.Summary.Requests != 3 || len(first.Items) != 2 ||
+		first.Items[0].IP != ipv6 || first.Items[1].IP != ip || len(first.IPMeta) != 2 || locator.calls != 2 ||
+		first.IPBuckets.Items == nil || first.IPBuckets.Total != 0 || first.Clues.Items == nil || first.Clues.Total != 0 {
+		t.Fatalf("unexpected detail: %+v, lookups=%d, err=%v", first, locator.calls, err)
+	}
+	f.commit(t, storage.UsageAuditCommit{Logs: []storage.SiteOpsUsageAuditLog{makeLog(7, upstream, endpoint, "192.0.2.9")}})
+	locator = &testAuditLocator{label: "live"}
+	f.svc.SetIPLocator(locator)
+	req.Snapshot, req.Page = first.Snapshot, ptr(2)
+	second, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req)
+	if err != nil || second.Total != 3 || len(second.Items) != 1 || second.Items[0].ID != 1 ||
+		second.DataRevision != first.DataRevision || len(second.IPMeta) != 1 || second.IPMeta[ip].Label != "live" || locator.calls != 1 {
+		t.Fatalf("detail pagination changed snapshot: %+v %v", second, err)
+	}
+	req.Scope = "full"
+	locator.calls = 0
+	full, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req)
+	if err != nil || full.Total != 3 || full.Snapshot != first.Snapshot || full.Summary.UniqueIPs != 2 ||
+		full.UABuckets.Total != 1 || full.IPBuckets.Total != 2 || len(full.IPMeta) != 2 || locator.calls != 2 {
+		t.Fatalf("full upgrade changed revision or missed deduplication: %+v %v", full, err)
+	}
+	req.Scope = ""
+	legacy, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req)
+	if err != nil || legacy.Snapshot != full.Snapshot || legacy.Summary != full.Summary {
+		t.Fatalf("empty scope changed legacy full mode: %+v %v", legacy, err)
+	}
+	breakdown, err := f.svc.BreakdownUsageAudit(f.ctx, f.inst.ID, UsageAuditBreakdownRequest{
+		UsageAuditEpoch: req.UsageAuditEpoch, Snapshot: first.Snapshot, Dimension: "ip",
+	})
+	ips, ok := breakdown.(UsageAuditIPPageData[UsageAuditIPBucket])
+	if err != nil || !ok || len(ips.Items) != 2 || len(ips.IPMeta) != 2 {
+		t.Fatalf("unexpected IP breakdown: %+v %v", breakdown, err)
+	}
+	for _, filter := range []UsageAuditFilters{
+		{UpstreamModel: "model", InboundEndpoint: endpoint, IPAmbiguous: ptr(false)},
+		{UpstreamModel: upstream, InboundEndpoint: "/v1/chat/completions", IPAmbiguous: ptr(false)},
+		{UpstreamModel: upstream, InboundEndpoint: endpoint, IPAmbiguous: ptr(true)},
+	} {
+		changed := req
+		changed.Filters = filter
+		if _, err = f.svc.QueryUsageAudit(f.ctx, f.inst.ID, changed); !errors.Is(err, ErrUsageAuditSnapshot) {
+			t.Fatalf("snapshot accepted a changed filter %+v: %v", filter, err)
+		}
+	}
+	req.Scope, req.Snapshot, req.Page, req.Filters.IPAmbiguous = "detail", "", nil, ptr(true)
+	ambiguous, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req)
+	if err != nil || ambiguous.Total != 1 || len(ambiguous.Items) != 1 || ambiguous.Items[0].IP != "" || !ambiguous.Items[0].IPAmbiguous || len(ambiguous.IPMeta) != 0 {
+		t.Fatalf("unexpected ambiguous IP projection: %+v %v", ambiguous, err)
 	}
 }

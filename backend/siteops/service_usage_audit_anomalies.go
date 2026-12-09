@@ -362,5 +362,6 @@ func (s *Service) UsageAuditAnomalyUserDetail(ctx context.Context, id uint, req 
 	if err := s.fillAnomalyDetailKeyNames(ctx, filter, &out); err != nil {
 		return UsageAuditAnomalyDetailResult{}, err
 	}
+	out.IPMeta = s.usageAudit.anomalyIPMeta(out)
 	return out, s.checkAnomalySnapshot(ctx, snap)
 }

@@ -492,7 +492,7 @@ func (s *Service) DeleteInstance(ctx context.Context, id uint) error {
 }
 
 func (s *Service) ProbeInstance(ctx context.Context, id uint) (*ProbeReport, error) {
-	report, err := s.poller.request(ctx, id, actionProbe)
+	report, _, err := s.poller.request(ctx, id, actionProbe)
 	if err != nil || report == nil {
 		return report, err
 	}
@@ -511,7 +511,8 @@ func (s *Service) ProbeInstance(ctx context.Context, id uint) (*ProbeReport, err
 }
 
 func (s *Service) RefreshInstance(ctx context.Context, id uint) (*RefreshResult, error) {
-	if err := s.poller.TriggerRefresh(ctx, id); err != nil {
+	_, result, err := s.poller.request(ctx, id, actionRefresh)
+	if err != nil {
 		return nil, err
 	}
 	overview, err := s.GetOverview(ctx, id)
@@ -519,7 +520,7 @@ func (s *Service) RefreshInstance(ctx context.Context, id uint) (*RefreshResult,
 		return nil, err
 	}
 	return &RefreshResult{InstanceID: id, Snapshot: overview.Latest, Status: overview.Instance.LastStatus,
-		Message: overview.Instance.LastErrorSummary}, nil
+		Message: overview.Instance.LastErrorSummary, Outcome: result.outcome, RetryAt: cloneTimePtr(result.retryAt)}, nil
 }
 
 func (s *Service) GetSummary(ctx context.Context) (*SummaryResponse, error) {
@@ -535,6 +536,15 @@ func (s *Service) GetSummary(ctx context.Context) (*SummaryResponse, error) {
 	if err != nil {
 		return nil, err
 	}
+	var firing map[uint]int
+	if store, ok := s.deps.Store.(interface {
+		CountFiringEvents(context.Context) (map[uint]int, error)
+	}); ok && len(ids) > 0 {
+		firing, err = store.CountFiringEvents(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	pollingAllowed := IsPollingAllowed(s.auth, s.cfg)
 	out := SummaryResponse{AuthEnabled: s.auth, PollingActive: pollingAllowed && s.active, TotalCount: len(instances),
@@ -545,6 +555,7 @@ func (s *Service) GetSummary(ctx context.Context) (*SummaryResponse, error) {
 		item := InstanceSummaryItem{ID: inst.ID, Name: inst.Name, Slug: inst.Slug, Enabled: inst.Enabled,
 			LastReachability: inst.LastReachability, LastStatus: inst.LastStatus, HealthScore: inst.LastHealthScore,
 			ConcTrustState: QualityUnavailable, LastVersion: inst.LastVersion, LastObservedAt: inst.LastObservedAt,
+			SortOrder: inst.SortOrder, ActiveAlertCount: firing[inst.ID], BackoffUntil: inst.BackoffUntil,
 			LastVerifiedAt: inst.LastVerifiedAt,
 			LastErrorCode:  inst.LastErrorCode, LastErrorSummary: inst.LastErrorSummary}
 		if snap, exists := latest[inst.ID]; exists && inst.LastObservedAt != nil {
@@ -552,13 +563,17 @@ func (s *Service) GetSummary(ctx context.Context) (*SummaryResponse, error) {
 			item.ConcUsed, item.ConcMax, item.ConcTrustState = snap.ConcUsed, snap.ConcMax, FieldQualityState(snap.ConcTrustState)
 			item.AccountsTotal, item.AccountsOpsAvailable, item.AccountsError = snap.AccountsTotal, snap.AccountsOpsAvailable, snap.AccountsError
 		}
-		switch item.LastStatus {
-		case StatusOnline:
+		switch {
+		case !item.Enabled:
+			out.DisabledCount++
+		case item.LastStatus == StatusOnline:
 			out.OnlineCount++
-		case StatusDegraded, StatusAuthError:
+		case item.LastStatus == StatusDegraded || item.LastStatus == StatusAuthError:
 			out.DegradedCount++
-		case StatusOffline:
+		case item.LastStatus == StatusOffline:
 			out.OfflineCount++
+		default:
+			out.PendingCount++
 		}
 		out.Instances = append(out.Instances, item)
 	}
@@ -781,8 +796,8 @@ func (s storageStore) CommitCollection(ctx context.Context, id uint, generation 
 	return siteOpsStoreError(s.SiteOpsStore.CommitCollection(ctx, id, generation, storage.SiteOpsRuntimePatch(patch), snap, groups))
 }
 
-func (s storageStore) TouchSnapshotVerified(ctx context.Context, id uint, generation int64, verified time.Time, patch InstanceRuntimePatch) error {
-	return siteOpsStoreError(s.SiteOpsStore.TouchSnapshotVerified(ctx, id, generation, verified, storage.SiteOpsRuntimePatch(patch)))
+func (s storageStore) TouchSnapshotVerified(ctx context.Context, id uint, generation int64, verified time.Time, patch InstanceRuntimePatch, groups ...storage.SiteOpsGroupSnapshot) error {
+	return siteOpsStoreError(s.SiteOpsStore.TouchSnapshotVerified(ctx, id, generation, verified, storage.SiteOpsRuntimePatch(patch), groups...))
 }
 
 func siteOpsStoreError(err error) error {

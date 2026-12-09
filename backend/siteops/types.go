@@ -392,6 +392,9 @@ type ProbeReport struct {
 
 // InstanceSummaryItem 多实例顶部对比条的单项摘要。
 type InstanceSummaryItem struct {
+	SortOrder            int               `json:"sort_order"`
+	ActiveAlertCount     int               `json:"active_alert_count"`
+	BackoffUntil         *time.Time        `json:"backoff_until,omitempty"`
 	ID                   uint              `json:"id"`
 	Name                 string            `json:"name"`
 	Slug                 string            `json:"slug"`
@@ -422,6 +425,8 @@ type SummaryResponse struct {
 	OnlineCount   int                   `json:"online_count"`
 	DegradedCount int                   `json:"degraded_count"`
 	OfflineCount  int                   `json:"offline_count"`
+	DisabledCount int                   `json:"disabled_count"`
+	PendingCount  int                   `json:"pending_count"`
 	Instances     []InstanceSummaryItem `json:"instances"`
 }
 
@@ -562,6 +567,8 @@ type GroupsResponse struct {
 
 // RefreshResult POST /api/site-ops/instances/:id/refresh 响应体。
 type RefreshResult struct {
+	Outcome    string         `json:"outcome,omitempty"`
+	RetryAt    *time.Time     `json:"retry_at,omitempty"`
 	InstanceID uint           `json:"instance_id"`
 	Snapshot   *SnapshotView  `json:"snapshot,omitempty"`
 	Status     InstanceStatus `json:"status"`
@@ -604,8 +611,8 @@ type Store interface {
 	// CommitCollection 原子提交一轮采集结果：事务内校验 instance_id 仍存在且 generation 匹配，
 	// 防止换 Key / 改 URL / 删除实例后旧 worker 迟到响应写回。
 	CommitCollection(ctx context.Context, instanceID uint, expectedGen int64, statusUpdate InstanceRuntimePatch, snap *storage.SiteOpsSnapshot, groups []storage.SiteOpsGroupSnapshot) error
-	// TouchSnapshotVerified 命中 304 时仅更新最近快照与实例的 verified_at，保留原 observed_at。
-	TouchSnapshotVerified(ctx context.Context, instanceID uint, expectedGen int64, verifiedAt time.Time, statusUpdate InstanceRuntimePatch) error
+	// TouchSnapshotVerified updates overview verification and archives independent group samples.
+	TouchSnapshotVerified(ctx context.Context, instanceID uint, expectedGen int64, verifiedAt time.Time, statusUpdate InstanceRuntimePatch, groups ...storage.SiteOpsGroupSnapshot) error
 	GetLatestSnapshot(ctx context.Context, instanceID uint) (*storage.SiteOpsSnapshot, error)
 	GetLatestSnapshotsByInstances(ctx context.Context, instanceIDs []uint) (map[uint]storage.SiteOpsSnapshot, error)
 	ListSnapshotsSince(ctx context.Context, instanceID uint, since time.Time, limit int) ([]storage.SiteOpsSnapshot, error)

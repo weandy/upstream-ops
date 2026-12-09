@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react"
-import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react"
+import { ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, ChevronRight } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -261,6 +261,7 @@ export function AnalyticsSubscriptionsTable({
   const [sortKey, setSortKey] = useState<SubSortKey>("proj_pct")
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc")
   const [hoverSubId, setHoverSubId] = useState<number | null>(null)
+  const [showPaceBars, setShowPaceBars] = useState(false)
 
   const rawItems = useMemo(() => data.subscriptions.items ?? [], [data.subscriptions.items])
 
@@ -370,50 +371,78 @@ export function AnalyticsSubscriptionsTable({
         </span>
       </div>
 
-      {/* 上方图表：周期消耗与可用总量对比 */}
+      {/* 上方图表：周期消耗与可用总量对比（默认折叠，按需展开） */}
       <div className="overflow-hidden rounded-xl border bg-card shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/25 px-4 py-3">
-          <h3 className="text-sm font-semibold tracking-tight">周期消耗与可用总量对比</h3>
-          <span className="text-xs text-muted-foreground">
-            竖线表示当前已过时间比例，对比柱条看清用快还是用慢
-          </span>
-        </div>
-        <div className="space-y-2.5 p-4">
-          {filtered.length === 0 ? (
-            <p className="rounded-lg border border-dashed bg-muted/15 py-8 text-center text-xs text-muted-foreground">
-              当前筛选条件下无匹配订阅
-            </p>
-          ) : (
-            <div className="space-y-2">
-              {filtered.map((row) => (
-                <div
-                  key={row.subscription_id}
-                  onMouseEnter={() => setHoverSubId(row.subscription_id)}
-                  onMouseLeave={() => setHoverSubId(null)}
-                >
-                  <SubscriptionPaceBar
-                    row={row}
-                    highlighted={hoverSubId === row.subscription_id}
-                  />
-                </div>
-              ))}
-            </div>
-          )}
-          <div className="flex flex-wrap items-center gap-4 border-t pt-2.5 text-[11px] text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="size-2 rounded-full bg-emerald-500" />
-              深色 本期已用
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="size-2 rounded-full bg-emerald-500/35" />
-              浅色 期末预计
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="inline-block h-2.5 w-0.5 rounded-full bg-foreground/75" />
-              当前时间进度
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 bg-muted/25 px-4 py-2.5 ${
+            showPaceBars ? "border-b" : ""
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold tracking-tight">周期消耗与可用总量对比</h3>
+            <span className="text-xs text-muted-foreground">
+              竖线表示当前已过时间比例，对比柱条看清用快还是用慢
             </span>
           </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-expanded={showPaceBars}
+            className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            onClick={() => setShowPaceBars((prev) => !prev)}
+          >
+            {showPaceBars ? (
+              <>
+                <ChevronDown className="size-3.5" />
+                收起进度条
+              </>
+            ) : (
+              <>
+                <ChevronRight className="size-3.5" />
+                展开进度条 ({filtered.length})
+              </>
+            )}
+          </Button>
         </div>
+        {showPaceBars && (
+          <div className="space-y-2.5 p-4">
+            {filtered.length === 0 ? (
+              <p className="rounded-lg border border-dashed bg-muted/15 py-8 text-center text-xs text-muted-foreground">
+                当前筛选条件下无匹配订阅
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {filtered.map((row) => (
+                  <div
+                    key={row.subscription_id}
+                    onMouseEnter={() => setHoverSubId(row.subscription_id)}
+                    onMouseLeave={() => setHoverSubId(null)}
+                  >
+                    <SubscriptionPaceBar
+                      row={row}
+                      highlighted={hoverSubId === row.subscription_id}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-4 border-t pt-2.5 text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full bg-emerald-500" />
+                深色 本期已用
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full bg-emerald-500/35" />
+                浅色 期末预计
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-block h-2.5 w-0.5 rounded-full bg-foreground/75" />
+                当前时间进度
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 下方常驻全量订阅周期明细表 */}
@@ -427,30 +456,30 @@ export function AnalyticsSubscriptionsTable({
         <Table>
           <TableHeader>
             <TableRow className="bg-muted/30">
-              <TableHead className="text-[11px]">订阅与客户</TableHead>
+              <TableHead className="text-xs">订阅与客户</TableHead>
               <TableHead
-                className="cursor-pointer text-right text-[11px] select-none"
+                className="cursor-pointer text-right text-xs select-none"
                 onClick={() => toggleSort("days_left")}
               >
                 周期进度
                 <SortIcon k="days_left" />
               </TableHead>
-              <TableHead className="text-right text-[11px]">日 / 周限额</TableHead>
+              <TableHead className="text-right text-xs">日 / 周限额</TableHead>
               <TableHead
-                className="cursor-pointer text-right text-[11px] select-none"
+                className="cursor-pointer text-right text-xs select-none"
                 onClick={() => toggleSort("used_pct")}
               >
                 本期已用 / 总量
                 <SortIcon k="used_pct" />
               </TableHead>
               <TableHead
-                className="cursor-pointer text-right text-[11px] select-none"
+                className="cursor-pointer text-right text-xs select-none"
                 onClick={() => toggleSort("proj_pct")}
               >
                 日均与期末预计
                 <SortIcon k="proj_pct" />
               </TableHead>
-              <TableHead className="text-[11px]">预测结论</TableHead>
+              <TableHead className="text-xs">预测结论</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -481,17 +510,17 @@ export function AnalyticsSubscriptionsTable({
                     <TableCell>
                       <div className="flex flex-col gap-0.5">
                         <button type="button" onClick={() => onDetail(row.subscription_id)}
-                          className="text-left font-mono text-xs font-medium hover:underline">
+                          className="text-left font-mono text-[13px] font-medium hover:underline">
                           {subDisplayEmail(row)}
                         </button>
-                        <span className="text-[11px] text-muted-foreground">
+                        <span className="text-xs text-muted-foreground">
                           {row.group_name || `分组 #${row.group_id}`}
                           {row.total_cycles > 0 ? ` · 第 ${row.cycle_index}/${row.total_cycles} 期` : ""}
                           {refPrice ? ` · 月收 ${nativePrice(refPrice)}` : ""}
                         </span>
                       </div>
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-[13px] tabular-nums">
                       <div className="flex flex-col items-end gap-0.5">
                         <span>
                           {f && f.cycle_days > 0
@@ -499,7 +528,7 @@ export function AnalyticsSubscriptionsTable({
                             : "—"}
                         </span>
                         <span
-                          className={`text-[11px] ${
+                          className={`text-xs ${
                             row.cycle_state === "active" && daysLeft != null && daysLeft <= 7
                               ? "font-medium text-amber-700 dark:text-amber-300"
                               : "text-muted-foreground"
@@ -513,40 +542,40 @@ export function AnalyticsSubscriptionsTable({
                         </span>
                       </div>
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-[13px] tabular-nums">
                       <div className="flex flex-col items-end gap-0.5">
                         <span>
                           日 {row.daily_window.used_usd != null ? money(row.daily_window.used_usd) : "—"}
                           {row.daily_window.limit_usd != null ? ` / ${money(row.daily_window.limit_usd)}` : ""}
                         </span>
-                        <span className="text-[11px] text-muted-foreground">
+                        <span className="text-xs text-muted-foreground">
                           周 {row.weekly_window.used_usd != null ? money(row.weekly_window.used_usd) : "—"}
                           {row.weekly_window.limit_usd != null ? ` / ${money(row.weekly_window.limit_usd)}` : ""}
                         </span>
                       </div>
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-[13px] tabular-nums">
                       <div className="flex flex-col items-end gap-0.5">
                         <strong className="font-semibold">
                           {f?.used_usd != null ? money(f.used_usd) : "—"} /{" "}
                           {f?.quota_cap_usd != null ? money(f.quota_cap_usd) : "—"}
                         </strong>
-                        <span className="text-[11px] text-muted-foreground">
+                        <span className="text-xs text-muted-foreground">
                           {f?.used_pct != null ? `已占 ${Math.round(f.used_pct)}%` : "—"}
                           {f?.is_unlimited ? " · 按期望上限" : ""}
                         </span>
                       </div>
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-[13px] tabular-nums">
                       <div className="flex flex-col items-end gap-0.5">
                         <strong>
                           {f?.projected_end_usd != null ? money(f.projected_end_usd) : "—"}
                         </strong>
-                        <span className="text-[11px] text-muted-foreground">{etaText}</span>
+                        <span className="text-xs text-muted-foreground">{etaText}</span>
                       </div>
                     </TableCell>
                     <TableCell>
-                      <Badge variant="outline" className={`text-[11px] ${meta.pillClass}`}>
+                      <Badge variant="outline" className={`text-xs ${meta.pillClass}`}>
                         {meta.label}
                       </Badge>
                     </TableCell>

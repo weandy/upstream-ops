@@ -87,11 +87,12 @@ type requestSpec struct {
 	lowPriority, bypassFlight         bool
 }
 type flightKey struct {
-	method, parserTag string
-	bodyHash          [sha256.Size]byte
-	policy            cachePolicy
-	policyEpoch       uint64
-	lowPriority       bool
+	projectionRevision uint64
+	method, parserTag  string
+	bodyHash           [sha256.Size]byte
+	policy             cachePolicy
+	policyEpoch        uint64
+	lowPriority        bool
 	endpointKey
 	targetIdentity
 }
@@ -360,7 +361,8 @@ func (c *Client) fetchShared(ctx context.Context, inst TargetEndpoint, spec requ
 		c.mu.Unlock()
 		return failedFetch(meta, ErrOriginNotAllowed)
 	}
-	if token, ok := ctx.Value(analyticsTokenKey{}).(analyticsScope); ok && !c.analytics.valid(token) {
+	token, hasProjection := ctx.Value(analyticsTokenKey{}).(leafKey)
+	if hasProjection && !c.analytics.valid(token.analyticsScope) {
 		c.mu.Unlock()
 		return failedFetch(meta, ErrGenerationMismatch)
 	}
@@ -381,6 +383,13 @@ func (c *Client) fetchShared(ctx context.Context, inst TargetEndpoint, spec requ
 	}
 	key := flightKey{endpointKey: endpointKey{inst.InstanceID, spec.endpoint, spec.path}, targetIdentity: targetIdentity{baseURL, inst.Generation, inst.CredGen, inst.ProxyEnabled, sha256.Sum256([]byte(inst.APIKey))}, method: spec.method, parserTag: spec.parserTag, policy: spec.policy, bodyHash: sha256.Sum256(spec.body), policyEpoch: c.policyEpoch}
 	key.lowPriority = spec.lowPriority
+	if key.policy == cachePolicyAnalyticsLRU {
+		key.projectionRevision = c.analytics.projectionRevision(inst.InstanceID, spec.endpoint)
+		if hasProjection && token.endpoint == spec.endpoint && token.revision != key.projectionRevision {
+			c.mu.Unlock()
+			return failedFetch(meta, ErrGenerationMismatch)
+		}
+	}
 	if spec.bypassFlight {
 		runtime := c.runtime
 		privateCtx, cancel := context.WithCancel(ctx)
@@ -461,6 +470,11 @@ func (c *Client) runFlight(ctx context.Context, runtime clientRuntime, key fligh
 	defer c.mu.Unlock()
 	if c.flights[key] == flight {
 		delete(c.flights, key)
+		if key.policy == cachePolicyAnalyticsLRU && key.projectionRevision != c.analytics.projectionRevision(inst.InstanceID, key.endpoint) {
+			flight.result = failedFetch(result.meta, ErrGenerationMismatch)
+			close(flight.done)
+			return
+		}
 		if key.endpoint != EndpointHealth {
 			c.recordAdminLocked(inst, key, sentAt, &result)
 		}

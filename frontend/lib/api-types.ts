@@ -930,6 +930,17 @@ export interface GatewayUsageLog {
   source_api_key_name?: string
 }
 
+export type IPLocationKind = "public" | "private" | "loopback" | "reserved"
+
+export interface IPLocation {
+  country?: string
+  province?: string
+  city?: string
+  isp?: string
+  label: string
+  kind?: IPLocationKind
+}
+
 export interface GatewayUsagePage {
   items: GatewayUsageLog[]
   total: number
@@ -937,6 +948,7 @@ export interface GatewayUsagePage {
   page_size: number
   pages: number
   sum_cost: number
+  ip_meta?: Record<string, IPLocation>
 }
 
 export interface GatewayUsageStats {

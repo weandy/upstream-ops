@@ -93,9 +93,14 @@ func TestUsageAuditAnomalyRulesAndEvidence(t *testing.T) {
 	}
 	detailReq := UsageAuditAnomalyDetailRequest{UsageAuditAnomalyRequest: req.UsageAuditAnomalyRequest, UserID: UsageAuditID(target)}
 	detailReq.Snapshot, detailReq.ConfigOverride = list.Snapshot, nil
+	locator := &testAuditLocator{label: "fixture"}
+	f.svc.SetIPLocator(locator)
 	detail, err := f.svc.UsageAuditAnomalyUserDetail(f.ctx, f.inst.ID, detailReq)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(detail.IPMeta) != 4 || locator.calls != 4 || detail.IPMeta["2001:db8:abcd::a"].Label != "fixture" || detail.EvidenceSamples[0].IP != "" {
+		t.Fatalf("unexpected anomaly IP metadata: %+v lookups=%d", detail.IPMeta, locator.calls)
 	}
 	if !reflect.DeepEqual(item, detail.UsageAuditAnomalyUser) || !reflect.DeepEqual(list.UsageAuditAnomalyResultMeta, detail.UsageAuditAnomalyResultMeta) {
 		t.Fatalf("snapshot list and detail disagree: %+v", detail.UsageAuditAnomalyUser)

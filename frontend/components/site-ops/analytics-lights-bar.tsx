@@ -1,34 +1,27 @@
 import { CircleCheck, CircleHelp, CircleX, TriangleAlert } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { decimal } from "@/lib/format"
+import { decimal, formatBeijingTime } from "@/lib/format"
 import type {
   SiteOpsAnalyticsChannelResponse,
   SiteOpsAnalyticsConfig,
   SiteOpsAnalyticsLightsResponse,
   SiteOpsAnalyticsRiskControlLampView,
   SiteOpsAnalyticsSafetyLightLevel,
+  SiteOpsCapabilityState,
   SiteOpsFieldQualityState,
 } from "@/lib/site-ops-types"
 
-const shanghai = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "Asia/Shanghai",
-  dateStyle: "short",
-  timeStyle: "medium",
-  hourCycle: "h23",
-})
-
+/** 统一北京时间格式化（保留 analyticsTime 导出以兼容其它面板复用）。 */
 export function analyticsTime(iso?: string | null) {
-  const ms = Date.parse(iso ?? "")
-  return Number.isFinite(ms) ? shanghai.format(ms) : "—"
+  return formatBeijingTime(iso)
 }
 
 const levels = {
   green: [CircleCheck, "正常", "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"],
   amber: [TriangleAlert, "预警", "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"],
   red: [CircleX, "异常", "border-destructive/40 bg-destructive/10 text-destructive dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-300"],
-  unknown: [CircleHelp, "待确认", "text-muted-foreground"],
+  unknown: [CircleHelp, "待确认", "border-border bg-muted/40 text-muted-foreground"],
 } as const
 
 function riskLevel(risk?: SiteOpsAnalyticsRiskControlLampView): SiteOpsAnalyticsSafetyLightLevel {
@@ -47,12 +40,65 @@ function riskLevel(risk?: SiteOpsAnalyticsRiskControlLampView): SiteOpsAnalytics
   return required.every((v) => v !== null && Number.isFinite(v)) ? "green" : "unknown"
 }
 
+function channelCapsuleMeta(state?: SiteOpsCapabilityState): {
+  level: SiteOpsAnalyticsSafetyLightLevel
+  quality: SiteOpsFieldQualityState
+  detail: string
+  hint: string
+} {
+  switch (state) {
+    case "supported":
+      return {
+        level: "green",
+        quality: "trusted",
+        detail: "正常",
+        hint: "通道监控接口支持正常",
+      }
+    case "ops_disabled":
+      return {
+        level: "amber",
+        quality: "disabled",
+        detail: "未开启",
+        hint: "站点未启用通道监控 Ops 数据域",
+      }
+    case "forbidden":
+      return {
+        level: "red",
+        quality: "unauthorized",
+        detail: "未授权",
+        hint: "当前凭据无通道监控权限",
+      }
+    case "error":
+      return {
+        level: "red",
+        quality: "trusted",
+        detail: "异常",
+        hint: "通道监控探测异常",
+      }
+    case "unsupported":
+      return {
+        level: "unknown",
+        quality: "unavailable",
+        detail: "不支持",
+        hint: "目标站点版本不支持通道监控",
+      }
+    default:
+      return {
+        level: "unknown",
+        quality: "unavailable",
+        detail: "待检测",
+        hint: "尚未探测通道监控能力",
+      }
+  }
+}
+
 function StatusPill({
   title,
   level,
   quality,
   detail,
   tooltip,
+  disabled,
   onClick,
 }: {
   title: string
@@ -60,25 +106,29 @@ function StatusPill({
   quality?: SiteOpsFieldQualityState
   detail?: string
   tooltip: string
+  disabled?: boolean
   onClick?: () => void
 }) {
   const effective: SiteOpsAnalyticsSafetyLightLevel =
-    quality === "trusted" ? level : "unknown"
+    quality === "trusted" ? level : quality === "unauthorized" ? "red" : quality === "disabled" ? "amber" : "unknown"
   const [Icon, stateLabel, cls] = levels[effective]
   const suffix =
-    quality === "disabled"
+    detail ||
+    (quality === "disabled"
       ? "已关闭"
       : quality === "unauthorized"
         ? "未授权"
         : quality === "trusted"
-          ? detail || stateLabel
-          : "待确认"
+          ? stateLabel
+          : "待确认")
 
   const badge = (
     <Badge
       tabIndex={onClick ? undefined : 0}
       variant="outline"
-      className={`gap-1.5 py-1 text-xs font-medium ${cls}${onClick ? " cursor-pointer transition-opacity hover:opacity-85" : ""}`}
+      className={`h-7 gap-1.5 rounded-full px-2.5 text-xs font-medium ${cls}${
+        onClick ? " cursor-pointer transition-opacity hover:opacity-85" : ""
+      }`}
     >
       <Icon className="size-3.5 shrink-0" />
       <span>{title}</span>
@@ -92,8 +142,9 @@ function StatusPill({
         {onClick ? (
           <button
             type="button"
+            disabled={disabled}
             onClick={onClick}
-            className="inline-flex rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
           >
             {badge}
           </button>
@@ -115,6 +166,7 @@ export function AnalyticsLightsBar({
   compact = false,
   onCheck,
   onOpenRiskControl,
+  onOpenDiagnose,
 }: {
   data?: SiteOpsAnalyticsLightsResponse
   channel?: SiteOpsAnalyticsChannelResponse
@@ -122,8 +174,9 @@ export function AnalyticsLightsBar({
   busy: boolean
   disabled: boolean
   compact?: boolean
-  onCheck: () => void
+  onCheck?: () => void
   onOpenRiskControl?: () => void
+  onOpenDiagnose?: () => void
 }) {
   const risk = data?.risk_control
   const backup = data?.backup
@@ -131,11 +184,11 @@ export function AnalyticsLightsBar({
 
   const riskDetail =
     risk?.quality === "trusted" && risk.queue_usage_percent != null
-      ? `正常 · 队列 ${decimal(risk.queue_usage_percent, 0)}%`
+      ? `队列 ${decimal(risk.queue_usage_percent, 0)}%`
       : undefined
   const riskBaseTooltip = risk?.reasons?.length
     ? risk.reasons.join(" · ")
-    : `队列 ${decimal(risk?.queue_usage_percent)}% · 拦截均值 ${decimal(risk?.pre_block_avg_latency_ms)} ms · 观测于 ${analyticsTime(risk?.observed_at)}`
+    : `队列 ${decimal(risk?.queue_usage_percent)}% · 拦截均值 ${decimal(risk?.pre_block_avg_latency_ms)} ms · 观测于 ${formatBeijingTime(risk?.observed_at)}`
   const riskTooltip = onOpenRiskControl ? `${riskBaseTooltip} · 点击进入风控中心` : riskBaseTooltip
 
   const backupAge =
@@ -146,15 +199,20 @@ export function AnalyticsLightsBar({
       : undefined
   const backupDetail =
     backup?.quality === "trusted" && backup.level === "green"
-      ? backupAge
-        ? `正常 · ${backupAge}`
-        : "正常"
+      ? backupAge || "正常"
       : undefined
   const backupStatus = backup?.reasons?.length
     ? backup.reasons.join(" · ")
-    : `最近完成 ${analyticsTime(backup?.last_completed_at)} · ${backup?.backup_type || "默认备份"} · ${decimal(backup?.size_bytes == null ? null : backup.size_bytes / 1048576)} MiB`
-
+    : `最近完成 ${formatBeijingTime(backup?.last_completed_at)} · ${backup?.backup_type || "默认备份"} · ${decimal(backup?.size_bytes == null ? null : backup.size_bytes / 1048576)} MiB`
   const backupTooltip = [backupStatus, backup?.file_name].filter(Boolean).join(" · ")
+
+  const channelMeta = channelCapsuleMeta(capability?.state)
+  const channelAction = onOpenDiagnose ?? onCheck
+  const channelTooltipParts = [
+    capability?.reason || channelMeta.hint,
+    capability?.checked_at ? `探测于 ${formatBeijingTime(capability.checked_at)}` : "",
+    onOpenDiagnose ? "点击打开能力诊断抽屉" : onCheck ? "点击检测通道监控" : "",
+  ].filter(Boolean)
 
   const nearPct = config?.near_full_pct ?? 85
   const lowPct = config?.under_use_pct ?? 35
@@ -176,21 +234,15 @@ export function AnalyticsLightsBar({
         detail={backupDetail}
         tooltip={backupTooltip}
       />
-      <Button
-        variant="outline"
-        size="sm"
-        className="h-6 rounded-full border-dashed px-2 text-[11px] text-muted-foreground hover:text-foreground"
-        onClick={onCheck}
-        disabled={busy || disabled}
-      >
-        {busy
-          ? "检查通道…"
-          : capability?.state === "supported"
-            ? "通道监控正常"
-            : capability?.state === "ops_disabled"
-              ? "通道监控未开启"
-              : "检查通道监控"}
-      </Button>
+      <StatusPill
+        title="通道"
+        level={channelMeta.level}
+        quality={channelMeta.quality}
+        detail={busy ? "检测中…" : channelMeta.detail}
+        tooltip={channelTooltipParts.join(" · ")}
+        disabled={!onOpenDiagnose && (busy || disabled)}
+        onClick={channelAction}
+      />
     </div>
   )
 
@@ -204,7 +256,7 @@ export function AnalyticsLightsBar({
       className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border bg-card px-3.5 py-2.5 text-xs shadow-xs"
     >
       {pills}
-      <span className="rounded-md bg-muted/45 px-2.5 py-1 text-[11px] text-muted-foreground tabular-nums">
+      <span className="rounded-md bg-muted/45 px-2.5 py-1 text-xs text-muted-foreground tabular-nums">
         接近用满 ≥{nearPct}% · 偏低 &lt;{lowPct}% · 峰值并发每分钟采样
       </span>
     </section>

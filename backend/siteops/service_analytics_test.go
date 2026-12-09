@@ -481,3 +481,30 @@ func TestAnalyticsSyncConfigDefaultsAndWorkerLifecycle(t *testing.T) {
 		t.Fatal("worker did not stop for disabled site", err)
 	}
 }
+
+type marketQualityFixture struct{ countedAnalytics }
+
+func (c *marketQualityFixture) FetchDashboardModels(context.Context, TargetEndpoint, AnalyticsDateRange, bool) (SanitizedModelRows, UpstreamFetchMeta, error) {
+	return SanitizedModelRows{Rows: []SanitizedModelRow{{Model: "portal"}}}, c.meta(), nil
+}
+
+func (c *marketQualityFixture) FetchDashboardGroups(context.Context, TargetEndpoint, AnalyticsDateRange) (SanitizedGroupMarketRows, UpstreamFetchMeta, error) {
+	return SanitizedGroupMarketRows{Rows: []AnalyticsGroupMarketRowView{{GroupID: 10, Quality: QualityTrusted}}}, c.meta(), nil
+}
+
+func TestAnalyticsMarketRowsUseDomainQuality(t *testing.T) {
+	ctx := context.Background()
+	fixture := &marketQualityFixture{}
+	svc, _, clock := newTestSiteOpsService(t, fixture, nil)
+	fixture.now = clock.now
+	id := addTestSiteOpsInstance(t, svc, ctx).ID
+	for _, quality := range []FieldQualityState{QualityTrusted, QualityStale} {
+		got, err := svc.GetAnalyticsMarket(ctx, id, "7d", false, quality == QualityStale)
+		if err != nil || len(got.Models) != 1 || len(got.Groups) != 1 ||
+			got.Models[0].Quality != quality || got.Groups[0].Quality != quality ||
+			got.Domains["models"].Quality != quality || got.Domains["market_groups"].Quality != quality {
+			t.Fatalf("unexpected market quality: %+v %v", got, err)
+		}
+		clock.add(11 * time.Minute)
+	}
+}

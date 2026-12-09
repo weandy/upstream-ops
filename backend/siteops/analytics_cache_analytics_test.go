@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bejix/upstream-ops/backend/storage"
 )
 
 func waitAnalytics(t *testing.T, ok func() bool) {
@@ -222,5 +224,73 @@ func TestAnalyticsCacheStaleFallback(t *testing.T) {
 	})
 	if !errors.Is(err, ErrUnauthorized) {
 		t.Fatal("authorization failures must be reported", err)
+	}
+}
+
+type endpointInvalidationStore struct {
+	AnalyticsSnapshotStore
+	row      *storage.SiteOpsAnalyticsSnapshot
+	clearErr error
+}
+
+func (s *endpointInvalidationStore) GetAnalyticsSnapshot(context.Context, uint, string, string, string, string) (*storage.SiteOpsAnalyticsSnapshot, error) {
+	return s.row, nil
+}
+func (s *endpointInvalidationStore) UpsertAnalyticsSnapshot(_ context.Context, _ int64, row storage.SiteOpsAnalyticsSnapshot) error {
+	s.row = &row
+	return nil
+}
+func (s *endpointInvalidationStore) ClearAnalyticsSnapshots(context.Context, uint, int64, string, string) error {
+	if s.clearErr == nil {
+		s.row = nil
+	}
+	return s.clearErr
+}
+
+func TestAnalyticsEndpointMutationFencesInFlightAndDisk(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cache := newAnalyticsCache(time.Now)
+	key := newLeafKey(cache.scope(1, 1, 1), EndpointRiskControlStatus, "GET", nil)
+	disk := &endpointInvalidationStore{row: &storage.SiteOpsAnalyticsSnapshot{
+		PayloadJSON: `"disk-old"`, ObservedAt: time.Now().Add(-time.Hour), VerifiedAt: time.Now().Add(-time.Hour),
+	}, clearErr: errors.New("disk deletion failed")}
+	cache.store = disk
+	oldStarted := make(chan struct{})
+	oldRelease := make(chan struct{})
+	oldDone := make(chan error, 1)
+	go func() {
+		_, _, _, err := loadProjection(ctx, cache, key, leafOptions{force: true}, func(context.Context) (string, UpstreamFetchMeta, error) {
+			close(oldStarted)
+			select {
+			case <-oldRelease:
+			case <-ctx.Done():
+			}
+			return "stale in flight", UpstreamFetchMeta{}, nil
+		})
+		oldDone <- err
+	}()
+	waitSiteOpsSignal(t, ctx, oldStarted)
+	if err := cache.invalidateEndpoints(ctx, key.id, key.gen, key.binding, key.endpoint); !errors.Is(err, disk.clearErr) {
+		t.Fatalf("unexpected deletion error: %v", err)
+	}
+	fresh := func(context.Context) (string, UpstreamFetchMeta, error) {
+		return "post-mutation", UpstreamFetchMeta{}, nil
+	}
+	if _, _, _, err := loadProjection(ctx, cache, key, leafOptions{only: true}, fresh); !errors.Is(err, errProjectionMiss) {
+		t.Fatalf("stale disk row was readable: %v", err)
+	}
+	got, _, hit, err := loadProjection(ctx, cache, key, leafOptions{}, fresh)
+	if err != nil || hit || got != "post-mutation" {
+		t.Fatalf("new request joined old flight: %q %v %v", got, hit, err)
+	}
+	close(oldRelease)
+	if err := <-oldDone; !errors.Is(err, ErrGenerationMismatch) {
+		t.Fatalf("old request committed: %v", err)
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if disk.row == nil || disk.row.PayloadJSON != `"post-mutation"` {
+		t.Fatalf("old request overwrote the stored projection: %+v", disk.row)
 	}
 }

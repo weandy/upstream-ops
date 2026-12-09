@@ -28,7 +28,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { decimal, formatDurationMS } from "@/lib/format"
+import { decimal, formatBeijingTime, formatDurationMS } from "@/lib/format"
 import type {
   SiteOpsDailyReportPreview,
   SiteOpsDailyReportSendResult,
@@ -52,24 +52,6 @@ export interface EventsTimelinePanelProps {
 
 type StateFilter = "all" | "firing" | "resolved"
 type SeverityFilter = "all" | "critical" | "warning" | "info"
-
-function formatUTC8DateTime(iso?: string | null): string {
-  if (!iso) return "-"
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return "-"
-  const parts = new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(d)
-  const map = new Map(parts.map((part) => [part.type, part.value]))
-  return `${map.get("year")}/${map.get("month")}/${map.get("day")} ${map.get("hour")}:${map.get("minute")}:${map.get("second")}`
-}
 
 function SeverityBadge({ severity }: { severity: SiteOpsEventSeverity }) {
   switch (severity) {
@@ -187,11 +169,11 @@ function DeliveryRow({ delivery }: { delivery: SiteOpsEventDelivery }) {
           {delivery.channel_name || `渠道 #${delivery.notify_channel_id}`}
         </span>
         {delivery.channel_type ? (
-          <Badge variant="secondary" className="text-[10px]">
+          <Badge variant="secondary" className="text-xs">
             {delivery.channel_type}
           </Badge>
         ) : null}
-        <Badge variant="outline" className="text-[10px]">
+        <Badge variant="outline" className="text-xs">
           {deliveryKindLabel(delivery.delivery_kind)}
         </Badge>
         <DeliveryStatusBadge status={delivery.status} hasNextRetry={!!delivery.next_retry_at} />
@@ -201,10 +183,10 @@ function DeliveryRow({ delivery }: { delivery: SiteOpsEventDelivery }) {
       </div>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
         {delivery.sent_at ? (
-          <span className="tabular-nums">送达 {formatUTC8DateTime(delivery.sent_at)}</span>
+          <span className="tabular-nums">送达 {formatBeijingTime(delivery.sent_at)}</span>
         ) : null}
         {delivery.next_retry_at ? (
-          <span className="tabular-nums">下次重试 {formatUTC8DateTime(delivery.next_retry_at)}</span>
+          <span className="tabular-nums">下次重试 {formatBeijingTime(delivery.next_retry_at)}</span>
         ) : null}
         {delivery.last_error ? (
           <span
@@ -239,20 +221,20 @@ function EventCard({ event }: { event: SiteOpsEventItem }) {
           <SeverityBadge severity={event.severity} />
           <EventStateBadge state={event.state} />
           {event.resource_key ? (
-            <span className="rounded-md border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+            <span className="rounded-md border bg-muted/40 px-2 py-0.5 font-mono text-xs text-muted-foreground">
               {event.resource_key}
             </span>
           ) : null}
           {event.consecutive_hits > 1 ? (
-            <Badge variant="secondary" className="text-[11px] tabular-nums">
+            <Badge variant="secondary" className="text-xs tabular-nums">
               连续命中 {event.consecutive_hits} 次
             </Badge>
           ) : null}
         </div>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
-          <span>触发 {formatUTC8DateTime(event.fired_at)}</span>
+          <span>触发 {formatBeijingTime(event.fired_at)}</span>
           {event.resolved_at ? (
-            <span>恢复 {formatUTC8DateTime(event.resolved_at)}</span>
+            <span>恢复 {formatBeijingTime(event.resolved_at)}</span>
           ) : null}
         </div>
       </div>
@@ -260,15 +242,15 @@ function EventCard({ event }: { event: SiteOpsEventItem }) {
       <div className="space-y-1">
         <h3 className="text-sm font-semibold tracking-tight">{event.title}</h3>
         {event.summary ? (
-          <p className="text-xs leading-relaxed text-muted-foreground">{event.summary}</p>
+          <p className="text-[13px] leading-relaxed text-muted-foreground">{event.summary}</p>
         ) : null}
       </div>
 
       {event.required_domains && event.required_domains.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
           <span className="text-muted-foreground">依赖数据域：</span>
           {event.required_domains.map((domain) => (
-            <Badge key={domain} variant="outline" className="font-mono text-[10px]">
+            <Badge key={domain} variant="outline" className="font-mono text-xs">
               {domain}
             </Badge>
           ))}
@@ -449,11 +431,6 @@ export function EventsTimelinePanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="outline" className="h-8 gap-1.5 text-xs" onClick={onReload} disabled={loading}>
-            <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
-            刷新
-          </Button>
-
           <Button size="sm" className="h-8 gap-1.5 text-xs" onClick={() => { void handleOpenReportPreview() }}>
             <FileText className="size-3.5" />
             预览昨日日报
@@ -507,7 +484,7 @@ export function EventsTimelinePanel({
                 </DialogTitle>
                 <DialogDescription className="mt-0.5 text-xs">
                   {reportPreview
-                    ? `统计日（UTC+8）：${reportPreview.date_utc8} · 生成于 ${formatUTC8DateTime(reportPreview.generated_at)}`
+                    ? `统计日（UTC+8）：${reportPreview.date_utc8} · 生成于 ${formatBeijingTime(reportPreview.generated_at)}`
                     : "正在生成昨日 24 小时同窗聚合运维简报…"}
                 </DialogDescription>
               </div>
@@ -540,8 +517,8 @@ export function EventsTimelinePanel({
               <div className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
                   <span>
-                    统计窗口（UTC+8）：{formatUTC8DateTime(metrics.window_start_utc8)} ~{" "}
-                    {formatUTC8DateTime(metrics.window_end_utc8)}
+                    统计窗口（UTC+8）：{formatBeijingTime(metrics.window_start_utc8)} ~{" "}
+                    {formatBeijingTime(metrics.window_end_utc8)}
                   </span>
                   <span>
                     可达样本 {metrics.reachable_sample_count} / {metrics.sample_count}

@@ -995,7 +995,7 @@ func (s *Service) GetAnalyticsMarket(ctx context.Context, id uint, span string, 
 		}
 		for _, m := range models.Rows {
 			x := m.Stats
-			v := AnalyticsModelRowView{Model: m.Model, Requests: x.Requests, StandardUSD: x.Standard, ActualUSD: x.Actual, AccountUSD: x.Account, HasCostSpread: costSpread(x.Actual, x.Account), Cache: x.Tokens, Quality: QualityTrusted}
+			v := AnalyticsModelRowView{Model: m.Model, Requests: x.Requests, StandardUSD: x.Standard, ActualUSD: x.Actual, AccountUSD: x.Account, HasCostSpread: costSpread(x.Actual, x.Account), Cache: x.Tokens, Quality: r.meta.Domains["models"].Quality}
 			n, ok := counts[m.Model]
 			if modelSnapshot.Range == mismatchSnapshot.Range && r.meta.Domains["model_mismatches"].ObservedAt != nil {
 				v.HasMismatch = ok || unknown[m.Model]
@@ -1011,6 +1011,7 @@ func (s *Service) GetAnalyticsMarket(ctx context.Context, id uint, span string, 
 		out.HasCostSpread = costSpread(out.TotalActualUSD, out.TotalAccountUSD)
 		for i := range out.Groups {
 			g := &out.Groups[i]
+			g.Quality = r.meta.Domains["market_groups"].Quality
 			info := meta[g.GroupID]
 			g.Platform, g.RateMultiplier = info.Platform, info.RateMultiplier
 			if info.SubscriptionType != nil {

@@ -1,6 +1,10 @@
 package siteops
 
-import "time"
+import (
+	"time"
+
+	"github.com/bejix/upstream-ops/backend/ipgeo"
+)
 
 type UsageAuditAnomalyThresholds struct {
 	MinUserRequests      int `json:"min_user_requests"`
@@ -183,6 +187,7 @@ type UsageAuditAnomalyKeyBreakdown struct {
 }
 
 type UsageAuditAnomalyDetailResult struct {
+	IPMeta map[string]ipgeo.Location `json:"ip_meta,omitempty"`
 	UsageAuditAnomalyResultMeta
 	UsageAuditAnomalyUser
 	CollisionWindows []UsageAuditAnomalyCollisionWindow `json:"collision_windows"`

@@ -70,17 +70,17 @@ func (s *Service) wrapRiskControlError(ctx context.Context, inst storage.SiteOps
 	return err
 }
 
-func (s *Service) invalidateRiskControlCaches(ctx context.Context, inst storage.SiteOpsInstance, endpoints ...string) {
+func (s *Service) invalidateRiskControlCaches(ctx context.Context, inst storage.SiteOpsInstance, endpoints ...string) error {
 	if s.analytics == nil {
-		return
+		return nil
 	}
 	binding := analyticsTargetBinding(inst.BaseURL)
 	if base, err := s.deps.Validator.ValidateBaseURL(inst.BaseURL); err == nil && base != "" {
 		binding = analyticsTargetBinding(base)
 	}
-	for _, ep := range endpoints {
-		s.analytics.invalidateEndpoint(ctx, inst.ID, inst.Generation, binding, ep)
-	}
+	invalidateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return s.analytics.invalidateEndpoints(invalidateCtx, inst.ID, inst.Generation, binding, endpoints...)
 }
 
 func (s *Service) GetRiskControlStatus(ctx context.Context, id uint) (*RiskControlStatus, error) {
@@ -168,7 +168,9 @@ func (s *Service) UpdateRiskControlConfig(ctx context.Context, id uint, in Updat
 	if err != nil {
 		return nil, s.wrapRiskControlError(ctx, inst, meta, err)
 	}
-	s.invalidateRiskControlCaches(ctx, inst, EndpointRiskControlStatus)
+	if err := s.invalidateRiskControlCaches(ctx, inst, EndpointRiskControlStatus); err != nil {
+		return nil, err
+	}
 	if s.deps.Log != nil {
 		s.deps.Log.Info("site-ops risk-control config updated",
 			"instance_id", inst.ID,
@@ -278,7 +280,9 @@ func (s *Service) UnbanRiskControlUser(ctx context.Context, id uint, userID int6
 	if err != nil {
 		return nil, s.wrapRiskControlError(ctx, inst, meta, err)
 	}
-	s.invalidateRiskControlCaches(ctx, inst, EndpointRiskControlStatus, EndpointUsersPage)
+	if err := s.invalidateRiskControlCaches(ctx, inst, EndpointRiskControlStatus, EndpointUsersPage); err != nil {
+		return nil, err
+	}
 	if s.deps.Log != nil {
 		s.deps.Log.Info("site-ops risk-control user unbanned",
 			"instance_id", inst.ID,
@@ -303,7 +307,9 @@ func (s *Service) DeleteRiskControlHash(ctx context.Context, id uint, inputHash 
 	if err != nil {
 		return nil, s.wrapRiskControlError(ctx, inst, meta, err)
 	}
-	s.invalidateRiskControlCaches(ctx, inst, EndpointRiskControlStatus)
+	if err := s.invalidateRiskControlCaches(ctx, inst, EndpointRiskControlStatus); err != nil {
+		return nil, err
+	}
 	if s.deps.Log != nil {
 		prefix := hash
 		if len(prefix) > 12 {
@@ -328,7 +334,9 @@ func (s *Service) ClearRiskControlHashes(ctx context.Context, id uint) (*RiskCon
 	if err != nil {
 		return nil, s.wrapRiskControlError(ctx, inst, meta, err)
 	}
-	s.invalidateRiskControlCaches(ctx, inst, EndpointRiskControlStatus)
+	if err := s.invalidateRiskControlCaches(ctx, inst, EndpointRiskControlStatus); err != nil {
+		return nil, err
+	}
 	if s.deps.Log != nil {
 		s.deps.Log.Info("site-ops risk-control hashes cleared",
 			"instance_id", inst.ID,

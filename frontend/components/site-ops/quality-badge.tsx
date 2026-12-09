@@ -98,10 +98,13 @@ export function MetricNote({ label, children }: { label: string; children: React
 export function FieldQualityBadge({
   quality = "unavailable",
   reason,
+  showTrusted = false,
 }: {
   quality?: SiteOpsFieldQualityState
   reason?: string
+  showTrusted?: boolean
 }) {
+  if (quality === "trusted" && !showTrusted) return null
   const [label, description] = qualityLabels[quality] ?? qualityLabels.unavailable
   const toneClass =
     quality === "trusted"
@@ -114,19 +117,23 @@ export function FieldQualityBadge({
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Badge tabIndex={0} variant="outline" className={`font-medium ${toneClass}`}>
+        <Badge tabIndex={0} variant="outline" className={`text-xs font-medium ${toneClass}`}>
           {label}
         </Badge>
       </TooltipTrigger>
-      <TooltipContent className="max-w-xs">{reason || description}</TooltipContent>
+      <TooltipContent className="max-w-xs text-xs">{reason || description}</TooltipContent>
     </Tooltip>
   )
+}
+
+export function instanceStatusDotClass(status: SiteOpsInstanceStatus): string {
+  return (statusLabels[status] ?? statusLabels.pending)[1]
 }
 
 export function InstanceStatusBadge({ status }: { status: SiteOpsInstanceStatus }) {
   const [label, dotColor, badgeClass] = statusLabels[status] ?? statusLabels.pending
   return (
-    <Badge variant="outline" className={`gap-1.5 font-medium ${badgeClass}`}>
+    <Badge variant="outline" className={`gap-1.5 text-xs font-medium ${badgeClass}`}>
       <span aria-hidden="true" className={`size-1.5 rounded-full ${dotColor}`} />
       {label}
     </Badge>
@@ -136,7 +143,7 @@ export function InstanceStatusBadge({ status }: { status: SiteOpsInstanceStatus 
 export function CapabilityStateBadge({ state }: { state: SiteOpsCapabilityState }) {
   const [label, badgeClass] = capabilityMeta[state] ?? capabilityMeta.unknown
   return (
-    <Badge variant="outline" className={`font-medium ${badgeClass}`}>
+    <Badge variant="outline" className={`text-xs font-medium ${badgeClass}`}>
       {label}
     </Badge>
   )

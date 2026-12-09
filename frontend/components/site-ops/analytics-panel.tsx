@@ -12,8 +12,8 @@ import {
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { formatBeijingRelative, formatBeijingTime } from "@/lib/format"
 import {
-  analyticsElapsed,
   analyticsObservedAt,
   analyticsSyncIntervalLabel,
   defaultAnalyticsSyncSeconds,
@@ -52,7 +52,7 @@ import type {
   SiteOpsInstanceView,
 } from "@/lib/site-ops-types"
 import { AnalyticsDetailSheet } from "./analytics-detail-sheet"
-import { AnalyticsLightsBar, analyticsTime } from "./analytics-lights-bar"
+import { AnalyticsLightsBar } from "./analytics-lights-bar"
 import { AnalyticsMarketPanel } from "./analytics-market-panel"
 import {
   AnalyticsPricingDialog,
@@ -226,6 +226,7 @@ type Props = {
   onComposeMail?: (userIds: number[], sourceLabel: string) => void
   onOpenUsageAudit?: (seed: { userIds?: string[]; apiKeyId?: string; preset?: UsageAuditPreset }) => void
   onOpenRiskControl?: () => void
+  onOpenDiagnose?: () => void
 }
 
 export function AnalyticsPanel(props: Props) {
@@ -255,6 +256,7 @@ function AnalyticsSession({
   onComposeMail,
   onOpenUsageAudit,
   onOpenRiskControl,
+  onOpenDiagnose,
   onScopeError,
 }: Props & { onScopeError: (message: string) => void }) {
   const { id, generation } = instance
@@ -564,74 +566,34 @@ function AnalyticsSession({
   return (
     <div className="min-w-0 space-y-3.5">
       <Tabs value={view} onValueChange={(value) => switchView(value as View)} className="space-y-3.5">
-        {/* 统一顶部控制卡：视图切换 + 同步/设置按钮 + 状态胶囊 */}
-        <section className="space-y-2.5 rounded-xl border bg-card px-3.5 py-3 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <TabsList className="h-auto w-fit max-w-full flex-wrap justify-start gap-1 rounded-lg bg-muted/70 p-0.5">
-              <TabsTrigger value="users" className="flex-none gap-1.5 rounded-md px-3 py-1 text-xs data-[state=active]:shadow-xs">
+        {/* 单行工具栏：左 3 子视图切换 + 状态灯紧凑胶囊，右新鲜度胶囊 + 强制同步 + 设置图标 */}
+        <section className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card px-3 py-2 shadow-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <TabsList className="h-auto w-fit max-w-full flex-wrap justify-start gap-0.5 rounded-lg border bg-muted/50 p-0.5">
+              <TabsTrigger
+                value="users"
+                className="flex-none gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
+              >
                 <Users className="size-3.5" />
                 客户明细
               </TabsTrigger>
-              <TabsTrigger value="subscriptions" className="flex-none gap-1.5 rounded-md px-3 py-1 text-xs data-[state=active]:shadow-xs">
+              <TabsTrigger
+                value="subscriptions"
+                className="flex-none gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
+              >
                 <CalendarClock className="size-3.5" />
                 订阅周期预测
               </TabsTrigger>
-              <TabsTrigger value="market" className="flex-none gap-1.5 rounded-md px-3 py-1 text-xs data-[state=active]:shadow-xs">
+              <TabsTrigger
+                value="market"
+                className="flex-none gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
+              >
                 <BarChart3 className="size-3.5" />
                 模型与分组
               </TabsTrigger>
             </TabsList>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-7 gap-1.5 text-xs"
-                onClick={() => openPricing()}
-              >
-                <SlidersHorizontal className="size-3.5" />
-                同步与预测设置
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-7 gap-1.5 text-xs"
-                disabled={backingOff || lights.entries.lights?.busy || visible?.busy}
-                onClick={refreshView}
-              >
-                <RefreshCw className={`size-3.5 ${visible?.busy ? "animate-spin" : ""}`} />
-                刷新数据
-              </Button>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-[11px] text-muted-foreground">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <div tabIndex={0} className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <Clock3 className="size-3.5 text-primary" aria-hidden />
-                  <span className="font-medium text-foreground">
-                    上次同步：
-                    {latestTime ? (
-                      <time dateTime={latestTime} className="tabular-nums">
-                        {analyticsTime(latestTime)}（{analyticsElapsed(latest, now)}）
-                      </time>
-                    ) : (
-                      "暂无快照"
-                    )}
-                  </span>
-                  <span>· 自动同步：{analyticsSyncIntervalLabel(syncSeconds)}</span>
-                </div>
-              </TooltipTrigger>
-              <TooltipContent>
-                <ul className="space-y-1 text-xs tabular-nums">
-                  {([["风控", riskAt], ["备份", backupAt], ["客户", usersAt],
-                    ["订阅", subsAt], ["大盘", marketAt]] as const).map(([label, at]) => (
-                    <li key={label}>{label}：{analyticsTime(at === undefined ? undefined : new Date(at).toISOString())}</li>
-                  ))}
-                </ul>
-              </TooltipContent>
-            </Tooltip>
+            <span aria-hidden="true" className="hidden h-5 w-px bg-border/80 md:inline-block" />
 
             <AnalyticsLightsBar
               compact
@@ -642,7 +604,69 @@ function AnalyticsSession({
               disabled={backingOff}
               onCheck={checkChannel}
               onOpenRiskControl={onOpenRiskControl}
+              onOpenDiagnose={onOpenDiagnose}
             />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <div
+                  tabIndex={0}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border/80 bg-muted/35 px-2.5 text-xs text-muted-foreground tabular-nums"
+                >
+                  <Clock3 className="size-3.5 text-primary" aria-hidden />
+                  <span>
+                    {latestTime ? (
+                      <time dateTime={latestTime}>
+                        更新于 {formatBeijingRelative(latestTime, now)}
+                      </time>
+                    ) : (
+                      "暂无快照"
+                    )}
+                  </span>
+                </div>
+              </TooltipTrigger>
+              <TooltipContent className="space-y-1.5 text-xs tabular-nums">
+                <p className="font-medium text-foreground">
+                  上次同步：{formatBeijingTime(latestTime)} · 自动同步：{analyticsSyncIntervalLabel(syncSeconds)}
+                </p>
+                <ul className="space-y-0.5 text-muted-foreground">
+                  {([["风控", riskAt], ["备份", backupAt], ["客户", usersAt],
+                    ["订阅", subsAt], ["大盘", marketAt]] as const).map(([label, at]) => (
+                    <li key={label}>{label}：{formatBeijingTime(at)}</li>
+                  ))}
+                </ul>
+              </TooltipContent>
+            </Tooltip>
+
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 gap-1.5 text-xs font-medium"
+              disabled={backingOff || lights.entries.lights?.busy || visible?.busy}
+              onClick={refreshView}
+            >
+              <RefreshCw className={`size-3.5 ${visible?.busy || lights.entries.lights?.busy ? "animate-spin" : ""}`} />
+              强制同步
+            </Button>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant="outline"
+                  className="size-8"
+                  aria-label="同步与预测设置"
+                  onClick={() => openPricing()}
+                >
+                  <SlidersHorizontal className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" className="text-xs">
+                同步与预测设置（{analyticsSyncIntervalLabel(syncSeconds)}）
+              </TooltipContent>
+            </Tooltip>
           </div>
         </section>
 
@@ -650,7 +674,7 @@ function AnalyticsSession({
           <div role="status" className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 tabular-nums dark:text-amber-200">
             <AlertTriangle className="size-3.5 shrink-0" />
             <span>
-              上游触发限流退避至 {analyticsTime(new Date(backoff).toISOString())} · 剩余{" "}
+              上游触发限流退避至 {formatBeijingTime(backoff)} · 剩余{" "}
               {Math.ceil((backoff - now) / 1000)} 秒
             </span>
           </div>

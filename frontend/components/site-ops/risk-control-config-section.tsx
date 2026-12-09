@@ -861,18 +861,12 @@ export function RiskControlConfigSection({
 
   return (
     <div className="space-y-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        {error ? (
-          <div role="alert" className="flex items-center gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            <ShieldAlert className="size-3.5 shrink-0" />
-            <span>{error}</span>
-          </div>
-        ) : <span />}
-        <Button size="sm" variant="outline" className="h-8 gap-1.5 text-xs" onClick={onReload} disabled={loading}>
-          <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
-          从上游重载配置
-        </Button>
-      </div>
+      {error && (
+        <div role="alert" className="flex items-center gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          <ShieldAlert className="size-3.5 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
       <RiskControlConfigForm
         key={`${instanceId}:${configVersion}:${resetCount}`}
         instanceId={instanceId}

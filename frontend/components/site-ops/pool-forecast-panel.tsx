@@ -30,7 +30,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { decimal } from "@/lib/format"
+import { decimal, formatBeijingTime } from "@/lib/format"
 import type {
   SiteOpsAccountForecastView,
   SiteOpsFieldQualityState,
@@ -66,24 +66,6 @@ const defaultPassiveMatrixNote =
   "当前站点暂无通过纯被动只读证明矩阵的订阅号。为避免对未证实平台触发主动上游请求或写副作用，系统不会盲目调用 usage/batch 自动拉取。"
 const expiresSeparationNote =
   "账号本身到期时间（expires_at）独立于各用量窗口重置时间（resets_at），两者不混用。"
-
-function formatUTC8DateTime(iso?: string | null): string {
-  if (!iso) return "—"
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return "—"
-  const parts = new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(d)
-  const map = new Map(parts.map((part) => [part.type, part.value]))
-  return `${map.get("year")}/${map.get("month")}/${map.get("day")} ${map.get("hour")}:${map.get("minute")}:${map.get("second")}`
-}
 
 function formatWindowKey(key?: string): string {
   if (!key) return "—"
@@ -383,7 +365,7 @@ function WindowDetailSubtable({ windows }: { windows: SiteOpsWindowForecastView[
                 </TableCell>
                 <TableCell className="py-2 text-xs tabular-nums">
                   <div className="flex flex-col">
-                    <span className="whitespace-nowrap">{formatUTC8DateTime(win.resets_at)}</span>
+                    <span className="whitespace-nowrap">{formatBeijingTime(win.resets_at)}</span>
                     {win.remaining_seconds > 0 ? (
                       <span className="text-[11px] text-muted-foreground">
                         距重置 {formatDurationSeconds(win.remaining_seconds)}
@@ -508,12 +490,6 @@ export function PoolForecastPanel({
             当前站点 {data.unverified_count} 个订阅号未开启上游额度自动拉取，{data.excluded_payg_count} 个为按量账号；此处直接展示实际消耗与单并发产出。
           </span>
         </div>
-        {onReload && (
-          <Button size="sm" variant="outline" className="h-7 gap-1.5 bg-background/70 text-xs" onClick={onReload} disabled={loading}>
-            <RefreshCw className={`size-3 ${loading ? "animate-spin" : ""}`} />
-            刷新
-          </Button>
-        )}
       </div>
     )
   }
@@ -528,16 +504,10 @@ export function PoolForecastPanel({
           <h2 className="text-sm font-semibold tracking-tight">上游号池额度预测</h2>
           <FieldQualityBadge quality={trustState} />
           <MetricNote label="窗口重置说明">{resetNote}</MetricNote>
-          <span className="text-xs text-muted-foreground tabular-nums">
-            观测 {formatUTC8DateTime(data.observed_at)}
-          </span>
         </div>
-        {onReload && (
-          <Button size="sm" variant="outline" className="h-8 gap-1.5 text-xs" onClick={onReload} disabled={loading}>
-            <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
-            刷新
-          </Button>
-        )}
+        <span className="text-xs text-muted-foreground tabular-nums">
+          观测 {formatBeijingTime(data.observed_at)}
+        </span>
       </header>
 
       {error && (
@@ -814,14 +784,14 @@ export function PoolForecastPanel({
           <TableHeader>
             <TableRow className="bg-muted/30">
               <TableHead className="w-8" />
-              <TableHead className="text-[11px]">账号 / ID</TableHead>
-              <TableHead className="text-[11px]">平台 / 类型</TableHead>
-              <TableHead className="text-[11px]">被动准入态</TableHead>
-              <TableHead className="text-[11px]">综合预测 / 置信度</TableHead>
-              <TableHead className="text-[11px]">最早阻塞窗</TableHead>
-              <TableHead className="text-[11px]">距耗尽 ETA / 距重置余量</TableHead>
-              <TableHead className="text-[11px]">窗口利用率概览</TableHead>
-              <TableHead className="text-[11px]">
+              <TableHead className="text-xs">账号 / ID</TableHead>
+              <TableHead className="text-xs">平台 / 类型</TableHead>
+              <TableHead className="text-xs">被动准入态</TableHead>
+              <TableHead className="text-xs">综合预测 / 置信度</TableHead>
+              <TableHead className="text-xs">最早阻塞窗</TableHead>
+              <TableHead className="text-xs">距耗尽 ETA / 距重置余量</TableHead>
+              <TableHead className="text-xs">窗口利用率概览</TableHead>
+              <TableHead className="text-xs">
                 <span className="inline-flex items-center gap-1">
                   账号到期（UTC+8）
                   <MetricNote label="账号到期与窗口重置口径分离">
@@ -971,7 +941,7 @@ export function PoolForecastPanel({
                         )}
                       </TableCell>
                       <TableCell className="text-xs whitespace-nowrap text-muted-foreground tabular-nums">
-                        {formatUTC8DateTime(account.expires_at)}
+                        {formatBeijingTime(account.expires_at)}
                       </TableCell>
                     </TableRow>
                     {expanded && hasWindows && (

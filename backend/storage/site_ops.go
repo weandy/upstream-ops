@@ -216,11 +216,6 @@ func (s *SiteOpsStore) CommitCollection(ctx context.Context, id uint, generation
 		snapshot.ID, snapshot.InstanceID = 0, id
 		snapshot.ObservedAt, snapshot.VerifiedAt = snap.ObservedAt.UTC(), snap.VerifiedAt.UTC()
 	}
-	rows := append([]SiteOpsGroupSnapshot(nil), groups...)
-	for i := range rows {
-		rows[i].ID, rows[i].InstanceID = 0, id
-		rows[i].ObservedAt = rows[i].ObservedAt.UTC()
-	}
 	columns := patch.columns()
 	return s.collectionTx(ctx, id, generation, patch, columns, func(tx *gorm.DB) error {
 		if len(columns) > 0 {
@@ -235,16 +230,25 @@ func (s *SiteOpsStore) CommitCollection(ctx context.Context, id uint, generation
 				return err
 			}
 		}
-		if len(rows) == 0 {
-			return nil
-		}
-		return tx.Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "instance_id"}, {Name: "group_id"}, {Name: "observed_at"}}, UpdateAll: true,
-		}).CreateInBatches(&rows, 50).Error
+		return upsertCollectionGroups(tx, id, groups)
 	})
 }
 
-func (s *SiteOpsStore) TouchSnapshotVerified(ctx context.Context, id uint, generation int64, verifiedAt time.Time, patch SiteOpsRuntimePatch) error {
+func upsertCollectionGroups(tx *gorm.DB, id uint, groups []SiteOpsGroupSnapshot) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	rows := append([]SiteOpsGroupSnapshot(nil), groups...)
+	for i := range rows {
+		rows[i].ID, rows[i].InstanceID = 0, id
+		rows[i].ObservedAt = rows[i].ObservedAt.UTC()
+	}
+	return tx.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "instance_id"}, {Name: "group_id"}, {Name: "observed_at"}}, UpdateAll: true,
+	}).CreateInBatches(&rows, 50).Error
+}
+
+func (s *SiteOpsStore) TouchSnapshotVerified(ctx context.Context, id uint, generation int64, verifiedAt time.Time, patch SiteOpsRuntimePatch, groups ...SiteOpsGroupSnapshot) error {
 	verifiedAt = verifiedAt.UTC()
 	columns := patch.columns()
 	delete(columns, "last_observed_at")
@@ -259,7 +263,10 @@ func (s *SiteOpsStore) TouchSnapshotVerified(ctx context.Context, id uint, gener
 		if err := tx.Model(&SiteOpsSnapshot{}).Where("id = ?", ids[0]).Update("verified_at", verifiedAt).Error; err != nil {
 			return err
 		}
-		return tx.Model(&SiteOpsInstance{}).Where("id = ?", id).Updates(columns).Error
+		if err := tx.Model(&SiteOpsInstance{}).Where("id = ?", id).Updates(columns).Error; err != nil {
+			return err
+		}
+		return upsertCollectionGroups(tx, id, groups)
 	})
 }
 
@@ -319,6 +326,23 @@ func (s *SiteOpsStore) DeleteSnapshotsBeforeChunked(ctx context.Context, cutoff 
 
 func (s *SiteOpsStore) DeleteGroupSnapshotsBeforeChunked(ctx context.Context, cutoff time.Time, batchSize, maxRows int, maxDuration time.Duration) (int64, error) {
 	return s.deleteBeforeChunkedByColumn(ctx, &SiteOpsGroupSnapshot{}, "observed_at", cutoff, batchSize, maxRows, maxDuration)
+}
+
+func (s *SiteOpsStore) CountFiringEvents(ctx context.Context) (map[uint]int, error) {
+	var rows []struct {
+		InstanceID uint
+		Total      int
+	}
+	if err := s.db.WithContext(ctx).Model(&SiteOpsEvent{}).
+		Select("instance_id, COUNT(*) AS total").Where("state = ?", "firing").
+		Group("instance_id").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[uint]int, len(rows))
+	for _, row := range rows {
+		out[row.InstanceID] = row.Total
+	}
+	return out, nil
 }
 
 func (s *SiteOpsStore) ListActiveEvents(ctx context.Context, instanceID uint) ([]SiteOpsEvent, error) {

@@ -108,6 +108,7 @@ export function MonitorHeader() {
   }
 
   const isDark = mounted && theme === "dark"
+  const isSiteOpsRoute = location.pathname.startsWith("/site-ops")
 
   return (
     <header className="sticky top-0 z-20 border-b border-border bg-background/95 backdrop-blur-sm">
@@ -149,45 +150,49 @@ export function MonitorHeader() {
 
         {/* right: actions */}
         <div className="flex shrink-0 items-center gap-1 sm:gap-3">
-          {/* desktop: last collected + refresh */}
-          <div className="hidden items-center gap-2 sm:flex">
-            <span className="text-xs text-muted-foreground">
-              {"上次采集 "}
-              <span className="font-medium text-foreground">{relativeTime(lastCollectedAt)}</span>
-            </span>
-            <Tooltip delayDuration={200}>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={handleRefresh}
-                  disabled={syncing}
-                  className="gap-1.5 border-border bg-background text-foreground hover:bg-muted"
-                  aria-label="刷新视图"
-                >
-                  <RefreshCw className={cn("size-3.5", syncing && "animate-spin")} />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent side="bottom" className="max-w-xs text-xs">
-                <p>{"重新拉取最新的快照数据。"}</p>
-                <p className="mt-1 text-muted-foreground">
-                  {"提示：实际采集由后台定时任务执行，如需立即采集请到具体渠道点 \"同步\"。"}
-                </p>
-              </TooltipContent>
-            </Tooltip>
-          </div>
+          {!isSiteOpsRoute && (
+            <>
+              {/* desktop: last collected + refresh */}
+              <div className="hidden items-center gap-2 sm:flex">
+                <span className="text-xs text-muted-foreground">
+                  {"上次采集 "}
+                  <span className="font-medium text-foreground">{relativeTime(lastCollectedAt)}</span>
+                </span>
+                <Tooltip delayDuration={200}>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={handleRefresh}
+                      disabled={syncing}
+                      className="gap-1.5 border-border bg-background text-foreground hover:bg-muted"
+                      aria-label="刷新视图"
+                    >
+                      <RefreshCw className={cn("size-3.5", syncing && "animate-spin")} />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom" className="max-w-xs text-xs">
+                    <p>{"重新拉取最新的快照数据。"}</p>
+                    <p className="mt-1 text-muted-foreground">
+                      {"提示：实际采集由后台定时任务执行，如需立即采集请到具体渠道点 \"同步\"。"}
+                    </p>
+                  </TooltipContent>
+                </Tooltip>
+              </div>
 
-          {/* mobile: refresh only (keeps one-tap access) */}
-          <Button
-            variant="outline"
-            size="icon"
-            onClick={handleRefresh}
-            disabled={syncing}
-            className="size-8 border-border bg-background text-foreground hover:bg-muted sm:hidden"
-            aria-label="刷新视图"
-          >
-            <RefreshCw className={cn("size-3.5", syncing && "animate-spin")} />
-          </Button>
+              {/* mobile: refresh only (keeps one-tap access) */}
+              <Button
+                variant="outline"
+                size="icon"
+                onClick={handleRefresh}
+                disabled={syncing}
+                className="size-8 border-border bg-background text-foreground hover:bg-muted sm:hidden"
+                aria-label="刷新视图"
+              >
+                <RefreshCw className={cn("size-3.5", syncing && "animate-spin")} />
+              </Button>
+            </>
+          )}
 
           {/* mobile: collapse nav + secondary actions into a menu */}
           <DropdownMenu>
@@ -202,11 +207,15 @@ export function MonitorHeader() {
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-52">
-              <DropdownMenuLabel className="font-normal text-muted-foreground">
-                上次采集{" "}
-                <span className="font-medium text-foreground">{relativeTime(lastCollectedAt)}</span>
-              </DropdownMenuLabel>
-              <DropdownMenuSeparator />
+              {!isSiteOpsRoute && (
+                <>
+                  <DropdownMenuLabel className="font-normal text-muted-foreground">
+                    上次采集{" "}
+                    <span className="font-medium text-foreground">{relativeTime(lastCollectedAt)}</span>
+                  </DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                </>
+              )}
               <DropdownMenuItem onSelect={() => navigate("/")}>
                 <Home className="size-4" />
                 运维监控
@@ -308,7 +317,7 @@ export function MonitorHeader() {
                   onClick={() => navigate("/site-ops")}
                   className={cn(
                     "size-8 border-border bg-background text-foreground hover:bg-muted",
-                    location.pathname === "/site-ops" && "border-foreground/30 bg-muted",
+                    isSiteOpsRoute && "border-foreground/30 bg-muted",
                   )}
                   aria-label="站点运维"
                 >

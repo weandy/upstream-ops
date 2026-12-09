@@ -88,29 +88,19 @@ func (m *MailSite) Overview(mode MailSecurityMode) (out MailOverview, err error)
 		v := batchView(*rows.ActiveBatch)
 		out.ActiveBatch = &v
 	}
-	instances, err := m.s.deps.Store.ListInstances(m.ctx)
+	sources, err := m.store.ListConfiguredMailSMTP(m.ctx, m.inst.ID)
 	if err != nil {
 		return
 	}
-	for _, inst := range instances {
-		if inst.ID == m.inst.ID || !inst.Enabled {
+	for _, source := range sources {
+		hash := sha256.Sum256([]byte(source.BaseURL))
+		if hex.EncodeToString(hash[:]) != source.TargetBinding {
 			continue
 		}
-		source, e := m.s.MailSite(m.ctx, inst.ID)
-		if e != nil {
-			if errors.Is(e, ErrInstanceNotFound) || errors.Is(e, ErrMailResourceNotFound) || errors.Is(e, ErrMailGenerationMismatch) {
-				continue
-			}
-			return out, e
-		}
-		row, e := source.SMTP()
-		if e != nil {
-			if errors.Is(e, ErrInstanceNotFound) || errors.Is(e, ErrMailResourceNotFound) || errors.Is(e, ErrMailGenerationMismatch) {
-				continue
-			}
-			return out, e
-		}
-		out.CopyableSources = append(out.CopyableSources, MailCopySource{InstanceID: inst.ID, Name: inst.Name, Generation: source.key.Generation, CredGen: source.key.CredGen, SMTPRevision: row.Revision})
+		out.CopyableSources = append(out.CopyableSources, MailCopySource{
+			InstanceID: source.InstanceID, Name: source.Name, Generation: source.Generation,
+			CredGen: source.CredGen, SMTPRevision: source.Revision,
+		})
 	}
 	return
 }

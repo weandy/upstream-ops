@@ -49,7 +49,8 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { fullDateTime, formatDurationMS, formatTokens } from "@/lib/format"
 import { apiFetch } from "@/lib/api"
-import type { GatewayUsageLog } from "@/lib/api-types"
+import type { GatewayUsageLog, IPLocation } from "@/lib/api-types"
+import { IPGeoDisplay, resolveIPMeta } from "@/components/site-ops/ip-geo-display"
 import { cn } from "@/lib/utils"
 import { formatSourceGroupDisplay } from "./gateway-utils"
 
@@ -1213,10 +1214,12 @@ function LatencyCell({ u }: { u: GatewayUsageLog }) {
 
 export function GatewayUsageTable({
   items,
+  ipMeta,
   emptyText = "暂无使用记录",
   onCleaned,
 }: {
   items: GatewayUsageLog[]
+  ipMeta?: Record<string, IPLocation>
   emptyText?: string
   /** 清理成功后回调（刷新列表 / 统计） */
   onCleaned?: () => void
@@ -1708,8 +1711,17 @@ export function GatewayUsageTable({
                       )}
 
                       {show("ip") && (
-                        <TableCell className="font-mono text-sm text-muted-foreground">
-                          <CellText text={u.ip_address || "—"} />
+                        <TableCell className="align-top">
+                          <div className="space-y-1">
+                            <CellText
+                              text={u.ip_address || "—"}
+                              className="font-mono text-sm text-foreground"
+                            />
+                            <IPGeoDisplay
+                              location={resolveIPMeta(ipMeta, u.ip_address, u.ip_address)}
+                              variant="stacked"
+                            />
+                          </div>
                         </TableCell>
                       )}
 

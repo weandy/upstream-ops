@@ -39,7 +39,7 @@ import {
 } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { copyText } from "@/lib/clipboard"
-import { decimal, formatDurationMS, fullDateTime } from "@/lib/format"
+import { decimal, formatBeijingTime, formatDurationMS } from "@/lib/format"
 import {
   clearSiteOpsRiskControlHashes,
   deleteSiteOpsRiskControlHash,
@@ -453,12 +453,12 @@ export function RiskControlPanel({
                 <div className="flex flex-wrap items-center gap-1.5">
                   {modeBadge(statusData)}
                   {statusData.engine && (
-                    <Badge variant="outline" className="font-mono text-[11px]">
+                    <Badge variant="outline" className="font-mono text-xs">
                       {statusData.engine}
                     </Badge>
                   )}
                 </div>
-                <p className="text-[11px] text-muted-foreground tabular-nums">
+                <p className="text-xs text-muted-foreground tabular-nums">
                   工作协程：{statusData.active_workers} 活跃 / {statusData.worker_count} 配额（上限 {statusData.max_workers}）
                 </p>
               </>
@@ -506,7 +506,7 @@ export function RiskControlPanel({
                     }}
                   />
                 </div>
-                <p className="text-[11px] text-muted-foreground tabular-nums">
+                <p className="text-xs text-muted-foreground tabular-nums">
                   已处理 {statusData.processed} · 丢弃 {statusData.dropped} · 异常 {statusData.errors}
                 </p>
               </>
@@ -534,7 +534,7 @@ export function RiskControlPanel({
                     / {statusData.pre_block_checked}
                   </span>
                 </div>
-                <p className="text-[11px] text-muted-foreground tabular-nums">
+                <p className="text-xs text-muted-foreground tabular-nums">
                   均值 {formatDurationMS(statusData.pre_block_avg_latency_ms)} · 可用 Key {statusData.pre_block_api_key_available_count}
                 </p>
               </>
@@ -565,9 +565,9 @@ export function RiskControlPanel({
                 <div className="text-xl font-semibold tracking-tight tabular-nums">
                   {statusData.flagged_hash_count} 条
                 </div>
-                <p className="text-[11px] text-muted-foreground tabular-nums">
+                <p className="text-xs text-muted-foreground tabular-nums">
                   {statusData.last_cleanup_at
-                    ? `上次清理：${fullDateTime(statusData.last_cleanup_at)}`
+                    ? `上次清理：${formatBeijingTime(statusData.last_cleanup_at)}`
                     : `放行 ${statusData.pre_block_allowed} · 前置异常 ${statusData.pre_block_errors}`}
                 </p>
               </>
@@ -654,12 +654,12 @@ export function RiskControlPanel({
 
       {/* 3. 二级页签：审计日志与解封 / 策略配置与 Key 测试 */}
       <Tabs value={subTab} onValueChange={(v) => switchSubTab(v as "logs" | "config")} className="space-y-3.5">
-        <TabsList className="h-auto w-fit flex-wrap justify-start gap-1 rounded-xl border bg-muted/40 p-1">
-          <TabsTrigger value="logs" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+        <TabsList className="h-auto w-fit flex-wrap justify-start gap-0.5 rounded-lg border bg-muted/50 p-0.5">
+          <TabsTrigger value="logs" className="flex-none gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs">
             <FileSearch className="size-3.5" />
             审计日志与在线解封
           </TabsTrigger>
-          <TabsTrigger value="config" className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-xs data-[state=active]:shadow-xs">
+          <TabsTrigger value="config" className="flex-none gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs">
             <SlidersHorizontal className="size-3.5" />
             策略配置与 Key 试测
           </TabsTrigger>
@@ -769,13 +769,13 @@ export function RiskControlPanel({
               <Table>
                 <TableHeader>
                   <TableRow className="bg-muted/30">
-                    <TableHead className="text-[11px]">时间</TableHead>
-                    <TableHead className="text-[11px]">用户与状态</TableHead>
-                    <TableHead className="text-[11px]">端点 / 模型 / 分组</TableHead>
-                    <TableHead className="text-[11px]">判定结论</TableHead>
-                    <TableHead className="text-[11px]">最高风险 / 关键词</TableHead>
-                    <TableHead className="text-[11px]">内容摘录</TableHead>
-                    <TableHead className="text-right text-[11px]">操作</TableHead>
+                    <TableHead className="text-xs">时间</TableHead>
+                    <TableHead className="text-xs">用户与状态</TableHead>
+                    <TableHead className="text-xs">端点 / 模型 / 分组</TableHead>
+                    <TableHead className="text-xs">判定结论</TableHead>
+                    <TableHead className="text-xs">最高风险 / 关键词</TableHead>
+                    <TableHead className="text-xs">内容摘录</TableHead>
+                    <TableHead className="text-right text-xs">操作</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -798,25 +798,25 @@ export function RiskControlPanel({
                     logsData.items.map((row) => (
                       <TableRow key={row.id} className="hover:bg-muted/35">
                         <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
-                          {fullDateTime(row.created_at)}
+                          {formatBeijingTime(row.created_at)}
                         </TableCell>
-                        <TableCell className="max-w-52 text-xs">
+                        <TableCell className="max-w-52 text-[13px]">
                           <div className="truncate font-medium" title={row.user_email || ""}>
                             {row.user_email || (row.user_id ? `User #${row.user_id}` : "—")}
                           </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
                             {row.user_id != null && <span className="tabular-nums">#{row.user_id}</span>}
                             {row.user_status === "disabled" || row.user_status === "banned" ? (
-                              <Badge variant="destructive" className="h-4 px-1 text-[10px]">
+                              <Badge variant="destructive" className="h-4.5 px-1.5 text-[11px]">
                                 已封禁 ({row.user_status})
                               </Badge>
                             ) : row.user_status ? (
-                              <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                              <Badge variant="outline" className="h-4.5 px-1.5 text-[11px]">
                                 {row.user_status}
                               </Badge>
                             ) : null}
                             {row.auto_banned && (
-                              <Badge variant="outline" className="h-4 border-amber-500/40 px-1 text-[10px] text-amber-700 dark:text-amber-300">
+                              <Badge variant="outline" className="h-4.5 border-amber-500/40 px-1.5 text-[11px] text-amber-700 dark:text-amber-300">
                                 自动封号
                               </Badge>
                             )}
@@ -825,9 +825,9 @@ export function RiskControlPanel({
                             )}
                           </div>
                         </TableCell>
-                        <TableCell className="max-w-44 text-xs">
+                        <TableCell className="max-w-44 text-[13px]">
                           <div className="truncate font-mono">{row.endpoint || "—"}</div>
-                          <div className="truncate text-[11px] text-muted-foreground">
+                          <div className="truncate text-xs text-muted-foreground">
                             {row.provider || "—"} / {row.model || "—"}
                             {row.group_name ? ` · ${row.group_name}` : ""}
                           </div>
@@ -967,7 +967,7 @@ export function RiskControlPanel({
               <div>
                 <DialogTitle>审计日志详情 #{detailRow?.id}</DialogTitle>
                 <DialogDescription className="mt-0.5 font-mono text-xs">
-                  请求 ID：{detailRow?.request_id || "—"} · {fullDateTime(detailRow?.created_at)}
+                  请求 ID：{detailRow?.request_id || "—"} · {formatBeijingTime(detailRow?.created_at)}
                 </DialogDescription>
               </div>
             </div>

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strconv"
 	"time"
+
+	"github.com/bejix/upstream-ops/backend/ipgeo"
 )
 
 const (
@@ -120,16 +122,19 @@ type UsageAuditPageRequest struct {
 }
 
 type UsageAuditFilters struct {
-	UserIDs      []UsageAuditID `json:"user_ids"`
-	APIKeyID     *UsageAuditID  `json:"api_key_id"`
-	GroupID      *UsageAuditID  `json:"group_id"`
-	Model        string         `json:"model"`
-	BillingType  *int           `json:"billing_type"`
-	IP           string         `json:"ip"`
-	IPRawExact   *string        `json:"ip_raw_exact"`
-	UA           *string        `json:"ua"`
-	UAExact      *string        `json:"ua_exact"`
-	ClientFamily string         `json:"client_family"`
+	UserIDs         []UsageAuditID `json:"user_ids"`
+	APIKeyID        *UsageAuditID  `json:"api_key_id"`
+	GroupID         *UsageAuditID  `json:"group_id"`
+	Model           string         `json:"model"`
+	UpstreamModel   string         `json:"upstream_model"`
+	InboundEndpoint string         `json:"inbound_endpoint"`
+	IPAmbiguous     *bool          `json:"ip_ambiguous"`
+	BillingType     *int           `json:"billing_type"`
+	IP              string         `json:"ip"`
+	IPRawExact      *string        `json:"ip_raw_exact"`
+	UA              *string        `json:"ua"`
+	UAExact         *string        `json:"ua_exact"`
+	ClientFamily    string         `json:"client_family"`
 }
 
 type UsageAuditQueryRequest struct {
@@ -137,6 +142,7 @@ type UsageAuditQueryRequest struct {
 	UsageAuditPageRequest
 	Filters  UsageAuditFilters `json:"filters"`
 	Snapshot string            `json:"snapshot"`
+	Scope    string            `json:"scope"`
 }
 
 type UsageAuditBreakdownRequest struct {
@@ -200,6 +206,7 @@ type UsageAuditItem struct {
 	UpstreamModel       string        `json:"upstream_model"`
 	InboundEndpoint     string        `json:"inbound_endpoint"`
 	BillingType         int           `json:"billing_type"`
+	IP                  string        `json:"ip,omitempty"`
 	IPRaw               string        `json:"ip_raw"`
 	IPAmbiguous         bool          `json:"ip_ambiguous"`
 	IPFamily            uint8         `json:"ip_family"`
@@ -279,6 +286,11 @@ type UsageAuditPageData[T any] struct {
 	TotalPages int `json:"total_pages"`
 }
 
+type UsageAuditIPPageData[T any] struct {
+	UsageAuditPageData[T]
+	IPMeta map[string]ipgeo.Location `json:"ip_meta,omitempty"`
+}
+
 type UsageAuditQueryResult struct {
 	UsageAuditPageData[UsageAuditItem]
 	InstanceID UsageAuditID `json:"instance_id"`
@@ -286,6 +298,7 @@ type UsageAuditQueryResult struct {
 	Window        UsageAuditWindow                           `json:"window"`
 	DataRevision  string                                     `json:"data_revision"`
 	Snapshot      string                                     `json:"snapshot"`
+	IPMeta        map[string]ipgeo.Location                  `json:"ip_meta,omitempty"`
 	Coverage      UsageAuditCoverage                         `json:"coverage"`
 	Summary       UsageAuditSummary                          `json:"summary"`
 	IPBuckets     UsageAuditPageData[UsageAuditIPBucket]     `json:"ip_buckets"`

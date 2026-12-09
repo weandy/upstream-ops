@@ -371,3 +371,37 @@ func TestMailSMTPDirectCancellationAndIdempotency(t *testing.T) {
 		})
 	}
 }
+
+func TestMailOverviewOnlyIncludesConfiguredSMTPSources(t *testing.T) {
+	h := newMailHarness(t)
+	for _, name := range []string{"Target", "Unconfigured", "Disabled"} {
+		inst, err := h.s.CreateInstance(h.ctx, CreateInstanceInput{Name: name, BaseURL: h.inst.BaseURL + "/" + name, APIKey: "fixture"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := h.s.MailSite(h.ctx, inst.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch name {
+		case "Target":
+			defer func() {
+				overview, err := m.Overview(MailSecurityModeLocalLoopbackOnly)
+				if err != nil || len(overview.CopyableSources) != 1 {
+					t.Fatalf("unexpected sources: %+v %v", overview.CopyableSources, err)
+				}
+				source := overview.CopyableSources[0]
+				if source.InstanceID != h.inst.ID || source.SMTPRevision != 1 || source.Generation != h.scope.Generation || source.CredGen != h.scope.CredGen {
+					t.Fatalf("unexpected source: %+v", source)
+				}
+			}()
+		case "Disabled":
+			if _, err = h.store.SaveMailSMTP(h.ctx, m.key, 0, storage.SiteOpsMailSMTP{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = h.s.UpdateInstance(h.ctx, inst.ID, UpdateInstanceInput{Enabled: ptr(false)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

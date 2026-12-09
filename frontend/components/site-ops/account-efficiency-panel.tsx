@@ -5,6 +5,8 @@ import {
   ArrowUp,
   ArrowUpDown,
   BarChart3,
+  ChevronDown,
+  ChevronRight,
   Coins,
   Loader2,
   Pencil,
@@ -30,7 +32,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { decimal, formatCompactNumber, money } from "@/lib/format"
+import { decimal, formatBeijingTime, formatCompactNumber, money } from "@/lib/format"
 import type {
   SiteOpsAccountEfficiencyItem,
   SiteOpsAccountsEfficiencyResponse,
@@ -48,23 +50,6 @@ export interface AccountEfficiencyPanelProps {
 }
 
 type CostMetric = "d30" | "today" | "perConc"
-
-function formatUTC8DateTime(iso?: string | null): string {
-  if (!iso) return "—"
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return "—"
-  const parts = new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(d)
-  const map = new Map(parts.map((part) => [part.type, part.value]))
-  return `${map.get("year")}-${map.get("month")}-${map.get("day")} ${map.get("hour")}:${map.get("minute")}`
-}
 
 function hasSpread(a: number, b: number, c: number) {
   const maxV = Math.max(Math.abs(a), Math.abs(b), Math.abs(c), 1)
@@ -197,6 +182,7 @@ export function AccountEfficiencyPanel({
   const [metric, setMetric] = useState<CostMetric>("d30")
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc")
   const [hoverId, setHoverId] = useState<number | null>(null)
+  const [showRankingBars, setShowRankingBars] = useState(false)
   const [editingItem, setEditingItem] = useState<SiteOpsAccountEfficiencyItem | null>(null)
 
   const items = useMemo(() => data?.items ?? [], [data?.items])
@@ -349,7 +335,7 @@ export function AccountEfficiencyPanel({
                 key={k}
                 type="button"
                 onClick={() => handleMetric(k)}
-                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                   metric === k
                     ? "bg-background text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground"
@@ -359,85 +345,105 @@ export function AccountEfficiencyPanel({
               </button>
             ))}
           </div>
-          {onReload && (
-            <Button size="sm" variant="outline" className="h-8 gap-1.5 text-xs" onClick={onReload} disabled={loading}>
-              <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
-              刷新
-            </Button>
-          )}
         </div>
       </div>
 
-      {/* 上方图表：单号产出排行（随筛选和口径实时重画） */}
+      {/* 上方图表：单号产出排行（默认折叠，按需展开对比） */}
       <div className="overflow-hidden rounded-xl border bg-card shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/25 px-4 py-3">
-          <div className="flex items-center gap-2">
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 bg-muted/25 px-4 py-2.5 ${
+            showRankingBars ? "border-b" : ""
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
             <div className="flex size-7 items-center justify-center rounded-lg bg-primary/10 text-primary">
               <BarChart3 className="size-3.5" />
             </div>
             <h2 className="text-sm font-semibold tracking-tight">单号产出排行</h2>
             <FieldQualityBadge quality={trustState} />
+            <span className="text-xs text-muted-foreground tabular-nums">
+              按{metricLabels[metric]}
+              {sortDir === "desc" ? "降序" : "升序"} · 观测 {formatBeijingTime(data.observed_at)}
+            </span>
           </div>
-          <span className="text-xs text-muted-foreground tabular-nums">
-            按{metricLabels[metric]}
-            {sortDir === "desc" ? "降序" : "升序"} · 观测 {formatUTC8DateTime(data.observed_at)}
-          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-expanded={showRankingBars}
+            className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            onClick={() => setShowRankingBars((prev) => !prev)}
+          >
+            {showRankingBars ? (
+              <>
+                <ChevronDown className="size-3.5" />
+                收起排行条
+              </>
+            ) : (
+              <>
+                <ChevronRight className="size-3.5" />
+                展开排行条 ({filteredItems.length})
+              </>
+            )}
+          </Button>
         </div>
 
-        <div className="p-4">
-          {filteredItems.length === 0 ? (
-            <p className="rounded-lg border border-dashed bg-muted/15 py-8 text-center text-xs text-muted-foreground">
-              没有符合当前筛选条件的账号
-            </p>
-          ) : (
-            <div className="space-y-1.5">
-              {filteredItems.map((item) => {
-                const val =
-                  metric === "today"
-                    ? item.today_user_cost
-                    : metric === "perConc"
-                      ? (item.output_per_concurrency_usd ?? 0)
-                      : item.user_cost_30d
-                const w = val > 0 ? Math.max(3, Math.round((val / maxVal) * 100)) : 0
-                const hi = hoverId === item.account_id
-                return (
-                  <div
-                    key={item.account_id}
-                    onMouseEnter={() => setHoverId(item.account_id)}
-                    onMouseLeave={() => setHoverId(null)}
-                    className={`space-y-1.5 rounded-lg border px-2.5 py-2 transition-colors ${
-                      hi
-                        ? "border-primary/40 bg-primary/5"
-                        : "border-transparent hover:bg-muted/40"
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
-                      <span className="font-medium">
-                        {item.name || `账号 #${item.account_id}`}{" "}
-                        <span className="text-[11px] font-normal text-muted-foreground">
-                          {item.platform} · {item.current_concurrency} 并发
+        {showRankingBars && (
+          <div className="p-4">
+            {filteredItems.length === 0 ? (
+              <p className="rounded-lg border border-dashed bg-muted/15 py-8 text-center text-xs text-muted-foreground">
+                没有符合当前筛选条件的账号
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {filteredItems.map((item) => {
+                  const val =
+                    metric === "today"
+                      ? item.today_user_cost
+                      : metric === "perConc"
+                        ? (item.output_per_concurrency_usd ?? 0)
+                        : item.user_cost_30d
+                  const w = val > 0 ? Math.max(3, Math.round((val / maxVal) * 100)) : 0
+                  const hi = hoverId === item.account_id
+                  return (
+                    <div
+                      key={item.account_id}
+                      onMouseEnter={() => setHoverId(item.account_id)}
+                      onMouseLeave={() => setHoverId(null)}
+                      className={`space-y-1.5 rounded-lg border px-2.5 py-2 transition-colors ${
+                        hi
+                          ? "border-primary/40 bg-primary/5"
+                          : "border-transparent hover:bg-muted/40"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2 text-[13px]">
+                        <span className="font-medium">
+                          {item.name || `账号 #${item.account_id}`}{" "}
+                          <span className="text-xs font-normal text-muted-foreground">
+                            {item.platform} · {item.current_concurrency} 并发
+                          </span>
                         </span>
-                      </span>
-                      <span className="text-[11px] font-semibold tabular-nums">
-                        {metric === "perConc"
-                          ? item.output_per_concurrency_usd != null
-                            ? `${money(item.output_per_concurrency_usd)} / 并发`
-                            : "—"
-                          : money(val)}
-                      </span>
+                        <span className="text-xs font-semibold tabular-nums">
+                          {metric === "perConc"
+                            ? item.output_per_concurrency_usd != null
+                              ? `${money(item.output_per_concurrency_usd)} / 并发`
+                              : "—"
+                            : money(val)}
+                        </span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                        <div
+                          className="h-full rounded-full bg-primary transition-all"
+                          style={{ width: `${w}%` }}
+                        />
+                      </div>
                     </div>
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
-                      <div
-                        className="h-full rounded-full bg-primary transition-all"
-                        style={{ width: `${w}%` }}
-                      />
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 下方常驻全量账号成本与月租明细 */}
@@ -451,31 +457,31 @@ export function AccountEfficiencyPanel({
         <Table>
           <TableHeader>
             <TableRow className="bg-muted/30">
-              <TableHead className="text-[11px]">账号</TableHead>
-              <TableHead className="text-right text-[11px]">并发</TableHead>
+              <TableHead className="text-xs">账号</TableHead>
+              <TableHead className="text-right text-xs">并发</TableHead>
               <TableHead
-                className="cursor-pointer text-right text-[11px] select-none"
+                className="cursor-pointer text-right text-xs select-none"
                 onClick={() => handleMetric("today")}
               >
                 今日消耗
                 <SortIcon k="today" />
               </TableHead>
               <TableHead
-                className="cursor-pointer text-right text-[11px] select-none"
+                className="cursor-pointer text-right text-xs select-none"
                 onClick={() => handleMetric("d30")}
               >
                 30日消耗
                 <SortIcon k="d30" />
               </TableHead>
               <TableHead
-                className="cursor-pointer text-right text-[11px] select-none"
+                className="cursor-pointer text-right text-xs select-none"
                 onClick={() => handleMetric("perConc")}
               >
                 单并发日产
                 <SortIcon k="perConc" />
               </TableHead>
-              <TableHead className="text-right text-[11px]">本地参考月租</TableHead>
-              <TableHead className="text-right text-[11px]">操作</TableHead>
+              <TableHead className="text-right text-xs">本地参考月租</TableHead>
+              <TableHead className="text-right text-xs">操作</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -505,41 +511,41 @@ export function AccountEfficiencyPanel({
                   >
                     <TableCell>
                       <div className="flex flex-col gap-0.5">
-                        <span className="max-w-44 truncate text-xs font-medium" title={item.name}>
+                        <span className="max-w-44 truncate text-[13px] font-medium" title={item.name}>
                           {item.name || `账号 #${item.account_id}`}
                         </span>
-                        <span className="font-mono text-[11px] text-muted-foreground">
+                        <span className="font-mono text-xs text-muted-foreground">
                           #{item.account_id} · {item.platform || "—"}
                           {item.account_type ? ` · ${item.account_type}` : ""}
                         </span>
                       </div>
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-[13px] tabular-nums">
                       {item.current_concurrency}
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-[13px] tabular-nums">
                       <div className="flex flex-col items-end gap-0.5">
                         <span>{money(item.today_user_cost)}</span>
-                        <span className="text-[11px] text-muted-foreground">
+                        <span className="text-xs text-muted-foreground">
                           {formatCompactNumber(item.today_requests)} 次
                         </span>
                       </div>
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-[13px] tabular-nums">
                       <div className="flex flex-col items-end gap-0.5">
                         <strong className="font-semibold">{money(item.user_cost_30d)}</strong>
                         {show30Spread ? (
-                          <span className="text-[11px] text-muted-foreground">
+                          <span className="text-xs text-muted-foreground">
                             标 {money(item.standard_cost_30d)} · 本 {money(item.account_cost_30d)}
                           </span>
                         ) : (
-                          <span className="text-[11px] text-muted-foreground">
+                          <span className="text-xs text-muted-foreground">
                             {formatCompactNumber(item.total_requests)} 次
                           </span>
                         )}
                       </div>
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-[13px] tabular-nums">
                       <div className="flex flex-col items-end gap-0.5">
                         <span>
                           {item.output_per_concurrency_usd != null &&
@@ -549,23 +555,23 @@ export function AccountEfficiencyPanel({
                         </span>
                         {item.req_per_concurrency != null &&
                         Number.isFinite(item.req_per_concurrency) ? (
-                          <span className="text-[11px] text-muted-foreground">
+                          <span className="text-xs text-muted-foreground">
                             {decimal(item.req_per_concurrency, 1)} 次/槽
                           </span>
                         ) : null}
                       </div>
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-[13px] tabular-nums">
                       <div className="flex flex-col items-end gap-0.5">
                         <span className="font-medium">
                           {hasRent ? money(item.monthly_cost_usd) : "未设置"}
                         </span>
                         {hasRent && item.user_cost_per_monthly_ref != null ? (
-                          <span className="text-[11px] text-muted-foreground">
+                          <span className="text-xs text-muted-foreground">
                             产/租 {decimal(item.user_cost_per_monthly_ref, 1)} 倍
                           </span>
                         ) : item.monthly_cost_note ? (
-                          <span className="max-w-28 truncate text-[11px] text-muted-foreground">
+                          <span className="max-w-28 truncate text-xs text-muted-foreground">
                             {item.monthly_cost_note}
                           </span>
                         ) : null}

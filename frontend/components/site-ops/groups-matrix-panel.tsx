@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react"
-import { Layers } from "lucide-react"
+import { ChevronDown, ChevronRight, Layers } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
@@ -11,7 +11,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { fullDateTime } from "@/lib/format"
+import { formatBeijingTime } from "@/lib/format"
 import type { SiteOpsGroupsResponse } from "@/lib/site-ops-types"
 import { FieldQualityBadge, MetricNote, MetricValue } from "./quality-badge"
 
@@ -20,6 +20,7 @@ const capacityNote = "账号跨组共享，各分组并发上限不可直接相�
 export function GroupsMatrixPanel({ data }: { data: SiteOpsGroupsResponse }) {
   const [filter, setFilter] = useState("all")
   const [hoverId, setHoverId] = useState<number | null>(null)
+  const [showLoadBars, setShowLoadBars] = useState(false)
 
   const groups = useMemo(() => data.groups ?? [], [data.groups])
   const quality = data.trust_state || "unavailable"
@@ -56,7 +57,7 @@ export function GroupsMatrixPanel({ data }: { data: SiteOpsGroupsResponse }) {
           <FieldQualityBadge quality={quality} reason={data.trust_reason} />
           <MetricNote label="并发容量口径">{capacityNote}</MetricNote>
           <span className="text-xs text-muted-foreground tabular-nums">
-            观测 {fullDateTime(data.observed_at)}
+            观测 {formatBeijingTime(data.observed_at)}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-1">
@@ -91,12 +92,34 @@ export function GroupsMatrixPanel({ data }: { data: SiteOpsGroupsResponse }) {
           >
             仅看风险{riskCount > 0 ? ` ${riskCount}` : ""}
           </Button>
+          {filtered.length > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-expanded={showLoadBars}
+              className="ml-1 h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+              onClick={() => setShowLoadBars((prev) => !prev)}
+            >
+              {showLoadBars ? (
+                <>
+                  <ChevronDown className="size-3.5" />
+                  收起负载条
+                </>
+              ) : (
+                <>
+                  <ChevronRight className="size-3.5" />
+                  展开负载条
+                </>
+              )}
+            </Button>
+          )}
         </div>
       </header>
 
       <div className="space-y-3.5 p-4">
-        {/* 上方分组负载进度条（随筛选实时变动） */}
-        {filtered.length > 0 && (
+        {/* 上方分组负载进度条（默认折叠，按需展开） */}
+        {showLoadBars && filtered.length > 0 && (
           <div className="grid gap-2 md:grid-cols-2">
             {filtered.map((g) => {
               const rowQuality = quality === "trusted" ? g.trust_state || "unavailable" : quality
@@ -117,15 +140,15 @@ export function GroupsMatrixPanel({ data }: { data: SiteOpsGroupsResponse }) {
                       : "border-border/60 bg-muted/15 hover:bg-muted/35"
                   }`}
                 >
-                  <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 text-[13px]">
                     <span className="font-medium">
                       {g.group_name}{" "}
-                      <span className="text-[11px] font-normal text-muted-foreground tabular-nums">
+                      <span className="text-xs font-normal text-muted-foreground tabular-nums">
                         可用 {g.accounts_ops_available}/{g.accounts_total}
                       </span>
                     </span>
                     <span
-                      className={`text-[11px] tabular-nums ${
+                      className={`text-xs tabular-nums ${
                         hasRisk ? "font-medium text-destructive" : "text-muted-foreground"
                       }`}
                     >
@@ -153,13 +176,13 @@ export function GroupsMatrixPanel({ data }: { data: SiteOpsGroupsResponse }) {
           <Table>
             <TableHeader>
               <TableRow className="bg-muted/30">
-                <TableHead className="text-[11px]">分组</TableHead>
-                <TableHead className="text-[11px]">平台</TableHead>
-                <TableHead className="text-right text-[11px]">可用 / 总数</TableHead>
-                <TableHead className="text-right text-[11px]">并发使用 / 上限</TableHead>
-                <TableHead className="text-[11px]">负载</TableHead>
-                <TableHead className="text-[11px]">会话 / RPM</TableHead>
-                <TableHead className="text-[11px]">风险</TableHead>
+                <TableHead className="text-xs">分组</TableHead>
+                <TableHead className="text-xs">平台</TableHead>
+                <TableHead className="text-right text-xs">可用 / 总数</TableHead>
+                <TableHead className="text-right text-xs">并发使用 / 上限</TableHead>
+                <TableHead className="text-xs">负载</TableHead>
+                <TableHead className="text-xs">会话 / RPM</TableHead>
+                <TableHead className="text-xs">风险</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -193,15 +216,15 @@ export function GroupsMatrixPanel({ data }: { data: SiteOpsGroupsResponse }) {
                       onMouseLeave={() => setHoverId(null)}
                       className={hoverId === group.group_id ? "bg-primary/5" : undefined}
                     >
-                      <TableCell className="text-xs font-medium">{group.group_name}</TableCell>
+                      <TableCell className="text-[13px] font-medium">{group.group_name}</TableCell>
                       <TableCell className="text-xs text-muted-foreground">
                         {group.platform || "—"}
                       </TableCell>
-                      <TableCell className="text-right text-xs tabular-nums">
+                      <TableCell className="text-right text-[13px] tabular-nums">
                         <MetricValue value={group.accounts_ops_available} quality={rowQuality} /> /{" "}
                         <MetricValue value={group.accounts_total} quality={rowQuality} />
                       </TableCell>
-                      <TableCell className="text-right text-xs tabular-nums">
+                      <TableCell className="text-right text-[13px] tabular-nums">
                         {rowQuality === "trusted" ? (
                           <span>
                             <MetricValue value={group.conc_used} /> /{" "}

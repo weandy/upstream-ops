@@ -32,6 +32,7 @@ type usageAuditSnapshot struct {
 	filter   storage.UsageAuditLogFilter
 	coverage UsageAuditCoverage
 	first    UsageAuditQueryResult
+	full     bool
 	users    map[int64]UsageAuditUser
 }
 
@@ -328,6 +329,7 @@ func auditLogFilter(in UsageAuditFilters) (out storage.UsageAuditLogFilter, err 
 		out.GroupID = ptr(int64(*in.GroupID))
 	}
 	out.BillingType, out.Model, out.ClientFamily = in.BillingType, in.Model, in.ClientFamily
+	out.UpstreamModel, out.InboundEndpoint, out.IPAmbiguous = in.UpstreamModel, in.InboundEndpoint, in.IPAmbiguous
 	out.IPRaw, out.UA, out.UAExact = in.IPRawExact, in.UA, in.UAExact
 	if in.UAExact != nil {
 		digest := sha256.Sum256([]byte(*in.UAExact))
@@ -338,6 +340,11 @@ func auditLogFilter(in UsageAuditFilters) (out storage.UsageAuditLogFilter, err 
 
 func (s *Service) QueryUsageAudit(ctx context.Context, id uint, req UsageAuditQueryRequest) (UsageAuditQueryResult, error) {
 	var out UsageAuditQueryResult
+	if req.Scope != "" && req.Scope != "full" && req.Scope != "detail" {
+		return out, ErrInvalidInput
+	}
+	detail := req.Scope == "detail"
+	var snap, prior *usageAuditSnapshot
 	epoch, err := auditEpoch(id, req.UsageAuditEpoch)
 	if err != nil {
 		return out, err
@@ -359,7 +366,7 @@ func (s *Service) QueryUsageAudit(ctx context.Context, id uint, req UsageAuditQu
 	}
 	now := s.poller.now().UTC()
 	if req.Snapshot != "" {
-		snap, err := s.auditSnapshot(ctx, epoch, req.Snapshot, now)
+		snap, err = s.auditSnapshot(ctx, epoch, req.Snapshot, now)
 		if err != nil {
 			return out, err
 		}
@@ -368,40 +375,55 @@ func (s *Service) QueryUsageAudit(ctx context.Context, id uint, req UsageAuditQu
 		if window != snap.window || !reflect.DeepEqual(filter, snap.filter) {
 			return out, ErrUsageAuditSnapshot
 		}
-		items := make([]UsageAuditItem, 0, size)
-		if offset < snap.first.Total {
-			rows, err := s.usageAudit.store.UsageAuditLogPage(ctx, snap.filter, offset, size)
+		if snap.full || detail {
+			items, err := s.auditDetailPage(ctx, filter, snap.first.Total, offset, size)
 			if err != nil {
 				return out, err
 			}
-			for _, row := range rows {
-				items = append(items, auditItem(row))
+			out = snap.first
+			if detail {
+				out = auditDetailResult(snap)
+			} else {
+				out.Clues.Items = slices.Clone(out.Clues.Items)
 			}
+			out.UsageAuditPageData = auditPage(items, page, size, snap.first.Total)
+			return s.finishAuditQuery(ctx, snap, out, false, nil)
 		}
-		out = snap.first
-		out.UsageAuditPageData = auditPage(items, page, size, snap.first.Total)
-		out.Clues.Items = slices.Clone(out.Clues.Items)
-		if err := s.fillAuditQueryKeyNames(ctx, snap.filter, &out); err != nil {
-			return UsageAuditQueryResult{}, err
+		prior = snap
+		copy := *snap
+		snap = &copy
+	} else {
+		cutoff, policy := s.usageAudit.cutoff(now)
+		view, err := s.auditState(ctx, epoch, &window)
+		if err != nil {
+			return out, err
 		}
-		return out, s.checkAuditSnapshot(ctx, snap)
+		from := window.From
+		if from.Before(cutoff) {
+			from = minTime(cutoff, window.To)
+		}
+		filter.InstanceID, filter.CacheID, filter.Revision = id, view.Sync.CacheID, view.Sync.DataRevision
+		filter.FromNS, filter.ToNS = from.UnixNano(), window.To.UnixNano()
+		snap = &usageAuditSnapshot{
+			token: uuid.NewString(), expires: now.Add(storage.UsageAuditSnapshotTTL), policy: policy, epoch: epoch,
+			window: window, filter: filter, coverage: auditBuildCoverage(view.Days, window, cutoff),
+		}
+	}
+	if detail {
+		total, err := s.usageAudit.store.CountUsageAuditLogs(ctx, filter)
+		if err != nil {
+			return out, err
+		}
+		items, err := s.auditDetailPage(ctx, filter, int(total), offset, size)
+		if err != nil {
+			return out, err
+		}
+		snap.first.Total = int(total)
+		out = auditDetailResult(snap)
+		out.UsageAuditPageData = auditPage(items, page, size, int(total))
+		return s.finishAuditQuery(ctx, snap, out, true, prior)
 	}
 
-	cutoff, policy := s.usageAudit.cutoff(now)
-	view, err := s.auditState(ctx, epoch, &window)
-	if err != nil {
-		return out, err
-	}
-	from := window.From
-	if from.Before(cutoff) {
-		from = minTime(cutoff, window.To)
-	}
-	filter.InstanceID, filter.CacheID, filter.Revision = id, view.Sync.CacheID, view.Sync.DataRevision
-	filter.FromNS, filter.ToNS = from.UnixNano(), window.To.UnixNano()
-	snap := &usageAuditSnapshot{
-		token: uuid.NewString(), expires: now.Add(storage.UsageAuditSnapshotTTL), policy: policy, epoch: epoch,
-		window: window, filter: filter, coverage: auditBuildCoverage(view.Days, window, cutoff),
-	}
 	buckets, items, err := s.readAuditAggregation(ctx, snap, offset, size)
 	if err != nil {
 		return out, err
@@ -411,29 +433,62 @@ func (s *Service) QueryUsageAudit(ctx context.Context, id uint, req UsageAuditQu
 		return out, err
 	}
 	data := buckets.rank(snap.coverage.Complete, snap.users)
-	out = UsageAuditQueryResult{
-		UsageAuditPageData: auditPage(items, page, size, buckets.summary.Requests),
-		InstanceID:         UsageAuditID(id), UsageAuditEpoch: req.UsageAuditEpoch, Window: window,
-		DataRevision: strconv.FormatInt(filter.Revision, 10), Snapshot: snap.token, Coverage: snap.coverage, Summary: buckets.summary,
-		IPBuckets: auditPageSlice(data.ips, 1, auditFirstBuckets, 0), UABuckets: auditPageSlice(data.uas, 1, auditFirstBuckets, 0),
-		ClientBuckets: auditPageSlice(data.clients, 1, auditFirstBuckets, 0), UserBuckets: auditPageSlice(data.users, 1, auditFirstBuckets, 0),
-		Clues: auditPageSlice(data.clues, 1, auditFirstBuckets, 0),
-	}
-	snap.first = out
+	out = auditDetailResult(snap)
+	out.UsageAuditPageData = auditPage(items, page, size, buckets.summary.Requests)
+	out.Summary = buckets.summary
+	out.IPBuckets = auditPageSlice(data.ips, 1, auditFirstBuckets, 0)
+	out.UABuckets = auditPageSlice(data.uas, 1, auditFirstBuckets, 0)
+	out.ClientBuckets = auditPageSlice(data.clients, 1, auditFirstBuckets, 0)
+	out.UserBuckets = auditPageSlice(data.users, 1, auditFirstBuckets, 0)
+	out.Clues = auditPageSlice(data.clues, 1, auditFirstBuckets, 0)
+	snap.first, snap.full = out, true
 	snap.first.Items = nil
-	// Copy the visible slices so their backing arrays do not retain the full rankings.
+	// Copy the visible slices so the snapshot does not retain the full rankings.
 	snap.first.IPBuckets.Items = slices.Clone(out.IPBuckets.Items)
 	snap.first.UABuckets.Items = slices.Clone(out.UABuckets.Items)
 	snap.first.ClientBuckets.Items = slices.Clone(out.ClientBuckets.Items)
 	snap.first.UserBuckets.Items = slices.Clone(out.UserBuckets.Items)
 	snap.first.Clues.Items = slices.Clone(out.Clues.Items)
-	if err := s.fillAuditQueryKeyNames(ctx, filter, &out); err != nil {
+	return s.finishAuditQuery(ctx, snap, out, true, prior)
+}
+
+func auditDetailResult(snap *usageAuditSnapshot) UsageAuditQueryResult {
+	return UsageAuditQueryResult{
+		InstanceID: UsageAuditID(snap.epoch.InstanceID), UsageAuditEpoch: UsageAuditEpoch{snap.epoch.Generation, snap.epoch.CredGen},
+		Window: snap.window, DataRevision: strconv.FormatInt(snap.filter.Revision, 10), Snapshot: snap.token, Coverage: snap.coverage,
+		Summary:       UsageAuditSummary{UsageAuditCounts: UsageAuditCounts{Requests: snap.first.Total}},
+		IPBuckets:     auditPage[UsageAuditIPBucket](nil, 1, auditFirstBuckets, 0),
+		UABuckets:     auditPage[UsageAuditUABucket](nil, 1, auditFirstBuckets, 0),
+		ClientBuckets: auditPage[UsageAuditClientBucket](nil, 1, auditFirstBuckets, 0),
+		UserBuckets:   auditPage[UsageAuditUserBucket](nil, 1, auditFirstBuckets, 0),
+		Clues:         auditPage[UsageAuditClue](nil, 1, auditFirstBuckets, 0),
+	}
+}
+
+func (s *Service) auditDetailPage(ctx context.Context, filter storage.UsageAuditLogFilter, total, offset, size int) ([]UsageAuditItem, error) {
+	if offset >= total {
+		return nil, nil
+	}
+	rows, err := s.usageAudit.store.UsageAuditLogPage(ctx, filter, offset, size)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]UsageAuditItem, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, auditItem(row))
+	}
+	return items, nil
+}
+
+func (s *Service) finishAuditQuery(ctx context.Context, snap *usageAuditSnapshot, out UsageAuditQueryResult, save bool, prior *usageAuditSnapshot) (UsageAuditQueryResult, error) {
+	if err := s.fillAuditQueryKeyNames(ctx, snap.filter, &out); err != nil {
 		return UsageAuditQueryResult{}, err
 	}
+	out.IPMeta = s.usageAudit.ipMeta(out.Items, out.IPBuckets.Items, out.Clues.Items)
 	if err := s.checkAuditSnapshot(ctx, snap); err != nil {
 		return UsageAuditQueryResult{}, err
 	}
-	if !s.usageAudit.saveSnapshot(snap, s.poller.now()) {
+	if save && !s.usageAudit.saveSnapshot(snap, prior, s.poller.now()) {
 		return out, ErrUsageAuditSnapshot
 	}
 	return out, nil
@@ -488,11 +543,20 @@ func auditUsersByID(ctx context.Context, store *storage.SiteOpsStore, filter sto
 	return users, nil
 }
 
-func (a *usageAuditCoordinator) saveSnapshot(snap *usageAuditSnapshot, now time.Time) bool {
+func (a *usageAuditCoordinator) saveSnapshot(snap, prior *usageAuditSnapshot, now time.Time) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if snap.policy != a.policy || !now.Before(snap.expires) {
 		return false
+	}
+	if prior != nil {
+		existing := a.snapshots[snap.token]
+		if existing == nil {
+			return false
+		}
+		if existing != prior {
+			return true // Another reader already upgraded this same snapshot.
+		}
 	}
 	var oldest *usageAuditSnapshot
 	for token, previous := range a.snapshots {
@@ -504,7 +568,7 @@ func (a *usageAuditCoordinator) saveSnapshot(snap *usageAuditSnapshot, now time.
 			oldest = previous
 		}
 	}
-	if len(a.snapshots) >= auditMaxSnapshots {
+	if len(a.snapshots) >= auditMaxSnapshots && a.snapshots[snap.token] == nil {
 		delete(a.snapshots, oldest.token)
 	}
 	a.snapshots[snap.token] = snap
@@ -572,11 +636,19 @@ func (s *Service) BreakdownUsageAudit(ctx context.Context, id uint, req UsageAud
 	if err != nil {
 		return nil, err
 	}
-	data := buckets.rank(snap.coverage.Complete, snap.users)
+	users := snap.users
+	if !snap.full && (req.Dimension == "user" || req.Dimension == "clues") {
+		users, err = auditUsersByID(ctx, s.usageAudit.store, snap.filter, slices.Sorted(maps.Keys(buckets.users)))
+		if err != nil {
+			return nil, err
+		}
+	}
+	data := buckets.rank(snap.coverage.Complete, users)
 	var out any
 	switch req.Dimension {
 	case "ip":
-		out = auditPageSlice(data.ips, page, size, offset)
+		ips := auditPageSlice(data.ips, page, size, offset)
+		out = UsageAuditIPPageData[UsageAuditIPBucket]{ips, s.usageAudit.ipMeta(nil, ips.Items, nil)}
 	case "ua":
 		out = auditPageSlice(data.uas, page, size, offset)
 	case "client":
@@ -592,7 +664,7 @@ func (s *Service) BreakdownUsageAudit(ctx context.Context, id uint, req UsageAud
 		if err := fields.fill(ctx, s.usageAudit.store, snap.filter); err != nil {
 			return nil, err
 		}
-		out = clues
+		out = UsageAuditIPPageData[UsageAuditClue]{clues, s.usageAudit.ipMeta(nil, nil, clues.Items)}
 	}
 	return out, s.checkAuditSnapshot(ctx, snap)
 }
@@ -664,6 +736,11 @@ func auditItem(row storage.SiteOpsUsageAuditLog) UsageAuditItem {
 		IPAmbiguous: row.IPAmbiguous, IPFamily: row.IPFamily, UARaw: string(row.UARaw), ClientFamily: row.ClientFamily, ClientVersion: row.ClientVersion,
 		InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, CacheCreationTokens: row.CacheCreationTokens,
 		CacheReadTokens: row.CacheReadTokens, TotalTokens: row.TotalTokens, ActualCost: row.ActualCost,
+	}
+	if !item.IPAmbiguous {
+		if addr, ok := usageAuditIP(item.IPRaw); ok {
+			item.IP = addr.String()
+		}
 	}
 	if row.GroupID != nil {
 		item.GroupID = ptr(UsageAuditID(*row.GroupID))

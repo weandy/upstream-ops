@@ -45,10 +45,10 @@ func (s *Service) invalidateStatsCacheLocked(id uint) {
 
 func (s *Service) targetForInstance(inst storage.SiteOpsInstance) (TargetEndpoint, error) {
 	target := TargetEndpoint{
-		InstanceID:        inst.ID,
-		BaseURL:           inst.BaseURL,
-		KeyKind:           inst.KeyKind,
-		CredGen:           inst.CredGen,
+		InstanceID:   inst.ID,
+		BaseURL:      inst.BaseURL,
+		KeyKind:      inst.KeyKind,
+		CredGen:      inst.CredGen,
 		Generation:   inst.Generation,
 		ProxyEnabled: inst.ProxyEnabled,
 	}
@@ -147,9 +147,14 @@ func (s *Service) GetAccountsEfficiency(ctx context.Context, id uint) (*Accounts
 	if len(accounts) == 0 {
 		if p1a, ok := s.deps.Client.(P1AClient); ok {
 			if target, targetErr := s.targetForInstance(*inst); targetErr == nil {
-				if dir, _, fetchErr := p1a.FetchAccountsDirectory(ctx, target); fetchErr == nil && len(dir) > 0 {
+				if dir, _, fetchErr := p1a.FetchAccountsDirectory(ctx, target); fetchErr == nil && ctx.Err() == nil && len(dir) > 0 {
+					s.mu.Lock()
+					accepted := s.poller.cacheAccountsDirectory(*inst, dir)
+					s.mu.Unlock()
+					if !accepted {
+						return nil, ErrGenerationMismatch
+					}
 					accounts = dir
-					s.poller.CacheAccountsDirectory(id, dir)
 				}
 			}
 		}
@@ -250,6 +255,7 @@ func (s *Service) fetchAccountStatsBounded(
 	sem := make(chan struct{}, accountStatsFetchConcLimit)
 	var wg sync.WaitGroup
 
+fetchAccounts:
 	for _, accID := range ids {
 		mu.Lock()
 		stop := halted
@@ -260,7 +266,7 @@ func (s *Service) fetchAccountStatsBounded(
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
-			break
+			break fetchAccounts
 		}
 		wg.Add(1)
 		go func(accountID int64) {

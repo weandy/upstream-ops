@@ -284,3 +284,51 @@ func TestServiceGroupArchiveIsThrottledAndFallsBackAfterTTL(t *testing.T) {
 		t.Fatalf("archive not renewed after interval: %+v, %v", rows, err)
 	}
 }
+
+func TestSiteOpsSummaryCountsDisabledPendingAndFiring(t *testing.T) {
+	svc, store, clock := newTestSiteOpsService(t, &siteOpsTestClient{}, nil)
+	ctx := context.Background()
+	enabled := addTestSiteOpsInstance(t, svc, ctx)
+	create := func(name string) *InstanceView {
+		inst, err := svc.CreateInstance(ctx, CreateInstanceInput{Name: name, BaseURL: "https://portal.example.com/" + name, APIKey: "test-fixture-key"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return inst
+	}
+	disabled, pending := create("Disabled"), create("Pending")
+	refreshTestSiteOps(t, ctx, svc, enabled.ID)
+	refreshTestSiteOps(t, ctx, svc, disabled.ID)
+	disabled, err := svc.UpdateInstance(ctx, disabled.ID, UpdateInstanceInput{Enabled: ptr(false), SortOrder: ptr(-5)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	until := clock.now().Add(time.Minute)
+	if err := store.CommitCollection(ctx, enabled.ID, enabled.Generation, InstanceRuntimePatch{BackoffUntil: ptr(&until)}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []storage.SiteOpsEvent{
+		{InstanceID: enabled.ID, RuleKey: "firing-one", State: EventStateFiring},
+		{InstanceID: enabled.ID, RuleKey: "firing-two", State: EventStateFiring},
+		{InstanceID: enabled.ID, RuleKey: "cleared", State: EventStateResolved},
+		{InstanceID: disabled.ID, RuleKey: "firing-three", State: EventStateFiring},
+	} {
+		if err := svc.deps.EventStore.UpsertEvent(ctx, &event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := svc.GetSummary(ctx)
+	if err != nil || got.TotalCount != 3 || got.OnlineCount != 1 || got.DisabledCount != 1 || got.PendingCount != 1 ||
+		got.OfflineCount != 0 || got.DegradedCount != 0 || len(got.Instances) != 3 {
+		t.Fatalf("unexpected counts: %+v %v", got, err)
+	}
+	if first := got.Instances[0]; first.ID != disabled.ID || first.SortOrder != -5 || first.ActiveAlertCount != 1 {
+		t.Fatalf("unexpected disabled summary: %+v", first)
+	}
+	if second := got.Instances[1]; second.ID != enabled.ID || second.ActiveAlertCount != 2 || second.BackoffUntil == nil || !second.BackoffUntil.Equal(until) {
+		t.Fatalf("unexpected enabled summary: %+v", second)
+	}
+	if last := got.Instances[2]; last.ID != pending.ID || last.ActiveAlertCount != 0 {
+		t.Fatalf("unexpected pending summary: %+v", last)
+	}
+}
