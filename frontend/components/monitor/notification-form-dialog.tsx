@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useMemo, useState, type FormEvent } from "react"
-import { Plus, Trash2 } from "lucide-react"
+import { ChevronsUpDown, Eye, EyeOff, Plus, Trash2 } from "lucide-react"
 import {
   Dialog,
   DialogContent,
@@ -29,8 +29,19 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover"
-import { ChevronsUpDown } from "lucide-react"
 import { apiFetch } from "@/lib/api"
+import {
+  buildNotificationConfigPayload,
+  emptyNotificationConfig,
+  getBotWebhookPreview,
+  getEmailPreview,
+  getServerChan3Preview,
+  getTelegramPreview,
+  getWebhookPreview,
+  hasNotificationConfigChanges,
+  initialConfigFromChannel,
+  type NotificationConfigState,
+} from "@/lib/notification-config"
 import { useTriggerRefresh } from "@/lib/refresh-context"
 import { useChannels, useMultiChannelRates } from "@/lib/queries"
 import { fetchSiteOpsInstances } from "@/lib/site-ops-api"
@@ -47,29 +58,7 @@ interface NotificationFormDialogProps {
   channel?: NotificationChannel | null
 }
 
-interface ConfigState {
-  // telegram
-  bot_token: string
-  chat_id: string
-  // webhook
-  url: string
-  method: string
-  headers: string // 原始 JSON 字符串，留空 = 不传
-  // email
-  host: string
-  port: string
-  username: string
-  password: string
-  from: string
-  to: string // 逗号分隔
-  use_tls: boolean
-  // wecom / dingtalk / feishu
-  webhook_url: string
-  secret: string
-  // Server酱³
-  serverchan3_uid: string
-  serverchan3_sendkey: string
-}
+type ConfigState = NotificationConfigState
 
 interface SubRow {
   channel_ids: number[]
@@ -87,27 +76,6 @@ interface FormState {
   cfg: ConfigState
   subs: SubRow[]
   siteOps: SiteOpsSubscriptionConfig
-}
-
-function emptyConfig(): ConfigState {
-  return {
-    bot_token: "",
-    chat_id: "",
-    url: "",
-    method: "POST",
-    headers: "",
-    host: "",
-    port: "",
-    username: "",
-    password: "",
-    from: "",
-    to: "",
-    use_tls: false,
-    webhook_url: "",
-    secret: "",
-    serverchan3_uid: "",
-    serverchan3_sendkey: "",
-  }
 }
 
 const notificationEventOptions: Array<{ id: string; label: string; events: NotificationEvent[] }> = [
@@ -278,63 +246,9 @@ function initialState(c?: NotificationChannel | null): FormState {
     type: c?.type ?? "telegram",
     enabled: c?.enabled ?? true,
     proxy_enabled: c?.proxy_enabled ?? false,
-    cfg: emptyConfig(),
+    cfg: initialConfigFromChannel(c),
     subs,
     siteOps: parseSiteOpsSubscriptions(c?.site_ops_subscriptions),
-  }
-}
-
-// buildConfigByType 把 cfg state 序列化成各 notifier 期望的 JSON。
-// 留空字段会被剔除（除非该字段是必填）。
-function buildConfigByType(type: NotificationChannelType, cfg: ConfigState): string {
-  switch (type) {
-    case "telegram":
-      return JSON.stringify({
-        bot_token: cfg.bot_token,
-        chat_id: cfg.chat_id,
-      })
-    case "webhook": {
-      const body: Record<string, unknown> = { url: cfg.url }
-      if (cfg.method && cfg.method !== "POST") body.method = cfg.method
-      if (cfg.headers.trim()) {
-        // 验证是合法 JSON object；不是就抛错让用户改
-        const parsed = JSON.parse(cfg.headers)
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          body.headers = parsed
-        } else {
-          throw new Error("headers 必须是 JSON 对象，例如 {\"Authorization\":\"Bearer ...\"}")
-        }
-      }
-      return JSON.stringify(body)
-    }
-    case "email": {
-      const port = Number(cfg.port)
-      if (!Number.isFinite(port) || port <= 0) throw new Error("端口必须是正整数")
-      const to = cfg.to.split(",").map((s) => s.trim()).filter(Boolean)
-      if (to.length === 0) throw new Error("收件人至少一个")
-      return JSON.stringify({
-        host: cfg.host,
-        port,
-        username: cfg.username,
-        password: cfg.password,
-        from: cfg.from,
-        to,
-        use_tls: cfg.use_tls,
-      })
-    }
-    case "wecom":
-      return JSON.stringify({ webhook_url: cfg.webhook_url })
-    case "dingtalk":
-    case "feishu": {
-      const body: Record<string, unknown> = { webhook_url: cfg.webhook_url }
-      if (cfg.secret) body.secret = cfg.secret
-      return JSON.stringify(body)
-    }
-    case "serverchan3":
-      return JSON.stringify({
-        uid: cfg.serverchan3_uid,
-        sendkey: cfg.serverchan3_sendkey,
-      })
   }
 }
 
@@ -442,24 +356,10 @@ export function NotificationFormDialog({
 
       let configJSON = ""
       const requireConfig = !isEdit
-      // 判断 cfg 是否填了关键字段
-      const hasConfigInput = (() => {
-        switch (form.type) {
-          case "telegram":
-            return !!(form.cfg.bot_token || form.cfg.chat_id)
-          case "webhook":
-            return !!form.cfg.url
-          case "email":
-            return !!(form.cfg.host || form.cfg.from || form.cfg.to)
-          case "serverchan3":
-            return !!(form.cfg.serverchan3_uid || form.cfg.serverchan3_sendkey)
-          default:
-            return !!form.cfg.webhook_url
-        }
-      })()
+      const hasConfigInput = hasNotificationConfigChanges(form.type, form.cfg, channel)
 
       if (requireConfig || hasConfigInput) {
-        configJSON = buildConfigByType(form.type, form.cfg)
+        configJSON = buildNotificationConfigPayload(form.type, form.cfg, channel)
       }
 
       const subscriptions = JSON.stringify(
@@ -516,15 +416,16 @@ export function NotificationFormDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl">
-        <DialogHeader>
+      <DialogContent className="flex max-h-[90vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
+        <DialogHeader className="shrink-0 border-b border-border px-6 py-4">
           <DialogTitle>{isEdit ? "编辑通知渠道" : "新增通知渠道"}</DialogTitle>
           <DialogDescription>
             订阅留空表示接收所有上游的所有事件（向后兼容）。配置好订阅后只会收到关心的事件。
           </DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={handleSubmit} className="space-y-3">
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
+          <div className="flex-1 space-y-3 overflow-y-auto px-6 py-4">
           <div className="space-y-1.5">
             <Label htmlFor="notify-name">渠道名</Label>
             <Input
@@ -542,7 +443,11 @@ export function NotificationFormDialog({
             <Select
               value={form.type}
               onValueChange={(v) =>
-                setForm({ ...form, type: v as NotificationChannelType, cfg: emptyConfig() })
+                setForm({
+                  ...form,
+                  type: v as NotificationChannelType,
+                  cfg: emptyNotificationConfig(),
+                })
               }
               disabled={isEdit || submitting}
             >
@@ -570,6 +475,7 @@ export function NotificationFormDialog({
             updateCfg={updateCfg}
             disabled={submitting}
             isEdit={isEdit}
+            channel={channel}
           />
 
           <div className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
@@ -652,8 +558,9 @@ export function NotificationFormDialog({
               {error}
             </p>
           ) : null}
+          </div>
 
-          <DialogFooter>
+          <DialogFooter className="shrink-0 border-t border-border px-6 py-3">
             <Button
               type="button"
               variant="outline"
@@ -672,31 +579,68 @@ export function NotificationFormDialog({
   )
 }
 
+interface SecretInputProps {
+  id: string
+  value: string
+  placeholder?: string
+  required?: boolean
+  disabled?: boolean
+  onChange: (value: string) => void
+}
+
+function SecretInput({ id, value, placeholder, required, disabled, onChange }: SecretInputProps) {
+  const [visible, setVisible] = useState(false)
+  return (
+    <div className="relative">
+      <Input
+        id={id}
+        type={visible ? "text" : "password"}
+        className="pr-9"
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        required={required}
+        disabled={disabled}
+      />
+      <button
+        type="button"
+        aria-label={visible ? "隐藏密钥" : "显示密钥"}
+        onClick={() => setVisible((v) => !v)}
+        disabled={disabled}
+        className="absolute top-1/2 right-2.5 -translate-y-1/2 text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+      >
+        {visible ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+      </button>
+    </div>
+  )
+}
+
 interface ConfigFieldsProps {
   type: NotificationChannelType
   cfg: ConfigState
   updateCfg: (patch: Partial<ConfigState>) => void
   disabled: boolean
   isEdit: boolean
+  channel?: NotificationChannel | null
 }
 
-function ConfigFields({ type, cfg, updateCfg, disabled, isEdit }: ConfigFieldsProps) {
+function ConfigFields({ type, cfg, updateCfg, disabled, isEdit, channel }: ConfigFieldsProps) {
   const hint = isEdit ? (
     <p className="text-[11px] text-muted-foreground">编辑模式下留空保留原值</p>
   ) : null
 
   if (type === "telegram") {
+    const tgPreview = isEdit ? getTelegramPreview(channel) : undefined
     return (
       <div className="space-y-2 rounded-lg border border-border p-3">
         <p className="text-xs font-medium text-muted-foreground">Telegram</p>
         <div className="space-y-1.5">
           <Label htmlFor="tg-token">Bot Token</Label>
-          <Input
+          <SecretInput
             id="tg-token"
-            type="password"
-            placeholder="123456:ABC-..."
+            placeholder={tgPreview?.has_bot_token ? "已保存，留空保留原 Token" : "123456:ABC-..."}
             value={cfg.bot_token}
-            onChange={(e) => updateCfg({ bot_token: e.target.value })}
+            onChange={(bot_token) => updateCfg({ bot_token })}
             required={!isEdit}
             disabled={disabled}
           />
@@ -708,16 +652,24 @@ function ConfigFields({ type, cfg, updateCfg, disabled, isEdit }: ConfigFieldsPr
             placeholder="-1001234567890 或 @channelname"
             value={cfg.chat_id}
             onChange={(e) => updateCfg({ chat_id: e.target.value })}
-            required={!isEdit}
+            required={!isEdit || !!tgPreview}
             disabled={disabled}
           />
         </div>
-        {hint}
+        {isEdit && tgPreview ? (
+          <p className="text-[11px] text-muted-foreground">
+            已回显 Chat ID；仅修改 Chat ID 时 Bot Token 留空可保留原值。
+          </p>
+        ) : (
+          hint
+        )}
       </div>
     )
   }
 
   if (type === "webhook") {
+    const whPreview = isEdit ? getWebhookPreview(channel) : undefined
+    const replacingURL = isEdit && !!cfg.url.trim()
     return (
       <div className="space-y-2 rounded-lg border border-border p-3">
         <p className="text-xs font-medium text-muted-foreground">Webhook</p>
@@ -725,7 +677,11 @@ function ConfigFields({ type, cfg, updateCfg, disabled, isEdit }: ConfigFieldsPr
           <Label htmlFor="wh-url">URL</Label>
           <Input
             id="wh-url"
-            placeholder="https://example.com/hook"
+            placeholder={
+              whPreview?.has_url
+                ? `已保存（${whPreview.url_host}），留空保留原 URL`
+                : "https://example.com/hook"
+            }
             value={cfg.url}
             onChange={(e) => updateCfg({ url: e.target.value })}
             required={!isEdit}
@@ -746,7 +702,9 @@ function ConfigFields({ type, cfg, updateCfg, disabled, isEdit }: ConfigFieldsPr
               <SelectContent>
                 <SelectItem value="POST">POST</SelectItem>
                 <SelectItem value="PUT">PUT</SelectItem>
+                <SelectItem value="PATCH">PATCH</SelectItem>
                 <SelectItem value="GET">GET</SelectItem>
+                <SelectItem value="DELETE">DELETE</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -754,31 +712,103 @@ function ConfigFields({ type, cfg, updateCfg, disabled, isEdit }: ConfigFieldsPr
             <Label htmlFor="wh-headers">Headers (JSON, 可选)</Label>
             <Input
               id="wh-headers"
-              placeholder='{"Authorization":"Bearer xxx"}'
+              placeholder={
+                whPreview?.has_headers
+                  ? `已保存：${whPreview.header_keys.join(", ")}（留空保留，填 {} 清空）`
+                  : '{"Authorization":"Bearer xxx"}'
+              }
               value={cfg.headers}
               onChange={(e) => updateCfg({ headers: e.target.value })}
               disabled={disabled}
             />
           </div>
         </div>
-        {hint}
+        {replacingURL && whPreview?.has_headers && !cfg.headers.trim() ? (
+          <p className="text-[11px] text-amber-600 dark:text-amber-400">
+            更换 Webhook URL 后原有 Headers 不会自动带到新目标；如需保留请重新填写 Headers JSON。
+          </p>
+        ) : isEdit && whPreview ? (
+          <p className="text-[11px] text-muted-foreground">
+            已回显请求方法{whPreview.has_headers ? `（含 ${whPreview.header_keys.length} 个 Header）` : ""}；URL / Headers 留空保留原值，Headers 填 {"{}"} 可清空。
+          </p>
+        ) : (
+          hint
+        )}
       </div>
     )
   }
 
   if (type === "email") {
+    const emailPreview = isEdit ? getEmailPreview(channel) : undefined
+    const isResend = cfg.host.trim().toLowerCase() === "smtp.resend.com"
+    const hostOrUserChanged =
+      isEdit &&
+      !!emailPreview?.has_password &&
+      (cfg.host.trim().toLowerCase() !== emailPreview.host.trim().toLowerCase() ||
+        cfg.username.trim() !== emailPreview.username.trim())
+
+    function handlePortChange(nextPort: string) {
+      const trimmed = nextPort.trim()
+      if (trimmed === "465" || trimmed === "2465") {
+        updateCfg({ port: nextPort, use_tls: true })
+      } else if (trimmed === "587" || trimmed === "2587" || trimmed === "25") {
+        updateCfg({ port: nextPort, use_tls: false })
+      } else {
+        updateCfg({ port: nextPort })
+      }
+    }
+
     return (
       <div className="space-y-2 rounded-lg border border-border p-3">
-        <p className="text-xs font-medium text-muted-foreground">Email (SMTP)</p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs font-medium text-muted-foreground">Email (SMTP)</p>
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-6 px-2 text-[11px]"
+              disabled={disabled}
+              onClick={() =>
+                updateCfg({
+                  host: "smtp.resend.com",
+                  port: "465",
+                  username: "resend",
+                  use_tls: true,
+                })
+              }
+            >
+              填入 Resend 预设
+            </Button>
+            {isResend ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 px-2 font-mono text-[11px]"
+                disabled={disabled}
+                onClick={() =>
+                  updateCfg(
+                    cfg.port.trim() === "587"
+                      ? { port: "465", use_tls: true }
+                      : { port: "587", use_tls: false },
+                  )
+                }
+              >
+                {cfg.port.trim() === "587" ? "切回 465 TLS" : "切换 587 STARTTLS"}
+              </Button>
+            ) : null}
+          </div>
+        </div>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
           <div className="space-y-1.5 sm:col-span-2">
             <Label htmlFor="em-host">Host</Label>
             <Input
               id="em-host"
-              placeholder="smtp.example.com"
+              placeholder="smtp.resend.com"
               value={cfg.host}
               onChange={(e) => updateCfg({ host: e.target.value })}
-              required={!isEdit}
+              required={!isEdit || !!emailPreview}
               disabled={disabled}
             />
           </div>
@@ -787,10 +817,12 @@ function ConfigFields({ type, cfg, updateCfg, disabled, isEdit }: ConfigFieldsPr
             <Input
               id="em-port"
               type="number"
+              min={1}
+              max={65535}
               placeholder="465"
               value={cfg.port}
-              onChange={(e) => updateCfg({ port: e.target.value })}
-              required={!isEdit}
+              onChange={(e) => handlePortChange(e.target.value)}
+              required={!isEdit || !!emailPreview}
               disabled={disabled}
             />
           </div>
@@ -800,47 +832,59 @@ function ConfigFields({ type, cfg, updateCfg, disabled, isEdit }: ConfigFieldsPr
             <Label htmlFor="em-user">Username</Label>
             <Input
               id="em-user"
+              placeholder={isResend ? "resend" : "无认证可留空"}
               value={cfg.username}
               onChange={(e) => updateCfg({ username: e.target.value })}
               disabled={disabled}
             />
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="em-pass">Password</Label>
-            <Input
+            <Label htmlFor="em-pass">{isResend ? "Resend API Key" : "Password"}</Label>
+            <SecretInput
               id="em-pass"
-              type="password"
+              placeholder={
+                isEdit && emailPreview?.has_password && !hostOrUserChanged
+                  ? "已保存，留空保留原密码"
+                  : isResend
+                    ? "re_xxxxxxxxxxxxxxxx"
+                    : "SMTP 密码 / 授权码"
+              }
               value={cfg.password}
-              onChange={(e) => updateCfg({ password: e.target.value })}
+              onChange={(password) => updateCfg({ password })}
               disabled={disabled}
             />
           </div>
         </div>
+        {hostOrUserChanged && !cfg.password ? (
+          <p className="text-[11px] text-amber-600 dark:text-amber-400">
+            修改了 SMTP 主机或用户名，保存时需重新填写密码 / API Key。
+          </p>
+        ) : null}
         <div className="space-y-1.5">
           <Label htmlFor="em-from">From</Label>
           <Input
             id="em-from"
-            placeholder="alert@example.com"
+            placeholder="noreply@yourdomain.com 或 运维告警 <noreply@yourdomain.com>"
             value={cfg.from}
             onChange={(e) => updateCfg({ from: e.target.value })}
-            required={!isEdit}
+            required={!isEdit || !!emailPreview}
             disabled={disabled}
           />
         </div>
         <div className="space-y-1.5">
-          <Label htmlFor="em-to">To (逗号分隔多个)</Label>
+          <Label htmlFor="em-to">To（支持逗号、分号或换行分隔多个）</Label>
           <Input
             id="em-to"
-            placeholder="a@x.com, b@x.com"
+            placeholder="a@example.com, b@example.com"
             value={cfg.to}
             onChange={(e) => updateCfg({ to: e.target.value })}
-            required={!isEdit}
+            required={!isEdit || !!emailPreview}
             disabled={disabled}
           />
         </div>
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <Label htmlFor="em-tls" className="text-sm font-normal">
-            隐式 TLS (一般 465 端口开启)
+            隐式 TLS（465 / 2465 开启；587 / 2587 走 STARTTLS 请关闭）
           </Label>
           <Switch
             id="em-tls"
@@ -849,12 +893,23 @@ function ConfigFields({ type, cfg, updateCfg, disabled, isEdit }: ConfigFieldsPr
             disabled={disabled}
           />
         </div>
-        {hint}
+        {isEdit && emailPreview ? (
+          <p className="text-[11px] text-muted-foreground">
+            已回显当前非敏感配置；密码留空保留原值（仅修改主机或用户名时需重填）。
+          </p>
+        ) : (
+          hint
+        )}
       </div>
     )
   }
 
   if (type === "serverchan3") {
+    const sc3Preview = isEdit ? getServerChan3Preview(channel) : undefined
+    const uidChanged =
+      isEdit &&
+      !!sc3Preview?.has_sendkey &&
+      cfg.serverchan3_uid.trim().toLowerCase() !== sc3Preview.uid.trim().toLowerCase()
     return (
       <div className="space-y-2 rounded-lg border border-border p-3">
         <p className="text-xs font-medium text-muted-foreground">Server酱³</p>
@@ -865,28 +920,44 @@ function ConfigFields({ type, cfg, updateCfg, disabled, isEdit }: ConfigFieldsPr
             placeholder="例如：SC3xxxx"
             value={cfg.serverchan3_uid}
             onChange={(e) => updateCfg({ serverchan3_uid: e.target.value })}
-            required={!isEdit}
+            required={!isEdit || !!sc3Preview}
             disabled={disabled}
           />
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="sc3-sendkey">SendKey</Label>
-          <Input
+          <SecretInput
             id="sc3-sendkey"
-            type="password"
+            placeholder={
+              sc3Preview?.has_sendkey && !uidChanged
+                ? "已保存，留空保留原 SendKey"
+                : "填写 Server酱³ SendKey"
+            }
             value={cfg.serverchan3_sendkey}
-            onChange={(e) => updateCfg({ serverchan3_sendkey: e.target.value })}
-            required={!isEdit}
+            onChange={(serverchan3_sendkey) => updateCfg({ serverchan3_sendkey })}
+            required={!isEdit || uidChanged}
             disabled={disabled}
           />
         </div>
-        {hint}
+        {uidChanged && !cfg.serverchan3_sendkey.trim() ? (
+          <p className="text-[11px] text-amber-600 dark:text-amber-400">
+            修改了 UID，保存时需重新填写对应的 SendKey。
+          </p>
+        ) : isEdit && sc3Preview ? (
+          <p className="text-[11px] text-muted-foreground">
+            已回显 UID；SendKey 留空保留原值（修改 UID 时需重填）。
+          </p>
+        ) : (
+          hint
+        )}
       </div>
     )
   }
 
   // wecom / dingtalk / feishu
+  const botPreview = isEdit ? getBotWebhookPreview(channel) : undefined
   const supportsSecret = type === "dingtalk" || type === "feishu"
+  const replacingWebhook = isEdit && !!cfg.webhook_url.trim()
   return (
     <div className="space-y-2 rounded-lg border border-border p-3">
       <p className="text-xs font-medium text-muted-foreground">
@@ -896,6 +967,11 @@ function ConfigFields({ type, cfg, updateCfg, disabled, isEdit }: ConfigFieldsPr
         <Label htmlFor="wb-url">Webhook URL</Label>
         <Input
           id="wb-url"
+          placeholder={
+            botPreview?.has_webhook_url
+              ? `已保存（${botPreview.webhook_host}），留空保留原 Webhook URL`
+              : "https://..."
+          }
           value={cfg.webhook_url}
           onChange={(e) => updateCfg({ webhook_url: e.target.value })}
           required={!isEdit}
@@ -905,16 +981,31 @@ function ConfigFields({ type, cfg, updateCfg, disabled, isEdit }: ConfigFieldsPr
       {supportsSecret ? (
         <div className="space-y-1.5">
           <Label htmlFor="wb-secret">Secret (可选, HMAC 签名)</Label>
-          <Input
+          <SecretInput
             id="wb-secret"
-            type="password"
+            placeholder={
+              botPreview?.has_secret && !replacingWebhook
+                ? "已配置加签，留空保留原 Secret"
+                : "未配置可留空"
+            }
             value={cfg.secret}
-            onChange={(e) => updateCfg({ secret: e.target.value })}
+            onChange={(secret) => updateCfg({ secret })}
             disabled={disabled}
           />
         </div>
       ) : null}
-      {hint}
+      {supportsSecret && replacingWebhook && botPreview?.has_secret && !cfg.secret.trim() ? (
+        <p className="text-[11px] text-amber-600 dark:text-amber-400">
+          更换 Webhook URL 后原加签 Secret 不会自动复用；若新机器人开启了加签，请一并填写 Secret。
+        </p>
+      ) : isEdit && botPreview ? (
+        <p className="text-[11px] text-muted-foreground">
+          已配置目标 {botPreview.webhook_host}
+          {supportsSecret && botPreview.has_secret ? "（已加签）" : ""}；留空字段将保留原值。
+        </p>
+      ) : (
+        hint
+      )}
     </div>
   )
 }

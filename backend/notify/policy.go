@@ -64,16 +64,18 @@ func (b RateNotificationBatch) Empty() bool {
 }
 
 // ChangePctAbove 涨跌幅是否达到阈值。
-// minPct = 0 表示不过滤。OldRatio = 0 时按"新出现的分组"处理，永远算"达到阈值"。
+// 分组倍率和输出倍率任一达到阈值即通知。由零变成非零也达到阈值。
 func (rc RateChange) ChangePctAbove(minPct float64) bool {
 	if minPct <= 0 {
 		return true
 	}
-	if rc.OldRatio == 0 {
-		return true
+	exceeds := func(old, next float64) bool {
+		if old == next {
+			return false
+		}
+		return old == 0 || math.Abs(next-old)/math.Abs(old)*100 >= minPct
 	}
-	pct := math.Abs(rc.NewRatio-rc.OldRatio) / math.Abs(rc.OldRatio) * 100
-	return pct >= minPct
+	return exceeds(rc.OldRatio, rc.NewRatio) || exceeds(rc.OldComp, rc.NewComp)
 }
 
 // BuildRateNotificationBatchMessage 把整轮扫描的渠道变化合并为一条 CommonMark 消息。
@@ -84,7 +86,14 @@ func BuildRateNotificationBatchMessage(batch RateNotificationBatch) Message {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# 渠道分组变动\n\n> 扫描时间：%s\n", time.Now().Format("2006-01-02 15:04"))
 	writeRateNotificationSection(&b, "倍率变化", batch.Changed, func(c RateChange) string {
-		return fmt.Sprintf("倍率：`%gx` %s `%gx`", c.OldRatio, arrowFor(c.OldRatio, c.NewRatio), c.NewRatio)
+		var parts []string
+		if c.OldRatio != c.NewRatio {
+			parts = append(parts, fmt.Sprintf("倍率：`%gx` %s `%gx`", c.OldRatio, arrowFor(c.OldRatio, c.NewRatio), c.NewRatio))
+		}
+		if c.OldComp != c.NewComp {
+			parts = append(parts, fmt.Sprintf("输出倍率：`%gx` %s `%gx`", c.OldComp, arrowFor(c.OldComp, c.NewComp), c.NewComp))
+		}
+		return strings.Join(parts, "，")
 	})
 	writeRateNotificationSection(&b, "新增分组", batch.Added, func(c RateChange) string {
 		return fmt.Sprintf("倍率：`%gx`", c.NewRatio)

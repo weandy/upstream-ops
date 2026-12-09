@@ -34,6 +34,12 @@ export function mailErrorMessage(err: unknown) {
   if (code === "MAIL_INSTANCE_DISABLED") {
     return "当前站点已停用，启用后才可发起测试或发信。"
   }
+  if (code === "MAIL_SMTP_TEST_TIMEOUT") {
+    return "SMTP 测试超时（超过 20 秒），请检查发信服务器连通性、端口与 TLS 设置后重试。"
+  }
+  if (code === "MAIL_SMTP_TEST_CANCELLED") {
+    return "SMTP 测试已取消。"
+  }
   if (code === "MAIL_INVALID_INPUT") {
     return field ? `字段「${field}」填写有误，请检查后重试。` : "输入参数有误，请检查邮箱地址、端口与发信配置。"
   }
@@ -146,5 +152,6 @@ export function useMailAction() {
       if (!controller.signal.aborted) setBusy(false)
     }
   }
-  return { busy, error, run }
+  const clearError = useCallback(() => setError(""), [])
+  return { busy, error, run, clearError }
 }

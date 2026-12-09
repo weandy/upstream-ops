@@ -557,7 +557,10 @@ export function MailCompose({
         <Dialog
           open
           onOpenChange={(open) => {
-            if (!open && !action.busy) setConfirmation(null)
+            if (!open && !action.busy) {
+              action.clearError()
+              setConfirmation(null)
+            }
           }}
         >
           <DialogContent className="sm:max-w-md">
@@ -586,7 +589,15 @@ export function MailCompose({
               </p>
             )}
             <DialogFooter>
-              <Button variant="outline" size="sm" disabled={action.busy} onClick={() => setConfirmation(null)}>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={action.busy}
+                onClick={() => {
+                  action.clearError()
+                  setConfirmation(null)
+                }}
+              >
                 返回编辑
               </Button>
               <Button

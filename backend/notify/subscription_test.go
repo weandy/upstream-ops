@@ -124,3 +124,20 @@ func TestRateNotificationBatchMarkdownAndSubscriptionFilter(t *testing.T) {
 		t.Fatalf("message = %#v", msg)
 	}
 }
+
+func TestRateBatchIncludesCompletionRatioChange(t *testing.T) {
+	batch := RateNotificationBatch{
+		Changed: []ChannelRateChange{
+			{ChannelID: 1, Change: RateChange{GroupName: "above", OldRatio: 1, NewRatio: 1, OldComp: 2, NewComp: 3}},
+			{ChannelID: 1, Change: RateChange{GroupName: "below", OldRatio: 1, NewRatio: 1, OldComp: 2, NewComp: 2.01}},
+		},
+	}
+	filtered := filterRateNotificationBatch(batch, nil, 10)
+	if len(filtered.Changed) != 1 || filtered.Changed[0].Change.GroupName != "above" {
+		t.Fatalf("incorrect completion ratio filter: %v", filtered)
+	}
+	msg := BuildRateNotificationBatchMessage(filtered)
+	if !strings.Contains(msg.Body, "输出倍率：`2x` 上涨 `3x`") {
+		t.Fatalf("missing output multiplier in notification: %s", msg.Body)
+	}
+}

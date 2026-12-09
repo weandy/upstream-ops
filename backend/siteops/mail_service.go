@@ -781,6 +781,8 @@ var mailErrorCodes = []struct {
 	{ErrMailTemplateLimitReached, ErrCodeMailTemplateLimitReached},
 	{ErrMailTemplateBuiltinProtected, ErrCodeMailTemplateBuiltinProtected},
 	{ErrMailSMTPCredentialsRequired, ErrCodeMailSMTPCredentialsRequired},
+	{errMailTestTimeout, ErrCodeMailSMTPTestTimeout},
+	{errMailTestCancelled, ErrCodeMailSMTPTestCancelled},
 	{ErrMailBatchNotCancellable, ErrCodeMailBatchNotCancellable},
 	{ErrMailInstanceDisabled, ErrCodeMailInstanceDisabled},
 	{ErrMailClaimLost, ErrCodeMailClaimLost},

@@ -53,7 +53,7 @@ func (s *Subscription) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// ParseSubscriptions 容错解析 JSON 数组；空串或解析失败均返回 nil（视为"订阅一切"）。
+// ParseSubscriptions 解析 JSON 数组。空串或 null 视为订阅全部，损坏的 JSON 返回错误。
 func ParseSubscriptions(raw string) ([]Subscription, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "null" {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -77,19 +78,20 @@ func (d *Dispatcher) proxyURL() (string, error) {
 // Send 把消息发送到一个具体的渠道（用于"测试发送"按钮）。
 // 不走 Policy 过滤 / 不走重试——测试场景要求快速反馈，失败立刻显示出来。
 func (d *Dispatcher) Send(ctx context.Context, ch *storage.NotificationChannel, msg Message) error {
+	if ch == nil {
+		return errors.New("notification channel is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if emptyNotification(msg) {
+		return errors.New("notification message is empty")
+	}
 	msg = d.withNotificationPrefix(msg)
-	cfgJSON, err := d.cipher.Decrypt(ch.ConfigCipher)
-	if err != nil {
-		return fmt.Errorf("decrypt config: %w", err)
+	n, err := d.buildNotifier(ch)
+	if err == nil {
+		err = n.Send(ctx, msg)
 	}
-	n, err := Build(ch, cfgJSON)
-	if err != nil {
-		return err
-	}
-	if err := d.applyProxy(ch, n); err != nil {
-		return err
-	}
-	err = n.Send(ctx, msg)
 	d.logResult(ch.ID, msg, err)
 	return err
 }
@@ -108,8 +110,8 @@ func (d *Dispatcher) SendDirect(ctx context.Context, channelID uint, subject, bo
 	if d == nil || d.repo == nil {
 		return errors.New("notification repository is not configured")
 	}
-	if d.cipher == nil {
-		return errors.New("notification cipher is not configured")
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	ch, err := d.repo.FindChannel(channelID)
 	if err != nil {
@@ -118,22 +120,15 @@ func (d *Dispatcher) SendDirect(ctx context.Context, channelID uint, subject, bo
 	if !ch.Enabled {
 		return fmt.Errorf("notification channel %d (%s) is disabled", ch.ID, ch.Name)
 	}
-	msg := d.withNotificationPrefix(Message{
-		Subject: subject,
-		Body:    body,
-	})
-	cfgJSON, err := d.cipher.Decrypt(ch.ConfigCipher)
+	msg := Message{Subject: subject, Body: body}
+	if emptyNotification(msg) {
+		return errors.New("notification message is empty")
+	}
+	n, err := d.buildNotifier(ch)
 	if err != nil {
-		return fmt.Errorf("decrypt %s: %w", ch.Name, err)
+		return err
 	}
-	n, err := Build(ch, cfgJSON)
-	if err != nil {
-		return fmt.Errorf("build %s: %w", ch.Name, err)
-	}
-	if err := d.applyProxy(ch, n); err != nil {
-		return fmt.Errorf("proxy %s: %w", ch.Name, err)
-	}
-	if err := n.Send(ctx, msg); err != nil {
+	if err := n.Send(ctx, d.withNotificationPrefix(msg)); err != nil {
 		return fmt.Errorf("send via %s: %w", ch.Name, err)
 	}
 	return nil
@@ -147,10 +142,10 @@ func (d *Dispatcher) SendDirect(ctx context.Context, channelID uint, subject, bo
 // 去抖：balance_low 同渠道在 BalanceLowCooldown 内不重复推送，状态在数据库里持久化。
 // 失败：按 SendMaxAttempts 进行指数退避重试。
 func (d *Dispatcher) Dispatch(ctx context.Context, msg Message) error {
-	if d.suppress(msg) {
+	if emptyNotification(msg) {
 		return nil
 	}
-	return d.fanout(ctx, msg, nil)
+	return d.fanout(ctx, msg)
 }
 
 // DispatchRateNotificationBatch 将一轮全渠道扫描的变化按通知渠道订阅过滤后，各发送一条汇总消息。
@@ -158,15 +153,26 @@ func (d *Dispatcher) DispatchRateNotificationBatch(ctx context.Context, batch Ra
 	if batch.Empty() {
 		return nil
 	}
-	channels, err := d.repo.ListEnabledChannels()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	channels, err := d.ListEnabledChannels()
 	if err != nil || len(channels) == 0 {
 		return err
 	}
 	var errs []error
+	minChangePct := d.Policy().MinChangePct
 	for i := range channels {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
 		ch := channels[i]
-		subs, _ := ParseSubscriptions(ch.Subscriptions)
-		filtered := filterRateNotificationBatch(batch, subs, d.Policy().MinChangePct)
+		subs, err := ParseSubscriptions(ch.Subscriptions)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid subscriptions for notification channel %d: %w", ch.ID, err))
+			continue
+		}
+		filtered := filterRateNotificationBatch(batch, subs, minChangePct)
 		if filtered.Empty() {
 			continue
 		}
@@ -228,7 +234,7 @@ func (d *Dispatcher) suppress(msg Message) bool {
 	default:
 		return false
 	}
-	if cooldown <= 0 {
+	if cooldown <= 0 || d.cooldown == nil {
 		return false
 	}
 	ok, err := d.cooldown.TryClaimCooldown(msg.ChannelID, msg.Event, cooldown)
@@ -249,12 +255,12 @@ func (d *Dispatcher) suppress(msg Message) bool {
 	return !ok
 }
 
-// fanout 广播给所有启用的通知渠道（仅给 Dispatch 用；全渠道倍率通知自行完成订阅筛选）。
-//
-// extraFilter 可选：用于在 ParseSubscriptions / AnyMatch 之后做额外裁剪；
-// 当前没有调用方传入，保留参数位是为以后扩展。
-func (d *Dispatcher) fanout(ctx context.Context, msg Message, extraFilter func(*storage.NotificationChannel) bool) error {
-	channels, err := d.repo.ListEnabledChannels()
+// fanout 找到匹配渠道后才占用事件冷却窗口。
+func (d *Dispatcher) fanout(ctx context.Context, msg Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	channels, err := d.ListEnabledChannels()
 	if err != nil {
 		return err
 	}
@@ -262,14 +268,25 @@ func (d *Dispatcher) fanout(ctx context.Context, msg Message, extraFilter func(*
 		return nil
 	}
 	var errs []error
+	claimed := false
 	for i := range channels {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
 		ch := channels[i]
-		subs, _ := ParseSubscriptions(ch.Subscriptions)
+		subs, err := ParseSubscriptions(ch.Subscriptions)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid subscriptions for notification channel %d: %w", ch.ID, err))
+			continue
+		}
 		if len(subs) > 0 && !AnyMatch(subs, msg) {
 			continue
 		}
-		if extraFilter != nil && !extraFilter(&ch) {
-			continue
+		if !claimed {
+			if d.suppress(msg) {
+				break
+			}
+			claimed = true
 		}
 		if err := d.sendOne(ctx, &ch, msg); err != nil {
 			errs = append(errs, err)
@@ -281,19 +298,10 @@ func (d *Dispatcher) fanout(ctx context.Context, msg Message, extraFilter func(*
 // sendOne 给单个通知渠道发送一条消息，包含"解密配置 → 构造 Notifier → 重试发送 → 写日志"。
 func (d *Dispatcher) sendOne(ctx context.Context, ch *storage.NotificationChannel, msg Message) error {
 	msg = d.withNotificationPrefix(msg)
-	cfgJSON, err := d.cipher.Decrypt(ch.ConfigCipher)
+	n, err := d.buildNotifier(ch)
 	if err != nil {
 		d.logResult(ch.ID, msg, err)
-		return fmt.Errorf("decrypt %s: %w", ch.Name, err)
-	}
-	n, err := Build(ch, cfgJSON)
-	if err != nil {
-		d.logResult(ch.ID, msg, err)
-		return fmt.Errorf("build %s: %w", ch.Name, err)
-	}
-	if err := d.applyProxy(ch, n); err != nil {
-		d.logResult(ch.ID, msg, err)
-		return fmt.Errorf("proxy %s: %w", ch.Name, err)
+		return err
 	}
 	sendErr := d.sendWithRetry(ctx, ch.Name, n, msg)
 	d.logResult(ch.ID, msg, sendErr)
@@ -301,6 +309,24 @@ func (d *Dispatcher) sendOne(ctx context.Context, ch *storage.NotificationChanne
 		return fmt.Errorf("send via %s: %w", ch.Name, sendErr)
 	}
 	return nil
+}
+
+func (d *Dispatcher) buildNotifier(ch *storage.NotificationChannel) (Notifier, error) {
+	if d == nil || d.cipher == nil {
+		return nil, errors.New("notification cipher is not configured")
+	}
+	cfgJSON, err := d.cipher.Decrypt(ch.ConfigCipher)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt %s: %w", ch.Name, err)
+	}
+	n, err := Build(ch, cfgJSON)
+	if err != nil {
+		return nil, fmt.Errorf("build %s: %w", ch.Name, err)
+	}
+	if err := d.applyProxy(ch, n); err != nil {
+		return nil, fmt.Errorf("proxy %s: %w", ch.Name, err)
+	}
+	return n, nil
 }
 
 func (d *Dispatcher) applyProxy(ch *storage.NotificationChannel, n Notifier) error {
@@ -324,11 +350,16 @@ func (d *Dispatcher) applyProxy(ch *storage.NotificationChannel, n Notifier) err
 
 func (d *Dispatcher) withNotificationPrefix(msg Message) Message {
 	prefix := d.Policy().NotificationPrefix
-	if prefix == "" || msg.Subject == "" {
+	if prefix == "" || strings.TrimSpace(msg.Subject) == "" {
 		return msg
 	}
 	msg.Subject = prefix + msg.Subject
 	return msg
+}
+
+func emptyNotification(msg Message) bool {
+	return strings.TrimSpace(msg.Subject) == "" && strings.TrimSpace(msg.Body) == "" &&
+		msg.Event == "" && len(msg.Extra) == 0
 }
 
 // sendWithRetry 指数退避重试发送。
@@ -381,14 +412,16 @@ func (d *Dispatcher) sendWithRetry(ctx context.Context, channelName string, n No
 // 上限 30s 避免重试链拉得过长。
 func backoffDelay(attempt int) time.Duration {
 	const maxDelay = 30 * time.Second
-	delay := time.Duration(1<<uint(attempt-1)) * time.Second
-	if delay > maxDelay || delay <= 0 {
+	if attempt >= 6 {
 		return maxDelay
 	}
-	return delay
+	return time.Duration(1<<uint(max(attempt-1, 0))) * time.Second
 }
 
 func (d *Dispatcher) logResult(channelID uint, msg Message, sendErr error) {
+	if d == nil || d.repo == nil {
+		return
+	}
 	log := &storage.NotificationLog{
 		ChannelID:         channelID,
 		UpstreamChannelID: msg.ChannelID,

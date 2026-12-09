@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/gin-gonic/gin"
@@ -361,26 +362,51 @@ func (g *OutboundGuard) DialSMTPContext(ctx context.Context, host string, port i
 	if err := g.ValidateSMTPHostPort(host, port); err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, MailDialTimeout)
+	defer cancel()
 	ip, err := netip.ParseAddr(host)
 	addresses := []netip.Addr{ip}
 	local := ip.IsValid() && ip.Unmap().IsLoopback() || isLocalhostName(host)
 	if err != nil {
 		addresses, err = g.lookupIP(ctx, "ip", host)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, ErrMailSMTPUnavailable
 		}
 	}
 	p := g.currentPolicy()
-	var last error = ErrMailSMTPConfigBlocked
+	var targets []netip.Addr
+	seen := make(map[netip.Addr]bool)
 	for _, candidate := range addresses {
-		if candidate.Zone() != "" || !p.allowsDialIP(candidate, local, false) {
+		if candidate.Zone() != "" {
 			continue
 		}
-		conn, err := g.dial.DialContext(ctx, "tcp", net.JoinHostPort(candidate.Unmap().String(), strconv.Itoa(port)))
+		candidate = candidate.Unmap()
+		if !seen[candidate] && p.allowsDialIP(candidate, local, false) {
+			targets = append(targets, candidate)
+			seen[candidate] = true
+		}
+	}
+	if len(targets) == 0 {
+		return nil, ErrMailSMTPConfigBlocked
+	}
+	deadline, _ := ctx.Deadline()
+	for i, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		budget := time.Until(deadline) / time.Duration(len(targets)-i)
+		attempt, stop := context.WithTimeout(ctx, budget)
+		conn, err := g.dial.DialContext(attempt, "tcp", net.JoinHostPort(target.String(), strconv.Itoa(port)))
+		stop()
 		if err == nil {
 			return conn, nil
 		}
-		last = ErrMailSMTPUnavailable
 	}
-	return nil, last
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, ErrMailSMTPUnavailable
 }

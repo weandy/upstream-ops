@@ -52,8 +52,12 @@ func smtpFailure(stage MailSMTPStage, err error) *MailSMTPFailure {
 		f.Code = ErrCodeMailSMTPRejected
 	}
 	switch stage {
-	case MailSMTPStageConfig, MailSMTPStageGuard, MailSMTPStageAuth, MailSMTPStageTLS:
+	case MailSMTPStageConfig, MailSMTPStageGuard:
 		f.Code = ErrCodeMailSMTPConfigBlocked
+	case MailSMTPStageAuth, MailSMTPStageTLS:
+		if !f.Timeout {
+			f.Code = ErrCodeMailSMTPConfigBlocked
+		}
 	case MailSMTPStageDataWrite, MailSMTPStageDataCommit:
 		if f.SMTPCode == 0 {
 			f.Code = ErrCodeMailDeliveryUncertain
@@ -133,25 +137,28 @@ func (s *smtpSender) Connect(ctx context.Context, cfg MailSMTPConnectionConfig) 
 	if cfg.TLSMode != MailTLSModeImplicit && cfg.TLSMode != MailTLSModeStarttls {
 		return nil, smtpFailure(MailSMTPStageConfig, ErrMailSMTPConfigBlocked)
 	}
+	ctx, cancelConnect := context.WithTimeout(ctx, MailSendTimeout)
+	defer cancelConnect()
 	dialCtx, cancelDial := context.WithTimeout(ctx, MailDialTimeout)
-	defer cancelDial()
 	var release func()
 	if !cfg.directTest {
 		select {
 		case smtpConnectionSlots <- struct{}{}:
 			release = func() { <-smtpConnectionSlots }
 		case <-dialCtx.Done():
+			cancelDial()
 			return nil, smtpFailure(MailSMTPStageDial, dialCtx.Err())
 		}
-		ctx = dialCtx
 	}
 	conn, err := s.guard.DialSMTPContext(dialCtx, cfg.Host, cfg.Port)
+	dialErr := dialCtx.Err()
+	cancelDial()
 	if err != nil {
 		if release != nil {
 			release()
 		}
-		if dialCtx.Err() != nil {
-			return nil, smtpFailure(MailSMTPStageDial, dialCtx.Err())
+		if dialErr != nil {
+			return nil, smtpFailure(MailSMTPStageDial, dialErr)
 		}
 		stage := MailSMTPStageDial
 		if errors.Is(err, ErrMailSMTPConfigBlocked) {

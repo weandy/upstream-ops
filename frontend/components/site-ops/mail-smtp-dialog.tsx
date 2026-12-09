@@ -101,6 +101,22 @@ const testErrorHints: Partial<Record<ErrorCode, string>> = {
   MAIL_SMTP_TEST_CANCELLED: "本次测试已被取消。",
 }
 
+function getTestErrorHint(result: MailTestResult): string | undefined {
+  if (!result.error_code) return undefined
+  if (result.error_code === "MAIL_SMTP_CONFIG_BLOCKED") {
+    if (result.smtp_stage === "guard") {
+      return "发信主机被出站安全策略拦截（例如解析到了私网地址或代理 Fake-IP 198.18.0.0/15），请检查主机名或在 siteOps.allowedCIDRs 中显式放行。"
+    }
+    if (result.smtp_stage === "tls") {
+      return "TLS 握手或证书校验失败，请核对端口与加密方式是否匹配（465/2465 用隐式 TLS，587/2587 用 STARTTLS）。"
+    }
+    if (result.smtp_stage === "auth") {
+      return "SMTP 身份认证失败，请核对用户名（Resend 固定为 resend）与密码 / API Key 是否正确且具备发信权限。"
+    }
+  }
+  return testErrorHints[result.error_code]
+}
+
 function isResendHost(host: string) {
   return host.trim().toLowerCase() === RESEND_HOST
 }
@@ -238,7 +254,8 @@ function SMTPForm({
     auth &&
     (saved.revision === 0
       ? !username.trim() || !password
-      : serverBindingChanged && (!username.trim() || !password))
+      : (serverBindingChanged && (!username.trim() || !password)) ||
+        (!serverBindingChanged && !!username.trim() && !password))
   const hasFromForTest = saved.revision > 0 || !!from.trim()
   const canRunTest =
     !action.busy &&
@@ -511,7 +528,16 @@ function SMTPForm({
                 max={65535}
                 className="font-mono text-xs tabular-nums"
                 value={form.port || ""}
-                onChange={(e) => setForm({ ...form, port: Number(e.target.value) })}
+                onChange={(e) => {
+                  const nextPort = Number(e.target.value)
+                  const nextTLS: MailTLSMode =
+                    nextPort === 465 || nextPort === 2465
+                      ? "implicit"
+                      : nextPort === 587 || nextPort === 2587
+                        ? "starttls"
+                        : form.tls_mode
+                  setForm({ ...form, port: nextPort, tls_mode: nextTLS })
+                }}
               />
             </label>
 
@@ -732,50 +758,60 @@ function SMTPForm({
           </div>
         </section>
 
-        {/* 动作与直连测试栏 */}
-        <div className="space-y-3 rounded-xl border bg-muted/25 p-4">
-          <div className="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end">
-            <label className="grid gap-1.5">
-              <span className="text-xs font-medium text-foreground">
-                测试收件邮箱 <span className="font-normal text-muted-foreground">（可选，支持任意可收信邮箱）</span>
-              </span>
-              <Input
-                type="email"
-                autoComplete="off"
-                className="font-mono text-xs"
-                placeholder={`留空默认发往当前发件邮箱（${from.trim() || saved.from_masked || "From"}）`}
-                value={recipientEmail}
-                onChange={(e) => setRecipientEmail(e.target.value)}
-              />
-            </label>
-            <Button
-              size="sm"
-              variant="outline"
-              type="button"
-              className="h-9 bg-background"
-              disabled={!canRunTest}
-              onClick={runTest}
-            >
-              {action.busy ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
-              {effectiveDirty || saved.revision === 0 ? "测试当前草稿" : "发送测试邮件"}
-            </Button>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
-            <Button size="sm" type="submit" disabled={action.busy}>
-              {action.busy ? <Loader2 className="size-3.5 animate-spin" /> : <CheckCircle2 className="size-3.5" />}
-              保存通道配置
-            </Button>
-            <span className="text-[11px] text-muted-foreground">
-              {needsFreshCredsForTest
-                ? "首次配置或修改服务器/端口/加密后，请填写用户名与密码再测试"
-                : !hasFromForTest
-                  ? "请先填写发件邮箱（From）再发起测试"
-                  : "支持未保存直接测试、随时连续测试，且不影响正在进行的群发批次"}
-            </span>
-          </div>
+        {/* 保存通道配置按钮栏 */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-muted/20 px-4 py-3">
+          <Button size="sm" type="submit" disabled={action.busy}>
+            {action.busy ? <Loader2 className="size-3.5 animate-spin" /> : <CheckCircle2 className="size-3.5" />}
+            保存通道配置
+          </Button>
+          <span className="text-[11px] text-muted-foreground">
+            保存后立即生效于新发起的营销群发批次
+          </span>
         </div>
       </form>
+
+      {/* 独立直连测试栏（放在表单外，避免测试收件邮箱校验阻断保存配置） */}
+      <div className="space-y-3 rounded-xl border bg-muted/25 p-4">
+        <div className="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end">
+          <label className="grid gap-1.5">
+            <span className="text-xs font-medium text-foreground">
+              测试收件邮箱 <span className="font-normal text-muted-foreground">（可选，支持任意可收信邮箱）</span>
+            </span>
+            <Input
+              type="email"
+              autoComplete="off"
+              className="font-mono text-xs"
+              placeholder={`留空默认发往当前发件邮箱（${from.trim() || saved.from_masked || "From"}）`}
+              value={recipientEmail}
+              onChange={(e) => setRecipientEmail(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault()
+                  runTest()
+                }
+              }}
+            />
+          </label>
+          <Button
+            size="sm"
+            variant="outline"
+            type="button"
+            className="h-9 bg-background"
+            disabled={!canRunTest}
+            onClick={runTest}
+          >
+            {action.busy ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
+            {effectiveDirty || saved.revision === 0 ? "测试当前草稿" : "发送测试邮件"}
+          </Button>
+        </div>
+        <p className="text-[11px] text-muted-foreground">
+          {needsFreshCredsForTest
+            ? "首次配置或修改服务器/端口/加密/用户名后，请填写完整认证凭据再测试"
+            : !hasFromForTest
+              ? "请先填写发件邮箱（From）再发起测试"
+              : "支持未保存直接测试、随时连续测试，且不影响正在进行的群发批次"}
+        </p>
+      </div>
 
       {/* 反馈与测试结果卡片 */}
       {action.error && (
@@ -853,8 +889,8 @@ function SMTPForm({
               正文提交阶段连接中断，无法确认服务商是否已入队，请检查目标邮箱是否收到测试信。
             </p>
           )}
-          {testRun.result.error_code && testErrorHints[testRun.result.error_code] && (
-            <p className="text-destructive">{testErrorHints[testRun.result.error_code]}</p>
+          {getTestErrorHint(testRun.result) && (
+            <p className="text-destructive">{getTestErrorHint(testRun.result)}</p>
           )}
         </div>
       )}

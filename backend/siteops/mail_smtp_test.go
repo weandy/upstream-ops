@@ -10,10 +10,12 @@ import (
 	"io"
 	"net"
 	"net/http/httptest"
+	"net/netip"
 	"net/textproto"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -242,6 +244,98 @@ func TestMailSMTPAddressPolicy(t *testing.T) {
 	guard.UpdatePolicy(false, []string{"https://10.1.2.3:465"}, nil)
 	if guard.ValidateSMTPHostPort("10.1.2.3", 465) == nil {
 		t.Fatal("HTTP exception inherited")
+	}
+}
+
+func TestMailSMTPDialFallsBackAfterAddressBudget(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	guard := NewOutboundGuard(true, nil, nil)
+	guard.lookupIP = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.IPv6Loopback(), netip.IPv6Loopback(), netip.MustParseAddr("169.254.169.254"), netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	parentDeadline, _ := ctx.Deadline()
+	var attempted []string
+	guard.dial.ControlContext = func(attempt context.Context, network, address string, _ syscall.RawConn) error {
+		attempted = append(attempted, network)
+		deadline, ok := attempt.Deadline()
+		if !ok || deadline.After(parentDeadline) {
+			t.Error("SMTP attempt did not respect the parent deadline")
+		}
+		if network == "tcp6" {
+			if !deadline.Before(parentDeadline) {
+				t.Error("first address received the whole deadline")
+			}
+			<-attempt.Done()
+			return attempt.Err()
+		}
+		if address != listener.Addr().String() {
+			t.Errorf("unexpected fallback address %s", address)
+		}
+		return nil
+	}
+	conn, err := guard.DialSMTPContext(ctx, "localhost", listener.Addr().(*net.TCPAddr).Port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if strings.Join(attempted, ",") != "tcp6,tcp4" {
+		t.Fatalf("attempted %v, want IPv6 followed by IPv4", attempted)
+	}
+}
+
+type mailDeadlineGuard struct {
+	SMTPOutboundValidator
+	dialDeadline, smtpDeadline time.Time
+}
+
+func (g *mailDeadlineGuard) DialSMTPContext(ctx context.Context, host string, port int) (net.Conn, error) {
+	g.dialDeadline, _ = ctx.Deadline()
+	conn, err := g.SMTPOutboundValidator.DialSMTPContext(ctx, host, port)
+	if err != nil {
+		return nil, err
+	}
+	return &mailDeadlineConn{Conn: conn, deadline: &g.smtpDeadline}, nil
+}
+
+type mailDeadlineConn struct {
+	net.Conn
+	deadline *time.Time
+}
+
+func (c *mailDeadlineConn) SetDeadline(t time.Time) error {
+	*c.deadline = t
+	return c.Conn.SetDeadline(t)
+}
+
+func TestMailSMTPConnectUsesSeparateDialAndHandshakeDeadlines(t *testing.T) {
+	fixture := newMailFixture(t, MailTLSModeStarttls, MailAuthModeLogin, "")
+	guard := &mailDeadlineGuard{SMTPOutboundValidator: fixture.sender.guard}
+	fixture.sender.guard = guard
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	parentDeadline, _ := ctx.Deadline()
+	session, err := fixture.sender.Connect(ctx, fixture.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if !guard.smtpDeadline.Equal(parentDeadline) || !guard.dialDeadline.Before(guard.smtpDeadline) {
+		t.Fatalf("deadlines: dial=%v, handshake=%v, parent=%v", guard.dialDeadline, guard.smtpDeadline, parentDeadline)
+	}
+}
+
+func TestMailSMTPTLSAndAuthTimeoutsRemainTransportFailures(t *testing.T) {
+	for _, stage := range []MailSMTPStage{MailSMTPStageTLS, MailSMTPStageAuth} {
+		status, failure := ClassifyMailSMTPFailure(smtpFailure(stage, context.DeadlineExceeded), false)
+		if status != MailItemStatusFailed || !failure.Timeout || failure.Stage != stage || failure.Code != ErrCodeMailSMTPUnavailable {
+			t.Fatalf("timeout classified as %+v (%s)", failure, status)
+		}
 	}
 }
 

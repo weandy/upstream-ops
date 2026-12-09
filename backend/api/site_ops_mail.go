@@ -74,6 +74,10 @@ func mailFail(c *gin.Context, e error) {
 		status = 422
 	case siteops.ErrCodeMailCryptoUnavailable, siteops.ErrCodeMailSMTPUnavailable:
 		status = 503
+	case siteops.ErrCodeMailSMTPTestTimeout:
+		status = http.StatusGatewayTimeout
+	case siteops.ErrCodeMailSMTPTestCancelled:
+		status = http.StatusRequestTimeout
 	}
 	out := siteops.MailErrorResponse{Code: code, Error: string(code)}
 	var detail *siteops.MailBatchError

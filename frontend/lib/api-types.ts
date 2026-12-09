@@ -156,6 +156,47 @@ export interface NotificationSubscription {
   events?: NotificationEvent[]
 }
 
+export interface NotificationEmailConfigPreview {
+  host: string
+  port: number
+  username: string
+  from: string
+  to: string[]
+  use_tls: boolean
+  has_password: boolean
+}
+
+export interface NotificationTelegramConfigPreview {
+  chat_id: string
+  has_bot_token: boolean
+}
+
+export interface NotificationWebhookConfigPreview {
+  has_url: boolean
+  url_host: string
+  method: string
+  has_headers: boolean
+  header_keys: string[]
+}
+
+export interface NotificationBotWebhookConfigPreview {
+  has_webhook_url: boolean
+  webhook_host: string
+  has_secret: boolean
+}
+
+export interface NotificationServerChan3ConfigPreview {
+  uid: string
+  has_sendkey: boolean
+}
+
+export type NotificationConfigPreview =
+  | NotificationEmailConfigPreview
+  | NotificationTelegramConfigPreview
+  | NotificationWebhookConfigPreview
+  | NotificationBotWebhookConfigPreview
+  | NotificationServerChan3ConfigPreview
+
 export interface NotificationChannel {
   id: number
   name: string
@@ -164,6 +205,8 @@ export interface NotificationChannel {
   proxy_enabled: boolean
   subscriptions?: string
   site_ops_subscriptions?: string
+  email_config?: NotificationEmailConfigPreview
+  config_preview?: NotificationConfigPreview | null
   created_at: string
   updated_at: string
 }

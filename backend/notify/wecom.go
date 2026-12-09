@@ -3,7 +3,7 @@ package notify
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
 
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/go-resty/resty/v2"
@@ -27,10 +27,12 @@ func newWecom(raw string) (*wecom, error) {
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return nil, err
 	}
-	if cfg.WebhookURL == "" {
-		return nil, errors.New("wecom webhook_url is required")
+	u, err := parseNotifyURL(cfg.WebhookURL)
+	if err != nil {
+		return nil, fmt.Errorf("wecom webhook_url: %w", err)
 	}
-	return &wecom{cfg: cfg, http: resty.New()}, nil
+	cfg.WebhookURL = u.String()
+	return &wecom{cfg: cfg, http: newNotifyHTTP()}, nil
 }
 
 func (w *wecom) Type() storage.NotificationChannelType { return storage.NotifyWecom }
@@ -52,10 +54,8 @@ func (w *wecom) Send(ctx context.Context, msg Message) error {
 		}).
 		Post(w.cfg.WebhookURL)
 	if err != nil {
-		return err
+		return notifyHTTPError("wecom", resp, err)
 	}
-	if resp.IsError() {
-		return errors.New("wecom returned " + resp.Status())
-	}
-	return nil
+	u, _ := parseNotifyURL(w.cfg.WebhookURL)
+	return notifyCodeResponse("wecom", resp, notifyURLSecrets(u)...)
 }

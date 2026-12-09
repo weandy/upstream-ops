@@ -137,7 +137,13 @@ function deliveryKindLabel(kind: string): string {
   }
 }
 
-function DeliveryStatusBadge({ status }: { status: SiteOpsDeliveryStatus }) {
+function DeliveryStatusBadge({
+  status,
+  hasNextRetry,
+}: {
+  status: SiteOpsDeliveryStatus
+  hasNextRetry?: boolean
+}) {
   switch (status) {
     case "sent":
       return (
@@ -158,7 +164,7 @@ function DeliveryStatusBadge({ status }: { status: SiteOpsDeliveryStatus }) {
         </Badge>
       )
     case "failed":
-      return <Badge variant="destructive">失败待重试</Badge>
+      return <Badge variant="destructive">{hasNextRetry ? "失败待重试" : "投递失败"}</Badge>
     case "skipped_cooldown":
       return (
         <Badge
@@ -188,7 +194,7 @@ function DeliveryRow({ delivery }: { delivery: SiteOpsEventDelivery }) {
         <Badge variant="outline" className="text-[10px]">
           {deliveryKindLabel(delivery.delivery_kind)}
         </Badge>
-        <DeliveryStatusBadge status={delivery.status} />
+        <DeliveryStatusBadge status={delivery.status} hasNextRetry={!!delivery.next_retry_at} />
         <span className="text-muted-foreground tabular-nums">
           尝试 {delivery.attempts} 次
         </span>

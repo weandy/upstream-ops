@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -26,20 +27,25 @@ type serverChan3 struct {
 	http *resty.Client
 }
 
+var notifyHostLabel = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+
 func newServerChan3(raw string) (*serverChan3, error) {
 	var cfg serverChan3Config
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return nil, err
 	}
+	if containsControl(cfg.UID) || containsControl(cfg.SendKey) {
+		return nil, errors.New("serverchan3 uid or sendkey contains control characters")
+	}
 	cfg.UID = strings.TrimSpace(cfg.UID)
 	cfg.SendKey = strings.TrimSpace(cfg.SendKey)
-	if cfg.UID == "" {
-		return nil, errors.New("serverchan3 uid is required")
+	if !notifyHostLabel.MatchString(cfg.UID) {
+		return nil, errors.New("serverchan3 uid must be a valid hostname label")
 	}
 	if cfg.SendKey == "" {
 		return nil, errors.New("serverchan3 sendkey is required")
 	}
-	return &serverChan3{cfg: cfg, http: resty.New()}, nil
+	return &serverChan3{cfg: cfg, http: newNotifyHTTP()}, nil
 }
 
 func (s *serverChan3) Type() storage.NotificationChannelType { return storage.NotifyServerChan3 }
@@ -60,26 +66,26 @@ func (s *serverChan3) Send(ctx context.Context, msg Message) error {
 		}).
 		Post(endpoint)
 	if err != nil {
-		return err
+		return notifyHTTPError("serverchan3", resp, err)
 	}
-	if resp.IsError() {
-		return errors.New("serverchan3 returned " + resp.Status())
-	}
-
 	var result struct {
 		Code    *int   `json:"code"`
 		Message string `json:"message"`
 		Msg     string `json:"msg"`
 	}
-	if err := json.Unmarshal(resp.Body(), &result); err == nil && result.Code != nil && *result.Code != 0 {
+	if err := json.Unmarshal(resp.Body(), &result); err != nil || result.Code == nil {
+		if !resp.IsSuccess() {
+			return notifyStatusError("serverchan3", resp, "")
+		}
+		return errors.New("serverchan3 returned an invalid response")
+	}
+	if *result.Code != 0 || !resp.IsSuccess() {
 		reason := result.Message
 		if reason == "" {
 			reason = result.Msg
 		}
-		if reason == "" {
-			reason = "code " + fmt.Sprint(*result.Code)
-		}
-		return errors.New("serverchan3 returned " + reason)
+		detail := notifyResponseDetail(reason, s.cfg.SendKey, endpoint)
+		return notifyStatusError("serverchan3", resp, fmt.Sprintf("code %d %s", *result.Code, detail))
 	}
 	return nil
 }

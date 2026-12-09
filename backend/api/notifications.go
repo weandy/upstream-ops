@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -18,7 +19,11 @@ func registerNotifications(g *gin.RouterGroup, d *Deps) {
 			fail(c, http.StatusInternalServerError, err)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"data": list})
+		out := make([]notifyChannelResponse, 0, len(list))
+		for _, ch := range list {
+			out = append(out, formatNotifyChannel(ch, d))
+		}
+		c.JSON(http.StatusOK, gin.H{"data": out})
 	})
 	gpc.POST("", func(c *gin.Context) { createNotifyChannel(c, d) })
 	gpc.PUT("/:id", func(c *gin.Context) { updateNotifyChannel(c, d) })
@@ -92,6 +97,25 @@ func registerNotifications(g *gin.RouterGroup, d *Deps) {
 	})
 }
 
+type notifyChannelResponse struct {
+	storage.NotificationChannel
+	EmailConfig   *notify.EmailConfigPreview `json:"email_config,omitempty"`
+	ConfigPreview any                        `json:"config_preview"`
+}
+
+func formatNotifyChannel(ch storage.NotificationChannel, d *Deps) notifyChannelResponse {
+	resp := notifyChannelResponse{NotificationChannel: ch}
+	if d != nil && d.Cipher != nil && ch.ConfigCipher != "" {
+		if raw, err := d.Cipher.Decrypt(ch.ConfigCipher); err == nil {
+			if preview, err := notify.ConfigPreview(ch.Type, raw); err == nil {
+				resp.ConfigPreview = preview
+				resp.EmailConfig, _ = preview.(*notify.EmailConfigPreview)
+			}
+		}
+	}
+	return resp
+}
+
 type notifyChannelInput struct {
 	Name                 string                          `json:"name" binding:"required"`
 	Type                 storage.NotificationChannelType `json:"type" binding:"required"`
@@ -125,8 +149,9 @@ func createNotifyChannel(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
-	if in.Config == "" {
-		fail(c, http.StatusBadRequest, errors.New("config is required"))
+	cfgRaw, err := notify.MergeConfig(in.Type, "", in.Config)
+	if err != nil {
+		fail(c, http.StatusBadRequest, err)
 		return
 	}
 	subs, err := normalizeSubscriptions(in.Subscriptions)
@@ -139,7 +164,7 @@ func createNotifyChannel(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
-	cipherCfg, err := d.Cipher.Encrypt(in.Config)
+	cipherCfg, err := d.Cipher.Encrypt(cfgRaw)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
@@ -157,7 +182,7 @@ func createNotifyChannel(c *gin.Context, d *Deps) {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": ch})
+	c.JSON(http.StatusOK, gin.H{"data": formatNotifyChannel(*ch, d)})
 }
 
 func updateNotifyChannel(c *gin.Context, d *Deps) {
@@ -186,25 +211,43 @@ func updateNotifyChannel(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
-	ch.Name = in.Name
-	ch.Type = in.Type
-	ch.Enabled = in.Enabled
-	ch.ProxyEnabled = in.ProxyEnabled
-	ch.Subscriptions = subs
-	ch.SiteOpsSubscriptions = siteOpsSubs
-	if in.Config != "" {
-		cipherCfg, err := d.Cipher.Encrypt(in.Config)
+	patch := strings.TrimSpace(in.Config)
+	unchanged := patch == ""
+	var existing string
+	if ch.Type == in.Type && ch.ConfigCipher != "" {
+		existing, err = d.Cipher.Decrypt(ch.ConfigCipher)
+		if err != nil && unchanged {
+			fail(c, http.StatusInternalServerError, errors.New("cannot decrypt notification config"))
+			return
+		}
+	}
+	if unchanged {
+		patch = "{}"
+	}
+	cfgRaw, err := notify.MergeConfig(in.Type, existing, patch)
+	if err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	if !unchanged {
+		cipherCfg, err := d.Cipher.Encrypt(cfgRaw)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return
 		}
 		ch.ConfigCipher = cipherCfg
 	}
+	ch.Name = in.Name
+	ch.Type = in.Type
+	ch.Enabled = in.Enabled
+	ch.ProxyEnabled = in.ProxyEnabled
+	ch.Subscriptions = subs
+	ch.SiteOpsSubscriptions = siteOpsSubs
 	if err := d.Notifies.UpdateChannel(ch); err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": ch})
+	c.JSON(http.StatusOK, gin.H{"data": formatNotifyChannel(*ch, d)})
 }
 
 func testNotify(c *gin.Context, d *Deps) {

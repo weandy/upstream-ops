@@ -9,6 +9,10 @@ import {
   Bell,
   BrainCircuit,
   Clock3,
+  Globe,
+  Loader2,
+  Mail,
+  MessageSquare,
   RefreshCw,
   KeyRound,
   Pencil,
@@ -36,6 +40,7 @@ import {
   useNotificationLogs,
 } from "@/lib/queries"
 import { apiFetch } from "@/lib/api"
+import { formatChannelConfigSummary } from "@/lib/notification-config"
 import { useTriggerRefresh } from "@/lib/refresh-context"
 import { channelTypeLabel, dateTime, decimal, money, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -162,15 +167,27 @@ export function AlertFeed() {
                         <div className="min-w-0 flex-1">
                           <div className="flex min-w-0 items-start justify-between gap-3">
                             <p className="min-w-0 flex-1 truncate text-sm text-foreground">{a.subject}</p>
-                            <span className="shrink-0 text-xs text-muted-foreground">
-                              {relativeTime(a.sent_at)}
-                            </span>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {!a.success ? (
+                                <Badge variant="destructive" className="h-4.5 px-1.5 text-[10px]">
+                                  {"失败"}
+                                </Badge>
+                              ) : null}
+                              <span className="text-xs text-muted-foreground">
+                                {relativeTime(a.sent_at)}
+                              </span>
+                            </div>
                           </div>
                           <p className="truncate text-xs text-muted-foreground">
                             {a.channel_name
-                              ? `${a.channel_name}${a.channel_type ? ` · ${channelTypeLabel(a.channel_type)}` : ""}`
-                              : `渠道 #${a.channel_id}${a.channel_type ? ` · ${channelTypeLabel(a.channel_type)}` : ""}`}
+                              ? `${a.channel_name}${a.channel_type ? ` · ${notifyTypeLabel(a.channel_type)}` : ""}`
+                              : `渠道 #${a.channel_id}${a.channel_type ? ` · ${notifyTypeLabel(a.channel_type)}` : ""}`}
                           </p>
+                          {!a.success && a.error_message ? (
+                            <p className="mt-0.5 truncate text-xs text-danger" title={a.error_message}>
+                              {a.error_message}
+                            </p>
+                          ) : null}
                         </div>
                       </div>
                     </li>
@@ -212,8 +229,8 @@ export function AlertFeed() {
                           </div>
                           <p className="mt-1 text-xs text-muted-foreground">
                             {a.channel_name
-                              ? `${a.channel_name}${a.channel_type ? ` · ${channelTypeLabel(a.channel_type)}` : ""}`
-                              : `渠道 #${a.channel_id}${a.channel_type ? ` · ${channelTypeLabel(a.channel_type)}` : ""}`}
+                              ? `${a.channel_name}${a.channel_type ? ` · ${notifyTypeLabel(a.channel_type)}` : ""}`
+                              : `渠道 #${a.channel_id}${a.channel_type ? ` · ${notifyTypeLabel(a.channel_type)}` : ""}`}
                           </p>
                           {a.body ? (
                             <p className="mt-1 text-xs leading-5 text-muted-foreground">
@@ -667,12 +684,36 @@ function formatCaptchaBalance(c: CaptchaConfig) {
 
 const notifyTypeIcon: Partial<Record<NotificationChannelType, LucideIcon>> = {
   telegram: Send,
-  webhook: Send,
-  email: Send,
-  wecom: Send,
-  dingtalk: Send,
-  feishu: Send,
-  serverchan3: Send,
+  webhook: Globe,
+  email: Mail,
+  wecom: MessageSquare,
+  dingtalk: MessageSquare,
+  feishu: MessageSquare,
+  serverchan3: Bell,
+}
+
+const notifyTypeLabels: Record<string, string> = {
+  telegram: "Telegram",
+  webhook: "Webhook",
+  email: "邮件 (SMTP)",
+  wecom: "企业微信",
+  dingtalk: "钉钉",
+  feishu: "飞书",
+  serverchan3: "Server酱³",
+}
+
+function notifyTypeLabel(type: string): string {
+  return notifyTypeLabels[type] ?? channelTypeLabel(type)
+}
+
+function hasSiteOpsSubscriptionEnabled(raw?: string): boolean {
+  if (!raw || !raw.trim()) return false
+  try {
+    const parsed = JSON.parse(raw) as { enabled?: unknown }
+    return parsed?.enabled === true
+  } catch {
+    return false
+  }
 }
 
 export function NotificationStatus() {
@@ -683,6 +724,7 @@ export function NotificationStatus() {
   const [editing, setEditing] = useState<NotificationChannel | null>(null)
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState<number | null>(null)
+  const [testingId, setTestingId] = useState<number | null>(null)
 
   const totalLogs = logs.data?.items ?? []
   const lastSent = totalLogs.length > 0 ? totalLogs[0] : null
@@ -711,6 +753,7 @@ export function NotificationStatus() {
 
   async function handleTest(c: NotificationChannel) {
     setBusy(c.id)
+    setTestingId(c.id)
     try {
       const res = await apiFetch<{ ok: boolean; error?: string }>(
         `/notifications/channels/${c.id}/test`,
@@ -727,6 +770,7 @@ export function NotificationStatus() {
       toast.error(err.message || "测试失败")
     } finally {
       setBusy(null)
+      setTestingId(null)
     }
   }
 
@@ -757,17 +801,36 @@ export function NotificationStatus() {
             {data.map((c) => {
               const Icon = notifyTypeIcon[c.type] ?? Send
               const subCount = parseSubCount(c.subscriptions)
+              const siteOpsEnabled = hasSiteOpsSubscriptionEnabled(c.site_ops_subscriptions)
+              const configSummary = formatChannelConfigSummary(c)
               return (
-                <li key={c.id} className="flex items-center justify-between gap-2 px-3 py-2">
+                <li key={c.id} className="flex items-center justify-between gap-2 px-3 py-2.5">
                   <div className="flex min-w-0 items-center gap-2.5">
                     <Icon className={cn("size-4 shrink-0", c.enabled ? "text-brand" : "text-muted-foreground")} />
                     <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-foreground">{c.name}</p>
-                      <p className="text-[11px] text-muted-foreground">
-                        {c.type}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="truncate text-sm font-medium text-foreground">{c.name}</p>
+                        {siteOpsEnabled ? (
+                          <Badge variant="secondary" className="h-4.5 px-1.5 text-[10px]">
+                            {"站点运维订阅"}
+                          </Badge>
+                        ) : null}
+                        {c.proxy_enabled ? (
+                          <Badge variant="outline" className="h-4.5 px-1.5 text-[10px]">
+                            {"代理"}
+                          </Badge>
+                        ) : null}
+                        {!c.enabled ? (
+                          <Badge variant="outline" className="h-4.5 px-1.5 text-[10px] text-muted-foreground">
+                            {"已禁用"}
+                          </Badge>
+                        ) : null}
+                      </div>
+                      <p className="truncate text-[11px] text-muted-foreground">
+                        {notifyTypeLabel(c.type)}
+                        {configSummary ? ` · ${configSummary}` : ""}
                         {" · "}
                         {subCount === 0 ? "订阅全部" : `${subCount} 条订阅`}
-                        {!c.enabled ? " · 已禁用" : ""}
                       </p>
                     </div>
                   </div>
@@ -776,11 +839,15 @@ export function NotificationStatus() {
                       size="icon"
                       variant="ghost"
                       className="h-7 w-7"
-                      title="测试发送"
+                      title={testingId === c.id ? "测试发送中…" : "测试发送"}
                       disabled={busy === c.id}
                       onClick={() => handleTest(c)}
                     >
-                      <TestTube2 className="size-3.5" />
+                      {testingId === c.id ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <TestTube2 className="size-3.5" />
+                      )}
                     </Button>
                     <Button
                       size="icon"

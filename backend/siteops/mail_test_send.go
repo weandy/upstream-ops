@@ -19,7 +19,11 @@ import (
 
 const mailTestResultTTL = 5 * time.Minute
 
-var errMailTestInterrupted = errors.New("smtp test interrupted")
+var (
+	errMailTestInterrupted = errors.New("smtp test interrupted")
+	errMailTestTimeout     = errors.New("smtp test timed out")
+	errMailTestCancelled   = errors.New("smtp test cancelled")
+)
 
 type mailTestKey struct {
 	instanceID uint
@@ -58,7 +62,7 @@ func (s *mailTestState) pruneLocked(now time.Time) {
 	}
 }
 
-func (m *MailSite) TestSMTP(in MailTestInput) (MailTestResult, error) {
+func (m *MailSite) TestSMTP(in MailTestInput) (_ MailTestResult, retErr error) {
 	if err := m.check(in.MailScopeInput); err != nil {
 		return MailTestResult{}, err
 	}
@@ -68,6 +72,13 @@ func (m *MailSite) TestSMTP(in MailTestInput) (MailTestResult, error) {
 	}
 	ctx, cancelBudget := context.WithTimeout(m.ctx, MailTestTimeout)
 	defer cancelBudget()
+	defer func() {
+		if errors.Is(retErr, context.DeadlineExceeded) {
+			retErr = errMailTestTimeout
+		} else if errors.Is(retErr, context.Canceled) {
+			retErr = errMailTestCancelled
+		}
+	}()
 	key := mailTestKey{m.inst.ID, in.RequestID}
 	state := &m.s.mailTests
 
@@ -123,7 +134,12 @@ func (m *MailSite) TestSMTP(in MailTestInput) (MailTestResult, error) {
 		case <-old.done:
 			return old.result, nil
 		case <-ctx.Done():
-			return MailTestResult{}, ctx.Err()
+			select {
+			case <-old.done:
+				return old.result, nil
+			default:
+				return MailTestResult{}, ctx.Err()
+			}
 		}
 	}
 	cfg, headers, source, err := m.mailTestConfig(saved, in)

@@ -4,9 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/textproto"
+	"strings"
 
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/go-resty/resty/v2"
+	"golang.org/x/net/http/httpguts"
 )
 
 func init() {
@@ -29,13 +34,31 @@ func newWebhook(raw string) (*webhook, error) {
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return nil, err
 	}
-	if cfg.URL == "" {
-		return nil, errors.New("webhook url is required")
+	u, err := parseNotifyURL(cfg.URL)
+	if err != nil {
+		return nil, fmt.Errorf("webhook url: %w", err)
 	}
+	cfg.URL = u.String()
+	cfg.Method = strings.ToUpper(strings.TrimSpace(cfg.Method))
 	if cfg.Method == "" {
-		cfg.Method = "POST"
+		cfg.Method = http.MethodPost
 	}
-	return &webhook{cfg: cfg, http: resty.New()}, nil
+	if !validNotifyMethod(cfg.Method) {
+		return nil, errors.New("unsupported webhook method")
+	}
+	headers := make(map[string]string, len(cfg.Headers))
+	for key, value := range cfg.Headers {
+		if !httpguts.ValidHeaderFieldName(key) || !httpguts.ValidHeaderFieldValue(value) {
+			return nil, errors.New("invalid webhook header")
+		}
+		key = textproto.CanonicalMIMEHeaderKey(key)
+		if _, exists := headers[key]; exists {
+			return nil, errors.New("duplicate webhook header")
+		}
+		headers[key] = value
+	}
+	cfg.Headers = headers
+	return &webhook{cfg: cfg, http: newNotifyHTTP()}, nil
 }
 
 func (w *webhook) Type() storage.NotificationChannelType { return storage.NotifyWebhook }
@@ -47,24 +70,32 @@ func (w *webhook) SetProxy(proxyURL string) {
 }
 
 func (w *webhook) Send(ctx context.Context, msg Message) error {
-	req := w.http.R().
-		SetContext(ctx).
-		SetHeader("Content-Type", "application/json").
-		SetBody(map[string]any{
+	req := w.http.R().SetContext(ctx)
+	if w.cfg.Method != http.MethodGet && w.cfg.Method != http.MethodHead {
+		req.SetHeader("Content-Type", "application/json").SetBody(map[string]any{
 			"event":   msg.Event,
 			"subject": msg.Subject,
 			"body":    msg.Body,
 			"extra":   msg.Extra,
 		})
+	}
 	for k, v := range w.cfg.Headers {
 		req.SetHeader(k, v)
 	}
 	resp, err := req.Execute(w.cfg.Method, w.cfg.URL)
 	if err != nil {
-		return err
+		return notifyHTTPError("webhook", resp, err)
 	}
-	if resp.IsError() {
-		return errors.New("webhook returned " + resp.Status())
+	if !resp.IsSuccess() {
+		u, _ := parseNotifyURL(w.cfg.URL)
+		secrets := notifyURLSecrets(u)
+		for _, value := range w.cfg.Headers {
+			secrets = append(secrets, value)
+			if _, credential, ok := strings.Cut(value, " "); ok {
+				secrets = append(secrets, credential)
+			}
+		}
+		return notifyStatusError("webhook", resp, notifyResponseDetail(string(resp.Body()), secrets...))
 	}
 	return nil
 }
