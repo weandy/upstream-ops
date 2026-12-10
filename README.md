@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh.md)
 
-> This repository is a fork of [bejix/upstream-ops](https://github.com/bejix/upstream-ops), which is itself based on [worryzyy/upstream-hub](https://github.com/worryzyy/upstream-hub). The current version is **v0.6.5**. Update checks and the repository URL point to [weandy/upstream-ops](https://github.com/weandy/upstream-ops).
+> This repository is a fork of [bejix/upstream-ops](https://github.com/bejix/upstream-ops), which is itself based on [worryzyy/upstream-hub](https://github.com/worryzyy/upstream-hub). The current version is **v0.6.6**. Update checks and the repository URL point to [weandy/upstream-ops](https://github.com/weandy/upstream-ops).
 
 > UpstreamOps is a centralized monitoring and operations dashboard for NewAPI and Sub2API upstream sites. It helps manage upstream accounts, balances, spending, model or group rates, rate changes, upstream API keys, recharge and redeem workflows, subscriptions, announcements, and notification alerts.
 
@@ -301,7 +301,7 @@ On an existing server, you can also pass arguments for **non-interactive one-cli
 curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- update
 
 # Update and pin/switch to a specific image tag (also works for rollbacks)
-curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- update --tag v0.6.5
+curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- update --tag v0.6.6
 
 # Read-only check of local deployment status and remote latest version
 curl -fsSL https://raw.githubusercontent.com/weandy/upstream-ops/main/scripts/install-docker.sh | bash -s -- check
@@ -412,7 +412,7 @@ IMAGE_TAG=latest
 For production, pin a specific version:
 
 ```env
-IMAGE_TAG=v0.6.5
+IMAGE_TAG=v0.6.6
 ```
 
 ## MySQL / PostgreSQL Deployment
