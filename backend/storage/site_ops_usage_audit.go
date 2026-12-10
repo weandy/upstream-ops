@@ -446,6 +446,7 @@ type UsageAuditLogFilter struct {
 	IPFamily           uint8
 	IPFrom, IPTo       string
 	IPRaw, UA, UAExact *string
+	UAExclude          bool
 	UAHash             []byte
 	ClientFamily       string
 }
@@ -503,12 +504,48 @@ func (s *SiteOpsStore) usageAuditLogs(ctx context.Context, f UsageAuditLogFilter
 		q = q.Where("ua_hash = ? AND ua_raw = ?", f.UAHash, []byte(*f.UAExact))
 	}
 	if f.UA != nil && *f.UA != "" {
-		q = q.Where(auditContains(q, "ua_raw")+" > 0", []byte(*f.UA))
+		comparison := " > 0"
+		if f.UAExclude {
+			comparison = " = 0"
+		}
+		q = q.Where(auditContains(q, "ua_raw")+comparison, []byte(*f.UA))
 	}
 	if f.ClientFamily != "" {
 		q = q.Where("client_family = ?", f.ClientFamily)
 	}
 	return q
+}
+
+var usageAuditFilterColumns = map[string]string{
+	"model":            "model",
+	"upstream_model":   "upstream_model",
+	"inbound_endpoint": "inbound_endpoint",
+	"ip":               "ip_raw",
+	"ua":               "ua_raw",
+}
+
+func ValidUsageAuditFilterField(field string) bool {
+	return usageAuditFilterColumns[field] != ""
+}
+
+func (s *SiteOpsStore) UsageAuditDistinctValues(ctx context.Context, f UsageAuditLogFilter, field, query string, limit int) ([]string, int64, error) {
+	column, ok := usageAuditFilterColumns[field]
+	if !ok {
+		return nil, 0, gorm.ErrInvalidField
+	}
+	// COUNT(DISTINCT ...) skips NULL, so exclude it from the value list as well.
+	q := s.usageAuditLogs(ctx, f).Where(column + " IS NOT NULL AND length(" + column + ") > 0")
+	if query != "" {
+		q = q.Where(auditContains(q, column)+" > 0", []byte(query))
+	}
+	q = q.Session(&gorm.Session{})
+	var total int64
+	if err := q.Distinct(column).Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	values := make([]string, 0, limit)
+	err := q.Select("DISTINCT "+column).Order(column).Limit(limit).Pluck(column, &values).Error
+	return values, total, err
 }
 
 func (s *SiteOpsStore) CountUsageAuditLogs(ctx context.Context, f UsageAuditLogFilter) (total int64, err error) {

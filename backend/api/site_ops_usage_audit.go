@@ -55,6 +55,10 @@ func registerUsageAudit(g *gin.RouterGroup, d *Deps) {
 		data, err := d.SiteOps.SearchUsageAuditUsers(c.Request.Context(), id, req)
 		return http.StatusOK, data, err
 	}))
+	audit.POST("/filter-options", auditHandler(func(c *gin.Context, id uint, req siteops.UsageAuditFilterOptionsRequest) (int, any, error) {
+		data, err := d.SiteOps.UsageAuditFilterOptions(c.Request.Context(), id, req)
+		return http.StatusOK, data, err
+	}))
 	audit.POST("/query", auditHandler(func(c *gin.Context, id uint, req siteops.UsageAuditQueryRequest) (int, any, error) {
 		data, err := d.SiteOps.QueryUsageAudit(c.Request.Context(), id, req)
 		return http.StatusOK, data, err

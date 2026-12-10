@@ -135,11 +135,81 @@ func TestUsageAuditFullMatchSnapshotAndRawFilters(t *testing.T) {
 		{UsageAuditFilters{IP: "192.0.2.22"}, 1}, {UsageAuditFilters{IPRawExact: &chain}, 1},
 		{UsageAuditFilters{UAExact: &rawUA}, 2}, {UsageAuditFilters{UAExact: ptr(strings.TrimSpace(rawUA))}, 0},
 		{UsageAuditFilters{UA: ptr("中)")}, 2}, {UsageAuditFilters{UA: ptr("codex_cli")}, 0},
+		{UsageAuditFilters{UA: ptr("中)"), UAExclude: true}, 22}, {UsageAuditFilters{UA: ptr("codex_cli"), UAExclude: true}, 24},
 	} {
 		req.Filters = tc.filter
 		result, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req)
 		if err != nil || result.Total != tc.count {
 			t.Fatalf("%+v: total=%d want=%d err=%v", tc.filter, result.Total, tc.count, err)
+		}
+	}
+	req.Filters = UsageAuditFilters{UA: ptr("中)"), UAExact: &rawUA, UAExclude: true}
+	if _, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, req); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("combining exact and exclude returned %v", err)
+	}
+}
+
+func TestUsageAuditFilterOptions(t *testing.T) {
+	f := newAuditFixture(t)
+	f.svc.SetUsageAuditRetention(1)
+	window := UsageAuditWindow{From: f.now.Add(-48 * time.Hour), To: f.now.Add(-time.Hour)}
+	const chain = "198.51.100.2, 2001:db8::1"
+	var logs []storage.SiteOpsUsageAuditLog
+	for idx, row := range []struct {
+		hours                         time.Duration
+		model, upstream, path, ip, ua string
+	}{
+		{2, "z-model", "z-upstream", "/v1/z", "192.0.2.1", "Client/2"},
+		{3, "a-model", "a-upstream", "/v1/a", chain, "  Client/中  "},
+		{4, "a-model", "a-upstream", "/v1/a", chain, "  Client/中  "},
+		{5, "z-model", "z-upstream", "/v1/z", "192.0.2.1", ""},
+		{25, "expired", "expired", "/expired", "192.0.2.5", "expired"},
+		{1, "outside", "outside", "/outside", "192.0.2.6", "outside"},
+	} {
+		logs = append(logs, usageAuditStorageLog(UsageAuditRecord{
+			ID: int64(idx + 1), UserID: 10, APIKeyID: 20, CreatedAt: f.now.Add(-row.hours * time.Hour),
+			Model: row.model, UpstreamModel: row.upstream, InboundEndpoint: row.path, IPAddress: row.ip, UserAgent: row.ua,
+		}))
+	}
+	f.commit(t, storage.UsageAuditCommit{Logs: logs})
+	epoch := UsageAuditEpoch{f.inst.Generation, f.inst.CredGen}
+	query := UsageAuditQueryRequest{
+		UsageAuditStatusRequest: UsageAuditStatusRequest{UsageAuditEpoch: epoch, Window: window},
+		UsageAuditPageRequest:   UsageAuditPageRequest{PageSize: ptr(1)}, Scope: "detail",
+	}
+	query.Filters = UsageAuditFilters{UA: ptr("Client"), UAExclude: true}
+	page, err := f.svc.QueryUsageAudit(f.ctx, f.inst.ID, query)
+	if err != nil || len(page.Items) != 1 || page.Total != 1 || page.Items[0].UARaw != "" {
+		t.Fatalf("exclusion should include missing UA: %+v, %v", page, err)
+	}
+	for _, tc := range []struct {
+		field, query string
+		limit        *int
+		items        []string
+		total        int64
+	}{
+		{"model", "", ptr(1), []string{"a-model"}, 2},
+		{"upstream_model", "", nil, []string{"a-upstream", "z-upstream"}, 2},
+		{"inbound_endpoint", "v1", nil, []string{"/v1/a", "/v1/z"}, 2},
+		{"ip", "2001", nil, []string{chain}, 1},
+		{"ua", "  Client/中  ", nil, []string{"  Client/中  "}, 1},
+		{"ua", "client/中", nil, []string{}, 0},
+	} {
+		req := UsageAuditFilterOptionsRequest{UsageAuditEpoch: epoch, Window: window, Field: tc.field, Query: tc.query, Limit: tc.limit}
+		got, err := f.svc.UsageAuditFilterOptions(f.ctx, f.inst.ID, req)
+		if err != nil || got.Items == nil || !slices.Equal(got.Items, tc.items) || got.Total != tc.total || got.Truncated != (tc.total > int64(len(tc.items))) {
+			t.Errorf("%s query %q: %+v, %v", tc.field, tc.query, got, err)
+		}
+	}
+	for _, bad := range []struct {
+		field, query string
+		limit        *int
+	}{
+		{"user_id", "", nil}, {"ua", strings.Repeat("中", 201), nil}, {"ua", "", ptr(0)}, {"ua", "", ptr(201)},
+	} {
+		req := UsageAuditFilterOptionsRequest{UsageAuditEpoch: epoch, Window: window, Field: bad.field, Query: bad.query, Limit: bad.limit}
+		if _, err := f.svc.UsageAuditFilterOptions(f.ctx, f.inst.ID, req); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("invalid options request returned %v", err)
 		}
 	}
 }

@@ -1076,6 +1076,7 @@ export interface SiteOpsUsageAuditFilters {
   ip_ambiguous?: boolean | null
   ua?: string | null
   ua_exact?: string | null
+  ua_exclude?: boolean
   client_family?: SiteOpsUsageAuditClientFamily
 }
 
@@ -1108,6 +1109,20 @@ export interface SiteOpsUsageAuditStatusRequest extends SiteOpsUsageAuditEpoch {
 
 export interface SiteOpsUsageAuditEnsureRequest extends SiteOpsUsageAuditStatusRequest {
   recheck?: boolean
+}
+
+export type SiteOpsUsageAuditFilterField = "model" | "upstream_model" | "inbound_endpoint" | "ip" | "ua"
+
+export interface SiteOpsUsageAuditFilterOptionsRequest extends SiteOpsUsageAuditStatusRequest {
+  field: SiteOpsUsageAuditFilterField
+  q: string
+  limit?: number
+}
+
+export interface SiteOpsUsageAuditFilterOptionsResponse {
+  items: string[]
+  total: number
+  truncated: boolean
 }
 
 export interface SiteOpsUsageAuditStatusResponse extends SiteOpsUsageAuditEpoch, SiteOpsUsageAuditCoverage {

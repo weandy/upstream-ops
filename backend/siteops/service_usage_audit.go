@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/google/uuid"
@@ -315,7 +316,8 @@ func auditLogFilter(in UsageAuditFilters) (out storage.UsageAuditLogFilter, err 
 		return out, err
 	}
 	if in.BillingType != nil && *in.BillingType != 0 && *in.BillingType != 1 ||
-		in.ClientFamily != "" && !knownUsageAuditClient(in.ClientFamily) {
+		in.ClientFamily != "" && !knownUsageAuditClient(in.ClientFamily) ||
+		in.UAExact != nil && in.UAExclude {
 		return out, ErrInvalidInput
 	}
 	out.IPFamily, out.IPFrom, out.IPTo, err = auditIPRange(in.IP)
@@ -331,11 +333,61 @@ func auditLogFilter(in UsageAuditFilters) (out storage.UsageAuditLogFilter, err 
 	out.BillingType, out.Model, out.ClientFamily = in.BillingType, in.Model, in.ClientFamily
 	out.UpstreamModel, out.InboundEndpoint, out.IPAmbiguous = in.UpstreamModel, in.InboundEndpoint, in.IPAmbiguous
 	out.IPRaw, out.UA, out.UAExact = in.IPRawExact, in.UA, in.UAExact
+	out.UAExclude = in.UAExclude
 	if in.UAExact != nil {
 		digest := sha256.Sum256([]byte(*in.UAExact))
 		out.UAHash = digest[:]
 	}
 	return out, nil
+}
+
+func scopeAuditLogFilter(filter *storage.UsageAuditLogFilter, id uint, view storage.UsageAuditStateView, window UsageAuditWindow, cutoff time.Time) {
+	from := window.From
+	if from.Before(cutoff) {
+		from = minTime(cutoff, window.To)
+	}
+	filter.InstanceID, filter.CacheID, filter.Revision = id, view.Sync.CacheID, view.Sync.DataRevision
+	filter.FromNS, filter.ToNS = from.UnixNano(), window.To.UnixNano()
+}
+
+func (s *Service) UsageAuditFilterOptions(ctx context.Context, id uint, req UsageAuditFilterOptionsRequest) (UsageAuditFilterOptionsResult, error) {
+	var out UsageAuditFilterOptionsResult
+	limit := 50
+	assignInput(&limit, req.Limit)
+	query := strings.TrimSpace(req.Query)
+	if limit < 1 || limit > 200 || utf8.RuneCountInString(query) > 200 || !storage.ValidUsageAuditFilterField(req.Field) {
+		return out, ErrInvalidInput
+	}
+	epoch, err := auditEpoch(id, req.UsageAuditEpoch)
+	if err != nil {
+		return out, err
+	}
+	window, err := auditWindow(req.Window)
+	if err != nil {
+		return out, err
+	}
+	if err = s.auditAccess(ctx); err != nil {
+		return out, err
+	}
+	cutoff, policy := s.usageAudit.cutoff(s.poller.now().UTC())
+	view, err := s.auditState(ctx, epoch, &window)
+	if err != nil {
+		return out, err
+	}
+	var filter storage.UsageAuditLogFilter
+	scopeAuditLogFilter(&filter, id, view, window, cutoff)
+	items, total, err := s.usageAudit.store.UsageAuditDistinctValues(ctx, filter, req.Field, query, limit)
+	if err != nil {
+		return out, err
+	}
+	current, err := s.auditState(ctx, epoch, nil)
+	if err != nil {
+		return out, err
+	}
+	if _, currentPolicy := s.usageAudit.cutoff(s.poller.now().UTC()); current.Sync.CacheID != filter.CacheID || currentPolicy != policy {
+		return out, ErrUsageAuditSnapshot
+	}
+	return UsageAuditFilterOptionsResult{Items: items, Total: total, Truncated: total > int64(len(items))}, s.auditAccess(ctx)
 }
 
 func (s *Service) QueryUsageAudit(ctx context.Context, id uint, req UsageAuditQueryRequest) (UsageAuditQueryResult, error) {
@@ -398,12 +450,7 @@ func (s *Service) QueryUsageAudit(ctx context.Context, id uint, req UsageAuditQu
 		if err != nil {
 			return out, err
 		}
-		from := window.From
-		if from.Before(cutoff) {
-			from = minTime(cutoff, window.To)
-		}
-		filter.InstanceID, filter.CacheID, filter.Revision = id, view.Sync.CacheID, view.Sync.DataRevision
-		filter.FromNS, filter.ToNS = from.UnixNano(), window.To.UnixNano()
+		scopeAuditLogFilter(&filter, id, view, window, cutoff)
 		snap = &usageAuditSnapshot{
 			token: uuid.NewString(), expires: now.Add(storage.UsageAuditSnapshotTTL), policy: policy, epoch: epoch,
 			window: window, filter: filter, coverage: auditBuildCoverage(view.Days, window, cutoff),

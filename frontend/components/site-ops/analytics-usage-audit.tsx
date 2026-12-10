@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -23,7 +24,6 @@ import {
   Coins,
   Copy,
   Database,
-  Filter,
   Fingerprint,
   Globe,
   Info,
@@ -36,7 +36,6 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
-  SlidersHorizontal,
   Sparkles,
   Users,
   X,
@@ -44,8 +43,6 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { ApiError } from "@/lib/api"
@@ -65,6 +62,7 @@ import {
 import {
   ensureSiteOpsUsageAuditSync,
   fetchSiteOpsUsageAuditBreakdown,
+  fetchSiteOpsUsageAuditFilterOptions,
   fetchSiteOpsUsageAuditStatus,
   isSiteOpsAuthRequiredError,
   querySiteOpsUsageAudit,
@@ -77,11 +75,12 @@ import type {
   SiteOpsUsageAuditClientFamily,
   SiteOpsUsageAuditClue,
   SiteOpsUsageAuditDimension,
+  SiteOpsUsageAuditFilterField,
+  SiteOpsUsageAuditFilterOptionsResponse,
   SiteOpsUsageAuditFilters,
   SiteOpsUsageAuditIPBucket,
   SiteOpsUsageAuditItem,
   SiteOpsUsageAuditQueryResponse,
-  SiteOpsUsageAuditQueryScope,
   SiteOpsUsageAuditStatusResponse,
   SiteOpsUsageAuditUABucket,
   SiteOpsUsageAuditUser,
@@ -101,10 +100,7 @@ type Props = {
   onAuthRequired: () => void
 }
 
-interface AuditAppliedFilters {
-  preset: UsageAuditPreset
-  customStartDate: string
-  customEndDate: string
+interface AuditFilterFields {
   users: SiteOpsUsageAuditUser[]
   apiKeyId: string
   groupId: string
@@ -116,8 +112,14 @@ interface AuditAppliedFilters {
   ipRawExact: string
   ipAmbiguous: boolean
   ua: string
-  uaMode: "substring" | "exact"
+  uaMode: "substring" | "exact" | "exclude"
   clientFamily: "" | SiteOpsUsageAuditClientFamily
+}
+
+interface AuditAppliedFilters extends AuditFilterFields {
+  preset: UsageAuditPreset
+  customStartDate: string
+  customEndDate: string
 }
 
 interface ActiveQuerySpec {
@@ -125,7 +127,6 @@ interface ActiveQuerySpec {
   filters: SiteOpsUsageAuditFilters
   page: number
   pageSize: number
-  scope: SiteOpsUsageAuditQueryScope
   snapshot?: string
   silent?: boolean
   seq: number
@@ -147,8 +148,14 @@ const DEFAULT_PAGE_SIZE = 50
 const BREAKDOWN_PAGE_SIZE = 50
 const PAGE_SIZE_OPTIONS = [20, 50, 100, 200] as const
 
+const auditUAModes = {
+  substring: { label: "包含关键词", placeholder: "UA 含此关键词" },
+  exact: { label: "完全匹配", placeholder: "整段 UA 完全一致" },
+  exclude: { label: "排除关键词", placeholder: "UA 不含此关键词" },
+} satisfies Record<AuditFilterFields["uaMode"], { label: string; placeholder: string }>
+
 const selectClass =
-  "h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs shadow-xs outline-none transition-colors focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
+  "h-8 w-full min-w-0 rounded-md border border-input bg-background px-2.5 text-xs shadow-xs outline-none transition-colors focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
 
 const presets: ReadonlyArray<{ key: UsageAuditPreset; label: string }> = [
   { key: "24h", label: "近 24 小时" },
@@ -206,6 +213,38 @@ function clientFamilyBadgeCls(family: SiteOpsUsageAuditClientFamily | string): s
     default:
       // curl / python_http / go_http / node_http / other / missing
       return "border-rose-500/35 bg-rose-500/12 text-rose-800 hover:bg-rose-500/20 dark:border-rose-400/35 dark:bg-rose-400/15 dark:text-rose-300"
+  }
+}
+
+const auditClientProducts = [
+  { name: "Codex Desktop", pattern: /\bcodex[-_ ]desktop\b(?:\s*[/ ]\s*v?([0-9][^\s()]*))?/i },
+  { name: "Codex VSCode", pattern: /\bcodex[-_ ]vscode\b(?:\s*[/ ]\s*v?([0-9][^\s()]*))?/i },
+  { name: "Codex CLI", pattern: /\bcodex(?:[-_ ]cli(?:_rs)?)?\b(?:\s*[/ ]\s*v?([0-9][^\s()]*))?/i },
+  { name: "Claude Code", pattern: /\bclaude[-_ ](?:code|cli)\b(?:\s*[/ ]\s*v?([0-9][^\s()]*))?/i },
+] as const
+
+function usageAuditClientDetails({ ua_raw, client_family, client_version }: SiteOpsUsageAuditItem) {
+  const familyLabel = usageAuditClientLabels[client_family] ?? client_family
+  // 同一 UA 可能同时出现 CLI 与 Desktop 标识，按 Desktop > VSCode > CLI 的优先级识别。
+  const product = auditClientProducts.find((rule) => rule.pattern.test(ua_raw))
+  const name = product?.name ?? familyLabel
+  const version = (product ? product.pattern.exec(ua_raw)?.[1] : undefined) ?? client_version
+
+  const platform = [
+    { name: "iOS", pattern: /\b(?:iPhone|iPad|iPod|iOS)\b/i },
+    { name: "Android", pattern: /\bAndroid\b/i },
+    { name: "Windows", pattern: /\b(?:Windows(?:_NT)?|Win32|Win64)\b/i },
+    { name: "macOS", pattern: /\b(?:Macintosh|Mac OS X|macOS|Darwin)\b/i },
+    { name: "Linux", pattern: /\bLinux\b/i },
+  ].find(({ pattern }) => pattern.test(ua_raw))?.name ?? ""
+
+  const reportedArch = /\b(?:x86[_-]64|amd64|x64|arm64|aarch64|x86|i[3-6]86)\b/i.exec(ua_raw)?.[0].toLowerCase()
+  const arch = reportedArch ?? /\b(?:Win64|WOW64)\b/i.exec(ua_raw)?.[0].toLowerCase()
+  const architecture = /^(?:x86[_-]64|amd64|x64|win64|wow64)$/.test(arch ?? "") ? "x86_64" : arch
+  return {
+    label: version ? `${name} ${version}` : name,
+    familyLabel,
+    platformLabel: platform && architecture ? `${platform} · ${architecture}` : platform,
   }
 }
 
@@ -383,7 +422,10 @@ function buildAuditAPIFilters(
   }
   if (ua) {
     if (state.uaMode === "exact") filters.ua_exact = ua
-    else filters.ua = ua
+    else {
+      filters.ua = ua
+      if (state.uaMode === "exclude") filters.ua_exclude = true
+    }
   }
   if (state.clientFamily) filters.client_family = state.clientFamily
 
@@ -474,7 +516,6 @@ export function AnalyticsUsageAudit({
         filters: apiFilters,
         page: 1,
         pageSize: DEFAULT_PAGE_SIZE,
-        scope: "detail" as SiteOpsUsageAuditQueryScope,
         seq: 1,
       } as ActiveQuerySpec,
     }
@@ -492,10 +533,8 @@ export function AnalyticsUsageAudit({
   const [customStartDraft, setCustomStartDraft] = useState(initialBootstrap.state.customStartDate)
   const [customEndDraft, setCustomEndDraft] = useState(initialBootstrap.state.customEndDate)
 
-  // 分布排行 & 排查线索默认折叠；展开后按需请求 scope="full"
   const [distributionsExpanded, setDistributionsExpanded] = useState(false)
   const [fullDataKey, setFullDataKey] = useState<string>("")
-  const [fullLoading, setFullLoading] = useState(false)
 
   const [queryData, setQueryData] = useState<SiteOpsUsageAuditQueryResponse>()
   const [syncStatus, setSyncStatus] = useState<SiteOpsUsageAuditStatusResponse>()
@@ -534,11 +573,6 @@ export function AnalyticsUsageAudit({
     userDirRef.current = userDir
   }, [userDir])
 
-  const distributionsExpandedRef = useRef(distributionsExpanded)
-  useEffect(() => {
-    distributionsExpandedRef.current = distributionsExpanded
-  }, [distributionsExpanded])
-
   // Consume initial draft on mount
   useEffect(() => {
     if (initialBootstrap.matchedNonce) {
@@ -570,7 +604,6 @@ export function AnalyticsUsageAudit({
       filters: apiFilters,
       page: 1,
       pageSize: prev.pageSize,
-      scope: distributionsExpandedRef.current ? "full" : "detail",
       seq: prev.seq + 1,
     }))
   }, [draft, instance])
@@ -599,9 +632,6 @@ export function AnalyticsUsageAudit({
       setLoadingDim({})
     }
 
-    if (activeSpec.scope === "full") {
-      setFullLoading(true)
-    }
     if (activeSpec.silent) {
       setRefreshing(true)
     } else {
@@ -617,7 +647,7 @@ export function AnalyticsUsageAudit({
       page: activeSpec.page,
       page_size: activeSpec.pageSize,
       snapshot: activeSpec.snapshot,
-      scope: activeSpec.scope,
+      scope: "full" as const,
     }
 
     async function runQuery() {
@@ -660,9 +690,7 @@ export function AnalyticsUsageAudit({
       }
 
       setQueryData(res)
-      if (activeSpec.scope === "full") {
-        setFullDataKey(`${currentFp}::${res.data_revision}`)
-      }
+      setFullDataKey(`${currentFp}::${res.data_revision}`)
       setExtraBreakdowns((prev) => (prev && prev.snapshot === res.snapshot ? prev : null))
       setError("")
 
@@ -691,7 +719,6 @@ export function AnalyticsUsageAudit({
         if (!controller.signal.aborted) {
           setQueryBusy(false)
           setRefreshing(false)
-          setFullLoading(false)
         }
       })
 
@@ -797,7 +824,6 @@ export function AnalyticsUsageAudit({
           pendingRefreshRevRef.current = revChanged ? res.data_revision : `complete:${res.data_revision}`
           setActiveSpec((prev) => ({
             ...prev,
-            scope: distributionsExpandedRef.current ? "full" : "detail",
             snapshot: undefined,
             silent: true,
             seq: prev.seq + 1,
@@ -876,7 +902,7 @@ export function AnalyticsUsageAudit({
   const commitFilters = useCallback(
     (
       nextState: AuditAppliedFilters,
-      opts?: { reanchorWindow?: boolean; resetEnsured?: boolean; forceScope?: SiteOpsUsageAuditQueryScope },
+      opts?: { reanchorWindow?: boolean; resetEnsured?: boolean },
     ): boolean => {
       const built = buildAuditAPIFilters(nextState)
       if ("error" in built) {
@@ -907,13 +933,11 @@ export function AnalyticsUsageAudit({
       if (opts?.resetEnsured) {
         ensuredWindowKeyRef.current = ""
       }
-      const nextScope = opts?.forceScope ?? (distributionsExpandedRef.current ? "full" : "detail")
       setActiveSpec((prev) => ({
         window: nextWin,
         filters: built.filters,
         page: 1,
         pageSize: prev.pageSize,
-        scope: nextScope,
         snapshot: undefined,
         seq: prev.seq + 1,
       }))
@@ -926,23 +950,6 @@ export function AnalyticsUsageAudit({
     ? `${filterFingerprint(activeSpec.window, activeSpec.filters)}::${queryData.data_revision}`
     : ""
   const hasFullData = Boolean(queryData && fullDataKey !== "" && fullDataKey === currentFullExpectedKey)
-
-  const handleToggleDistributions = useCallback(
-    (forceOpen?: boolean) => {
-      const nextOpen = forceOpen !== undefined ? forceOpen : !distributionsExpanded
-      setDistributionsExpanded(nextOpen)
-      if (nextOpen && !hasFullData) {
-        setActiveSpec((prev) => ({
-          ...prev,
-          scope: "full",
-          snapshot: undefined,
-          silent: Boolean(queryData),
-          seq: prev.seq + 1,
-        }))
-      }
-    },
-    [distributionsExpanded, hasFullData, queryData],
-  )
 
   function handlePresetClick(preset: UsageAuditPreset) {
     if (preset === "custom") {
@@ -1071,7 +1078,6 @@ export function AnalyticsUsageAudit({
           filters: built.filters,
           page: 1,
           pageSize: prev.pageSize,
-          scope: distributionsExpandedRef.current ? "full" : "detail",
           snapshot: undefined,
           silent: Boolean(queryData),
           seq: prev.seq + 1,
@@ -1110,7 +1116,6 @@ export function AnalyticsUsageAudit({
             filters: built.filters,
             page: windowShifted ? 1 : prev.page,
             pageSize: prev.pageSize,
-            scope: distributionsExpandedRef.current ? "full" : "detail",
             snapshot: undefined,
             silent: Boolean(queryData),
             seq: prev.seq + 1,
@@ -1138,13 +1143,12 @@ export function AnalyticsUsageAudit({
   }
 
   function handlePageChange(nextPage: number) {
-    if (!queryData || nextPage < 1 || nextPage > Math.max(queryData.total_pages, 1) || nextPage === queryData.page) {
+    if (!queryData || !hasFullData || nextPage < 1 || nextPage > Math.max(queryData.total_pages, 1) || nextPage === queryData.page) {
       return
     }
     setActiveSpec((prev) => ({
       ...prev,
       page: nextPage,
-      scope: distributionsExpandedRef.current ? "full" : "detail",
       snapshot: queryData.snapshot || undefined,
       silent: false,
       seq: prev.seq + 1,
@@ -1157,8 +1161,7 @@ export function AnalyticsUsageAudit({
       ...prev,
       page: 1,
       pageSize: nextSize,
-      scope: distributionsExpandedRef.current ? "full" : "detail",
-      snapshot: queryData?.snapshot || undefined,
+      snapshot: (hasFullData && queryData?.snapshot) || undefined,
       silent: false,
       seq: prev.seq + 1,
     }))
@@ -1233,7 +1236,6 @@ export function AnalyticsUsageAudit({
         if (isSnapshotExpiredError(err)) {
           setActiveSpec((prev) => ({
             ...prev,
-            scope: "full",
             snapshot: undefined,
             silent: true,
             seq: prev.seq + 1,
@@ -1385,13 +1387,12 @@ export function AnalyticsUsageAudit({
     appliedFilters.model.trim() !== "" ||
     appliedFilters.upstreamModel.trim() !== "" ||
     appliedFilters.inboundEndpoint.trim() !== ""
-  const moreConditionCount =
-    (appliedFilters.groupId.trim() !== "" ? 1 : 0) + (appliedFilters.billingType !== "" ? 1 : 0)
+  const groupBillingActive = appliedFilters.groupId.trim() !== "" || appliedFilters.billingType !== ""
   const hasAnyFilter =
     hasScopedUserOrKey ||
     hasTraceDimension ||
     hasModelDimension ||
-    moreConditionCount > 0
+    groupBillingActive
 
   const effectiveCoverage = syncStatus ?? queryData?.coverage
   const hasRealMissingGap = hasMeaningfulUsageAuditGap(
@@ -1401,8 +1402,9 @@ export function AnalyticsUsageAudit({
   )
   const isEffectivelySynced = Boolean(effectiveCoverage && !hasRealMissingGap)
 
-  const totalHits = hasFullData && queryData ? (queryData.summary?.requests ?? queryData.total) : (queryData?.total ?? 0)
-  const cluesCount = hasFullData && queryData ? (queryData.clues?.total ?? 0) : 0
+  const summary = hasFullData ? queryData?.summary : undefined
+  const cluesCount = queryData?.clues?.total ?? 0
+  const isQueryLoading = queryBusy || refreshing
 
   return (
     <div className="min-w-0 space-y-3.5 text-sm">
@@ -1585,28 +1587,15 @@ export function AnalyticsUsageAudit({
                     </span>
                   </div>
                   <p className="mt-1.5 text-2xl font-semibold tracking-tight tabular-nums text-foreground">
-                    {totalHits.toLocaleString()}{" "}
+                    {summary?.requests.toLocaleString() ?? "—"}{" "}
                     <span className="text-xs font-normal text-muted-foreground">次</span>
                   </p>
-                  {hasFullData ? (
-                    <p className="mt-1 font-mono text-xs text-muted-foreground tabular-nums">
-                      实际消耗{" "}
-                      <strong className="font-medium text-foreground">
-                        {money(queryData.summary.actual_cost, { precise: true })}
-                      </strong>
-                    </p>
-                  ) : (
-                    <div className="mt-1 flex items-center justify-between gap-1 text-xs text-muted-foreground">
-                      <span>当前条件总命中</span>
-                      <button
-                        type="button"
-                        onClick={() => handleToggleDistributions(true)}
-                        className="font-medium text-indigo-600 hover:underline dark:text-indigo-400"
-                      >
-                        展开看总消耗
-                      </button>
-                    </div>
-                  )}
+                  <p className="mt-1 font-mono text-xs text-muted-foreground tabular-nums">
+                    实际消耗{" "}
+                    <strong className="font-medium text-foreground">
+                      {summary ? money(summary.actual_cost, { precise: true }) : "—"}
+                    </strong>
+                  </p>
                 </div>
 
                 {/* 卡 2：独立 IP（青蓝 sky） */}
@@ -1619,24 +1608,14 @@ export function AnalyticsUsageAudit({
                       <Network className="size-4" />
                     </span>
                   </div>
-                  {hasFullData ? (
-                    <>
-                      <p className="mt-1.5 text-2xl font-semibold tracking-tight tabular-nums text-foreground">
-                        {queryData.summary.unique_ips.toLocaleString()}{" "}
-                        <span className="text-xs font-normal text-muted-foreground">个</span>
-                      </p>
-                      <p className="mt-1 text-xs text-muted-foreground tabular-nums">
-                        多跳/非单 IP {queryData.summary.ambiguous_ip_records.toLocaleString()} · 缺失{" "}
-                        {queryData.summary.missing_ip_records.toLocaleString()}
-                      </p>
-                    </>
-                  ) : (
-                    <KPIDeferredHint
-                      loading={fullLoading}
-                      toneCls="text-sky-600 dark:text-sky-400"
-                      onExpand={() => handleToggleDistributions(true)}
-                    />
-                  )}
+                  <p className="mt-1.5 text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                    {summary?.unique_ips.toLocaleString() ?? "—"}{" "}
+                    <span className="text-xs font-normal text-muted-foreground">个</span>
+                  </p>
+                  <p className="mt-1 text-xs text-muted-foreground tabular-nums">
+                    多跳/非单 IP {summary?.ambiguous_ip_records.toLocaleString() ?? "—"} · 缺失{" "}
+                    {summary?.missing_ip_records.toLocaleString() ?? "—"}
+                  </p>
                 </div>
 
                 {/* 卡 3：客户端 / UA（紫罗兰 violet） */}
@@ -1649,24 +1628,14 @@ export function AnalyticsUsageAudit({
                       <Fingerprint className="size-4" />
                     </span>
                   </div>
-                  {hasFullData ? (
-                    <>
-                      <p className="mt-1.5 text-2xl font-semibold tracking-tight tabular-nums text-foreground">
-                        {queryData.summary.unique_user_agents.toLocaleString()}{" "}
-                        <span className="text-xs font-normal text-muted-foreground">种 UA</span>
-                      </p>
-                      <p className="mt-1 text-xs text-muted-foreground tabular-nums">
-                        {queryData.summary.unique_client_families} 类客户端 · 缺失{" "}
-                        {queryData.summary.missing_ua_records.toLocaleString()}
-                      </p>
-                    </>
-                  ) : (
-                    <KPIDeferredHint
-                      loading={fullLoading}
-                      toneCls="text-violet-600 dark:text-violet-400"
-                      onExpand={() => handleToggleDistributions(true)}
-                    />
-                  )}
+                  <p className="mt-1.5 text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                    {summary?.unique_user_agents.toLocaleString() ?? "—"}{" "}
+                    <span className="text-xs font-normal text-muted-foreground">种 UA</span>
+                  </p>
+                  <p className="mt-1 text-xs text-muted-foreground tabular-nums">
+                    {summary?.unique_client_families ?? "—"} 类客户端 · 缺失{" "}
+                    {summary?.missing_ua_records.toLocaleString() ?? "—"}
+                  </p>
                 </div>
 
                 {/* 卡 4：涉及客户 / Token（翠绿 emerald） */}
@@ -1679,85 +1648,56 @@ export function AnalyticsUsageAudit({
                       <Users className="size-4" />
                     </span>
                   </div>
-                  {hasFullData ? (
-                    <>
-                      <p className="mt-1.5 text-2xl font-semibold tracking-tight tabular-nums text-foreground">
-                        {queryData.summary.unique_users.toLocaleString()}{" "}
-                        <span className="text-xs font-normal text-muted-foreground">位</span>
-                      </p>
-                      <p className="mt-1 text-xs text-muted-foreground tabular-nums">
-                        总计 {formatTokens(queryData.summary.total_tokens)} (
-                        {queryData.summary.total_tokens.toLocaleString()})
-                      </p>
-                    </>
-                  ) : (
-                    <KPIDeferredHint
-                      loading={fullLoading}
-                      toneCls="text-emerald-600 dark:text-emerald-400"
-                      onExpand={() => handleToggleDistributions(true)}
-                    />
-                  )}
+                  <p className="mt-1.5 text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                    {summary?.unique_users.toLocaleString() ?? "—"}{" "}
+                    <span className="text-xs font-normal text-muted-foreground">位</span>
+                  </p>
+                  <p className="mt-1 text-xs text-muted-foreground tabular-nums">
+                    总计 {summary ? `${formatTokens(summary.total_tokens)} (${summary.total_tokens.toLocaleString()})` : "—"}
+                  </p>
                 </div>
               </div>
 
-              {/* 3. 默认折叠的「分布排行 & 排查线索」面板 */}
               <section
                 aria-label="分布排行与排查线索"
-                className="overflow-hidden rounded-xl border bg-card"
+                className="overflow-hidden rounded-xl border border-primary/35 bg-card"
               >
                 <button
                   type="button"
                   aria-expanded={distributionsExpanded}
-                  onClick={() => handleToggleDistributions()}
-                  className="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-left transition-colors hover:bg-muted/35"
+                  onClick={() => setDistributionsExpanded((expanded) => !expanded)}
+                  className="grid w-full grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1.5 bg-primary/10 px-4 py-3 text-left transition-colors hover:bg-primary/15 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring sm:grid-cols-[1fr_auto_auto]"
                 >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <BarChart3 className="size-4 text-primary" />
-                    <span className="text-[13px] font-semibold text-foreground">
-                      {distributionsExpanded ? "收起分布排行与排查线索 ▴" : "展开分布排行与排查线索 ▾"}
+                  <span className="flex items-center gap-2 text-sm font-semibold text-primary">
+                    <BarChart3 aria-hidden="true" className="size-4 shrink-0" />
+                    {distributionsExpanded ? "收起分布排行与排查线索" : "查看分布排行与排查线索"}
+                  </span>
+                  <ChevronDown
+                    aria-hidden="true"
+                    className={`col-start-2 row-start-1 size-4 shrink-0 text-primary transition-transform sm:col-start-3 ${distributionsExpanded ? "rotate-180" : ""}`}
+                  />
+                  {hasFullData && (
+                    <span className="col-span-2 flex flex-wrap items-center gap-x-3 gap-y-1 pl-6 text-xs text-muted-foreground tabular-nums sm:col-span-1 sm:col-start-2 sm:row-start-1 sm:pl-0">
+                      <span>IP {queryData.ip_buckets.total.toLocaleString()}</span>
+                      <span>客户端 {queryData.client_buckets.total.toLocaleString()}</span>
+                      <span>客户 {queryData.user_buckets.total.toLocaleString()}</span>
+                      <span className={cluesCount > 0 ? "font-medium text-amber-700 dark:text-amber-300" : ""}>
+                        线索 {cluesCount.toLocaleString()}
+                      </span>
                     </span>
-                    {hasFullData && cluesCount > 0 && (
-                      <Badge
-                        variant="outline"
-                        className="border-amber-500/45 bg-amber-500/12 px-2 py-0.5 text-xs font-medium text-amber-800 tabular-nums dark:border-amber-400/40 dark:bg-amber-400/15 dark:text-amber-300"
-                      >
-                        <Sparkles className="mr-1 size-3" />
-                        {cluesCount} 条排查线索
-                      </Badge>
-                    )}
-                    {hasFullData && cluesCount === 0 && (
-                      <Badge variant="secondary" className="px-2 py-0.5 text-xs tabular-nums">
-                        IP {queryData.ip_buckets?.total ?? 0} · 客户端 {queryData.client_buckets?.total ?? 0} · 客户{" "}
-                        {queryData.user_buckets?.total ?? 0}
-                      </Badge>
-                    )}
-                    {!hasFullData && !fullLoading && (
-                      <span className="text-xs text-muted-foreground">
-                        按需加载 IP / 客户端 / UA / 客户排行与异常共享线索
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                    {fullLoading && (
-                      <span className="inline-flex items-center gap-1.5 text-primary">
-                        <Loader2 className="size-3.5 animate-spin" />
-                        加载全量分布…
-                      </span>
-                    )}
-                    {distributionsExpanded ? (
-                      <ChevronUp className="size-4" />
-                    ) : (
-                      <ChevronDown className="size-4" />
-                    )}
-                  </div>
+                  )}
                 </button>
 
                 {distributionsExpanded && (
                   <div className="space-y-3 border-t bg-muted/10 p-3.5">
-                    {fullLoading && !hasFullData ? (
+                    {!hasFullData ? (
                       <div className="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
-                        <Loader2 className="size-4 animate-spin text-primary" />
-                        正在聚合全量分布排行与共享线索…
+                        {isQueryLoading ? (
+                          <>
+                            <Loader2 className="size-4 animate-spin text-primary" />
+                            正在加载分布排行与排查线索…
+                          </>
+                        ) : "暂无当前筛选条件的分布数据"}
                       </div>
                     ) : (
                       <>
@@ -1914,10 +1854,8 @@ export function AnalyticsUsageAudit({
                 )}
               </section>
 
-              {/* 4. 「调用明细」核心区紧贴首屏（吸顶紧凑工具栏 + 6 列表头就近筛选） */}
               <section aria-label="调用明细" className="rounded-xl border bg-card">
-                {/* 吸顶紧凑工具栏 */}
-                <div className="sticky top-0 z-20 space-y-2.5 rounded-t-xl border-b bg-card/95 px-4 py-3 backdrop-blur supports-[backdrop-filter]:bg-card/85">
+                <div className="space-y-2.5 border-b px-4 py-3">
                   <div className="flex flex-wrap items-center justify-between gap-2.5">
                     <div className="flex flex-wrap items-center gap-2.5">
                       <div className="flex items-center gap-2">
@@ -1931,28 +1869,6 @@ export function AnalyticsUsageAudit({
                           <Loader2 className="size-3.5 animate-spin text-primary" />
                         )}
                       </div>
-
-                      {/* 快捷客户邮箱搜索 */}
-                      <div className="w-64 sm:w-72">
-                        <AuditUserPicker
-                          instanceId={id}
-                          generation={generation}
-                          credGen={cred_gen}
-                          selected={appliedFilters.users}
-                          userDir={userDir}
-                          onDiscoverUsers={(list) => setUserDir((prev) => mergeUserIntoMap(prev, list))}
-                          onToggleUser={toggleUserFilter}
-                          onClearUsers={() => commitFilters({ ...appliedFilters, users: [] })}
-                          onAuthRequired={() => authRef.current()}
-                        />
-                      </div>
-
-                      {/* 更多条件 Popover（分组 ID / 计费类型等） */}
-                      <MoreFiltersPopover
-                        appliedFilters={appliedFilters}
-                        activeCount={moreConditionCount}
-                        onApply={(patch) => commitFilters({ ...appliedFilters, ...patch })}
-                      />
 
                       {hasScopedUserOrKey && hasTraceDimension && (
                         <Button
@@ -2002,13 +1918,24 @@ export function AnalyticsUsageAudit({
                       <PaginationControls
                         page={queryData.page}
                         totalPages={queryData.total_pages}
-                        disabled={queryBusy}
+                        disabled={!hasFullData || queryBusy}
                         onPageChange={handlePageChange}
                       />
                     </div>
                   </div>
 
-                  {/* 按维度分色的已生效条件 Chips（严格读取 appliedFilters） */}
+                  <AuditFiltersBar
+                    instanceId={id}
+                    generation={generation}
+                    credGen={cred_gen}
+                    window={activeSpec.window}
+                    appliedFilters={appliedFilters}
+                    userDir={userDir}
+                    onDiscoverUsers={(list) => setUserDir((prev) => mergeUserIntoMap(prev, list))}
+                    onAuthRequired={() => authRef.current()}
+                    onApplyPatch={(patch) => commitFilters({ ...appliedFilters, ...patch })}
+                  />
+
                   {hasAnyFilter && (
                     <div className="flex flex-wrap items-center gap-1.5 border-t pt-2">
                       <span className="text-xs font-medium text-muted-foreground">已生效筛选：</span>
@@ -2083,7 +2010,7 @@ export function AnalyticsUsageAudit({
                       {appliedFilters.ua && (
                         <FilterChip
                           tone="violet"
-                          label={`UA(${appliedFilters.uaMode === "exact" ? "精确" : "包含"}): ${appliedFilters.ua}`}
+                          label={`UA(${auditUAModes[appliedFilters.uaMode].label}): ${appliedFilters.ua}`}
                           onRemove={() => commitFilters({ ...appliedFilters, ua: "", uaMode: "substring" })}
                         />
                       )}
@@ -2105,28 +2032,17 @@ export function AnalyticsUsageAudit({
                   )}
                 </div>
 
-                {/* 表格区（6 列表头漏斗 Popover；零命中也保留完整表头） */}
                 <div className="overflow-x-auto">
                   <AuditRecordsTable
-                    instanceId={id}
-                    generation={generation}
-                    credGen={cred_gen}
                     items={queryData.items}
                     coverageComplete={isEffectivelySynced}
                     hasAnyFilter={hasAnyFilter}
-                    appliedFilters={appliedFilters}
                     userDir={userDir}
                     ipMeta={mergedIPMeta}
                     copiedKey={copiedKey}
                     onCopy={copy}
-                    onDiscoverUsers={(list) => setUserDir((prev) => mergeUserIntoMap(prev, list))}
-                    onAuthRequired={() => authRef.current()}
-                    onApplyPatch={(patch) => commitFilters({ ...appliedFilters, ...patch })}
-                    onSelectPreset={handlePresetClick}
-                    onApplyCustomWindow={applyCustomWindow}
                     onResetFilters={handleResetFilters}
                     onPickUser={focusSingleUser}
-                    onToggleUser={toggleUserFilter}
                     onFilterKey={toggleAPIKeyFilter}
                     onFilterModel={toggleModelFilter}
                     onFilterUpstreamModel={toggleUpstreamModelFilter}
@@ -2146,7 +2062,7 @@ export function AnalyticsUsageAudit({
                     <PaginationControls
                       page={queryData.page}
                       totalPages={queryData.total_pages}
-                      disabled={queryBusy}
+                      disabled={!hasFullData || queryBusy}
                       onPageChange={handlePageChange}
                     />
                   </div>
@@ -2157,184 +2073,6 @@ export function AnalyticsUsageAudit({
         </>
       )}
     </div>
-  )
-}
-
-function KPIDeferredHint({
-  loading,
-  toneCls,
-  onExpand,
-}: {
-  loading: boolean
-  toneCls: string
-  onExpand: () => void
-}) {
-  return (
-    <div className="mt-2.5 flex items-center justify-between gap-2">
-      <span className="text-xs text-muted-foreground">
-        {loading ? "正在聚合…" : "默认折叠以加速明细"}
-      </span>
-      <button
-        type="button"
-        disabled={loading}
-        onClick={onExpand}
-        className={`inline-flex shrink-0 items-center gap-1 text-xs font-medium hover:underline disabled:opacity-60 ${toneCls}`}
-      >
-        {loading ? <Loader2 className="size-3 animate-spin" /> : null}
-        展开分布查看
-      </button>
-    </div>
-  )
-}
-
-function MoreFiltersPopover({
-  appliedFilters,
-  activeCount,
-  onApply,
-}: {
-  appliedFilters: AuditAppliedFilters
-  activeCount: number
-  onApply: (patch: Partial<AuditAppliedFilters>) => boolean
-}) {
-  const [open, setOpen] = useState(false)
-  const [groupDraft, setGroupDraft] = useState(appliedFilters.groupId)
-  const [billingDraft, setBillingDraft] = useState<AuditAppliedFilters["billingType"]>(
-    appliedFilters.billingType,
-  )
-
-  function handleOpenChange(nextOpen: boolean) {
-    if (nextOpen) {
-      setGroupDraft(appliedFilters.groupId)
-      setBillingDraft(appliedFilters.billingType)
-    }
-    setOpen(nextOpen)
-  }
-
-  function handleSubmit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault()
-    const ok = onApply({ groupId: groupDraft, billingType: billingDraft })
-    if (ok) setOpen(false)
-  }
-
-  return (
-    <Popover open={open} onOpenChange={handleOpenChange}>
-      <PopoverTrigger asChild>
-        <Button
-          type="button"
-          size="sm"
-          variant={activeCount > 0 ? "secondary" : "outline"}
-          className={`h-8 gap-1.5 text-xs ${
-            activeCount > 0 ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200" : ""
-          }`}
-        >
-          <SlidersHorizontal className="size-3.5" />
-          更多条件
-          {activeCount > 0 && (
-            <Badge variant="secondary" className="h-4.5 px-1.5 text-xs tabular-nums">
-              {activeCount}
-            </Badge>
-          )}
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent align="start" className="w-72 p-3.5">
-        <form onSubmit={handleSubmit} className="space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-foreground">更多筛选条件</span>
-            {activeCount > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  onApply({ groupId: "", billingType: "" })
-                  setOpen(false)
-                }}
-                className="text-xs text-muted-foreground hover:text-foreground"
-              >
-                清空
-              </button>
-            )}
-          </div>
-
-          <label className="grid gap-1">
-            <span className="text-xs font-medium text-muted-foreground">分组 ID</span>
-            <Input
-              className="h-8 font-mono text-xs"
-              inputMode="numeric"
-              placeholder="正整数分组 ID"
-              value={groupDraft}
-              onChange={(e) => setGroupDraft(e.target.value)}
-            />
-          </label>
-
-          <label className="grid gap-1">
-            <span className="text-xs font-medium text-muted-foreground">计费类型</span>
-            <select
-              className={selectClass}
-              value={billingDraft}
-              onChange={(e) => setBillingDraft(e.target.value as AuditAppliedFilters["billingType"])}
-            >
-              <option value="">全部计费方式</option>
-              <option value="0">按量余额</option>
-              <option value="1">订阅套餐</option>
-            </select>
-          </label>
-
-          <div className="flex items-center justify-end gap-1.5 border-t pt-2.5">
-            <Button type="button" size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setOpen(false)}>
-              取消
-            </Button>
-            <Button type="submit" size="sm" className="h-7 text-xs">
-              应用
-            </Button>
-          </div>
-        </form>
-      </PopoverContent>
-    </Popover>
-  )
-}
-
-function ColumnFilterButton({
-  label,
-  active,
-  open,
-  onOpenChange,
-  align = "start",
-  contentClassName,
-  children,
-}: {
-  label: string
-  active: boolean
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  align?: "start" | "center" | "end"
-  contentClassName?: string
-  children: ReactNode
-}) {
-  return (
-    <Popover open={open} onOpenChange={onOpenChange}>
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          title={`筛选「${label}」`}
-          aria-label={`筛选 ${label}`}
-          className={`relative inline-flex size-6 shrink-0 items-center justify-center rounded-md border transition-colors ${
-            active
-              ? "border-primary/40 bg-primary/12 text-primary hover:bg-primary/20"
-              : "border-transparent text-muted-foreground hover:border-border hover:bg-muted hover:text-foreground"
-          }`}
-        >
-          <Filter className="size-3.5" />
-          {active && (
-            <span
-              aria-hidden="true"
-              className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-primary ring-2 ring-card"
-            />
-          )}
-        </button>
-      </PopoverTrigger>
-      <PopoverContent align={align} className={contentClassName ?? "w-72 p-3.5"}>
-        {children}
-      </PopoverContent>
-    </Popover>
   )
 }
 
@@ -2450,36 +2188,36 @@ function AuditSyncStatusStrip({
 }
 
 function AuditUserPicker({
+  inputId,
   instanceId,
   generation,
   credGen,
   selected,
   userDir,
-  inlineDropdown = false,
   onDiscoverUsers,
   onToggleUser,
   onClearUsers,
   onAuthRequired,
 }: {
+  inputId: string
   instanceId: number
   generation: number
   credGen: number
   selected: SiteOpsUsageAuditUser[]
   userDir: Record<string, SiteOpsUsageAuditUser>
-  inlineDropdown?: boolean
   onDiscoverUsers: (users: SiteOpsUsageAuditUser[]) => void
   onToggleUser: (user: SiteOpsUsageAuditUser) => void
   onClearUsers: () => void
   onAuthRequired: () => void
 }) {
+  const listId = inputId + "-options"
+  const [open, setOpen] = useState(false)
   const [query, setQuery] = useState("")
-  const [open, setOpen] = useState(inlineDropdown)
   const [loading, setLoading] = useState(false)
   const [results, setResults] = useState<SiteOpsUsageAuditUser[]>([])
   const [dirState, setDirState] = useState<string>("")
   const [pendingUsers, setPendingUsers] = useState(0)
-  const [activeIndex, setActiveIndex] = useState(0)
-  const containerRef = useRef<HTMLDivElement | null>(null)
+  const [activeIndex, setActiveIndex] = useState(-1)
   const discoverRef = useRef(onDiscoverUsers)
   const authRef = useRef(onAuthRequired)
   useEffect(() => {
@@ -2487,19 +2225,6 @@ function AuditUserPicker({
     authRef.current = onAuthRequired
   }, [onDiscoverUsers, onAuthRequired])
 
-  // Close floating dropdown on outside click
-  useEffect(() => {
-    if (inlineDropdown || !open) return
-    const onPointerDown = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setOpen(false)
-      }
-    }
-    document.addEventListener("mousedown", onPointerDown)
-    return () => document.removeEventListener("mousedown", onPointerDown)
-  }, [inlineDropdown, open])
-
-  // Debounced user email search when dropdown is open
   useEffect(() => {
     if (!open) return
     const controller = new AbortController()
@@ -2524,7 +2249,7 @@ function AuditUserPicker({
           setResults(res.items)
           setDirState(res.directory.state)
           setPendingUsers(res.directory.pending_users)
-          setActiveIndex(0)
+          setActiveIndex(-1)
           if (res.items.length > 0) discoverRef.current(res.items)
         })
         .catch((err) => {
@@ -2544,44 +2269,77 @@ function AuditUserPicker({
 
   const selectedIds = useMemo(() => new Set(selected.map((u) => u.user_id)), [selected])
 
+  const selectedNames = selected.map(
+    (user) => usageAuditUserDisplay(user.user_id, userDir[user.user_id] ?? user).primary,
+  )
+
+  function closeOptions() {
+    setOpen(false)
+    setQuery("")
+    setActiveIndex(-1)
+    setLoading(false)
+    setResults([])
+  }
+
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-    if (!open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+    if (event.nativeEvent.isComposing) return
+
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault()
       setOpen(true)
-      return
-    }
-    if (!open) return
-    if (event.key === "Escape" && !inlineDropdown) {
+      if (!results.length) return
+      const nextIndex = event.key === "ArrowDown" ? activeIndex + 1 : activeIndex - 1
+      const next = nextIndex < 0 ? results.length - 1 : nextIndex % results.length
+      setActiveIndex(next)
+      document.getElementById(listId + "-" + next)?.scrollIntoView({ block: "nearest" })
+    } else if (event.key === "Escape" && open) {
       event.preventDefault()
-      setOpen(false)
-    } else if (event.key === "ArrowDown") {
+      closeOptions()
+    } else if (event.key === "Enter" && open) {
+      const user = results[activeIndex]
+      if (!user) {
+        closeOptions()
+        return
+      }
       event.preventDefault()
-      setActiveIndex((idx) => (results.length ? (idx + 1) % results.length : 0))
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault()
-      setActiveIndex((idx) => (results.length ? (idx - 1 + results.length) % results.length : 0))
-    } else if (event.key === "Enter" && results[activeIndex]) {
-      event.preventDefault()
-      onToggleUser(results[activeIndex])
+      onToggleUser(userDir[user.user_id] ?? user)
+      setActiveIndex(-1)
     }
   }
 
   return (
-    <div ref={containerRef} className="relative">
+    <div
+      className="relative min-w-0 flex-1"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) closeOptions()
+      }}
+    >
       <div className="relative flex items-center">
-        <Users className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
+        <Users aria-hidden="true" className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
         <Input
-          className="h-8 pr-16 pl-8 text-xs"
+          id={inputId}
+          role="combobox"
+          autoComplete="off"
+          aria-expanded={open}
+          aria-controls={open ? listId : undefined}
+          aria-activedescendant={open && results[activeIndex] ? listId + "-" + activeIndex : undefined}
+          className="h-8 bg-background pr-16 pl-8 text-xs md:text-xs"
           placeholder={
-            selected.length > 0
-              ? `已选 ${selected.length} 位客户，输入邮箱继续添加…`
-              : "搜索客户邮箱（支持多选）…"
+            selectedNames.length > 1
+              ? "已选 " + selectedNames.length + " 位客户"
+              : selectedNames[0] ?? "搜索客户邮箱"
           }
+          title={selectedNames.length ? selectedNames.join("、") : undefined}
           value={query}
-          onFocus={() => setOpen(true)}
-          onChange={(e) => {
-            setQuery(e.target.value)
-            if (!open) setOpen(true)
+          onChange={(event) => {
+            setQuery(event.target.value)
+            setResults([])
+            setActiveIndex(-1)
+            setLoading(true)
+            setOpen(true)
           }}
+          onFocus={() => setOpen(true)}
+          onClick={() => setOpen(true)}
           onKeyDown={handleKeyDown}
         />
         <div className="absolute right-1.5 flex items-center gap-1">
@@ -2591,7 +2349,7 @@ function AuditUserPicker({
               type="button"
               onClick={onClearUsers}
               className="rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
-              title="清空已选客户，恢复全站范围"
+              aria-label="清空已选客户"
             >
               清空
             </button>
@@ -2601,13 +2359,11 @@ function AuditUserPicker({
 
       {open && (
         <div
+          id={listId}
           role="listbox"
+          aria-multiselectable="true"
           aria-label="客户邮箱搜索结果"
-          className={
-            inlineDropdown
-              ? "mt-1.5 max-h-48 w-full overflow-y-auto rounded-lg border bg-background p-1 text-foreground"
-              : "absolute z-30 mt-1 max-h-64 w-full overflow-y-auto rounded-lg border bg-popover p-1 text-popover-foreground shadow-md"
-          }
+          className="absolute inset-x-0 top-full z-20 mt-1.5 max-h-48 overflow-y-auto rounded-lg border bg-popover p-1 text-popover-foreground shadow-md"
         >
           {dirState === "syncing" && (
             <div className="flex items-center gap-1.5 border-b px-2.5 py-1.5 text-xs text-sky-700 dark:text-sky-300">
@@ -2630,7 +2386,9 @@ function AuditUserPicker({
               return (
                 <button
                   key={item.user_id}
+                  id={listId + "-" + idx}
                   type="button"
+                  tabIndex={-1}
                   role="option"
                   aria-selected={isSelected}
                   onMouseEnter={() => setActiveIndex(idx)}
@@ -2652,7 +2410,7 @@ function AuditUserPicker({
                       )}
                     </div>
                     {display.secondary && (
-                      <p className="font-mono text-xs text-muted-foreground">{display.secondary}</p>
+                      <p className="truncate font-mono text-xs text-muted-foreground">{display.secondary}</p>
                     )}
                   </div>
                   {isSelected && <Check className="size-3.5 shrink-0 text-primary" />}
@@ -3261,28 +3019,417 @@ function PaginationControls({
   )
 }
 
-type ColumnFilterKey = "time" | "user" | "model" | "ip" | "ua" | "billing"
+function auditFilterFields(filters: AuditAppliedFilters): AuditFilterFields {
+  return {
+    users: filters.users,
+    apiKeyId: filters.apiKeyId,
+    groupId: filters.groupId,
+    model: filters.model,
+    upstreamModel: filters.upstreamModel,
+    inboundEndpoint: filters.inboundEndpoint,
+    billingType: filters.billingType,
+    ip: filters.ipRawExact ? "" : filters.ip,
+    ipRawExact: filters.ipRawExact,
+    ipAmbiguous: filters.ipAmbiguous,
+    ua: filters.ua,
+    uaMode: filters.uaMode,
+    clientFamily: filters.clientFamily,
+  }
+}
 
-function AuditRecordsTable({
+const auditFilterFieldClass = "flex min-w-0 items-center gap-2"
+const auditFilterLabelClass = "w-24 shrink-0 text-right text-xs text-muted-foreground"
+const auditFilterInputClass = "h-8 bg-background font-mono text-xs md:text-xs"
+const auditFilterSuggestionLimit = 50
+
+type AuditFilterSuggestScope = {
+  instanceId: number
+  generation: number
+  credGen: number
+  window: SiteOpsUsageAuditWindow
+  onAuthRequired: () => void
+}
+
+function AuditFilterSuggestInput({
   instanceId,
   generation,
   credGen,
+  window: { from, to },
+  field,
+  label,
+  placeholder,
+  value,
+  onChange,
+  onSelect = onChange,
+  filterOption,
+  onAuthRequired,
+}: AuditFilterSuggestScope & {
+  field: SiteOpsUsageAuditFilterField
+  label: string
+  placeholder?: string
+  value: string
+  onChange: (value: string) => void
+  onSelect?: (value: string) => void
+  filterOption?: (value: string) => boolean
+}) {
+  const inputId = useId()
+  const listId = inputId + "-options"
+  const rootRef = useRef<HTMLDivElement>(null)
+  const authRef = useRef(onAuthRequired)
+  const [open, setOpen] = useState(false)
+  const [typing, setTyping] = useState(false)
+  const [activeIndex, setActiveIndex] = useState(-1)
+  const q = [...value.trim()].slice(0, 200).join("")
+  const request = useMemo(() => ({
+    instanceId,
+    input: { generation, cred_gen: credGen, window: { from, to }, field, q, limit: auditFilterSuggestionLimit },
+  }), [instanceId, generation, credGen, from, to, field, q])
+  const [response, setResponse] = useState<{
+    request: typeof request
+    result: SiteOpsUsageAuditFilterOptionsResponse | null
+  } | null>(null)
+  const current = response?.request === request ? response : null
+  const options = current?.result?.items ?? []
+  const items = filterOption ? options.filter(filterOption) : options
+
+  useEffect(() => {
+    authRef.current = onAuthRequired
+  }, [onAuthRequired])
+
+  const closeOptions = useCallback(() => {
+    setOpen(false)
+    setTyping(false)
+    setActiveIndex(-1)
+    setResponse(null)
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      void fetchSiteOpsUsageAuditFilterOptions(request.instanceId, request.input, controller.signal)
+        .then((result) => {
+          if (controller.signal.aborted) return
+          setActiveIndex(-1)
+          setResponse({ request, result })
+        })
+        .catch((err) => {
+          if (controller.signal.aborted) return
+          setResponse({ request, result: null })
+          if (isAuthError(err)) authRef.current()
+        })
+    }, typing ? 250 : 0)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [open, request, typing])
+
+  useEffect(() => {
+    if (!open) return
+    function handleOutsidePointer(event: PointerEvent) {
+      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) closeOptions()
+    }
+    document.addEventListener("pointerdown", handleOutsidePointer)
+    return () => document.removeEventListener("pointerdown", handleOutsidePointer)
+  }, [open, closeOptions])
+
+  function selectValue(item: string) {
+    closeOptions()
+    onSelect(item)
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing) return
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault()
+      setOpen(true)
+      if (!items.length) return
+      const next = event.key === "ArrowDown"
+        ? (activeIndex + 1) % items.length
+        : activeIndex <= 0 ? items.length - 1 : activeIndex - 1
+      setActiveIndex(next)
+      document.getElementById(`${listId}-${next}`)?.scrollIntoView({ block: "nearest" })
+    } else if (event.key === "Escape" && open) {
+      event.preventDefault()
+      event.stopPropagation()
+      closeOptions()
+    } else if (event.key === "Enter" && open && items[activeIndex] !== undefined) {
+      event.preventDefault()
+      selectValue(items[activeIndex])
+    } else if (event.key === "Tab") {
+      closeOptions()
+    }
+  }
+
+  return (
+    <div className={auditFilterFieldClass}>
+      <label htmlFor={inputId} className={auditFilterLabelClass}>{label}</label>
+      <div className="relative min-w-0 flex-1" ref={rootRef}>
+        <Input
+          id={inputId}
+          role="combobox"
+          autoComplete="off"
+          spellCheck={false}
+          aria-autocomplete="list"
+          aria-expanded={open}
+          aria-controls={open ? listId : undefined}
+          aria-activedescendant={open && items[activeIndex] !== undefined ? `${listId}-${activeIndex}` : undefined}
+          className={auditFilterInputClass}
+          placeholder={placeholder}
+          value={value}
+          onChange={(event) => {
+            setActiveIndex(-1)
+            setTyping(true)
+            setOpen(true)
+            onChange(event.target.value)
+          }}
+          onFocus={() => setOpen(true)}
+          onClick={() => setOpen(true)}
+          onKeyDown={handleKeyDown}
+          onBlur={(event) => {
+            if (event.relatedTarget && !rootRef.current?.contains(event.relatedTarget)) closeOptions()
+          }}
+        />
+        {open && (
+          <div className="absolute inset-x-0 top-full z-50 mt-1.5 rounded-md border bg-popover text-popover-foreground shadow-md">
+            <div id={listId} role="listbox" aria-label={`${label}候选`} className="max-h-60 overflow-auto p-1">
+              {items.map((item, index) => (
+                <button
+                  key={item}
+                  id={`${listId}-${index}`}
+                  type="button"
+                  tabIndex={-1}
+                  role="option"
+                  aria-selected={index === activeIndex}
+                  className={`w-full rounded px-2.5 py-1.5 text-left font-mono text-xs break-all whitespace-pre-wrap ${index === activeIndex ? "bg-accent text-accent-foreground" : ""}`}
+                  onMouseEnter={() => setActiveIndex(index)}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => selectValue(item)}
+                >
+                  {item || "（空值）"}
+                </button>
+              ))}
+            </div>
+            {items.length === 0 && (
+              <div role="status" className="px-2.5 pb-2 text-xs text-muted-foreground">
+                {!current ? "正在加载候选…" : current.result ? "无匹配候选" : "候选加载失败"}
+              </div>
+            )}
+            {current?.result && (
+              <div className="border-t px-2.5 py-1.5 text-xs text-muted-foreground">
+                {filterOption
+                  ? `显示 ${items.length} 项`
+                  : `共 ${current.result.total} 项${current.result.truncated ? `，显示前 ${items.length} 项` : ""}`}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function AuditFiltersBar({
+  appliedFilters,
+  userDir,
+  onDiscoverUsers,
+  onApplyPatch,
+  ...suggestScope
+}: AuditFilterSuggestScope & {
+  appliedFilters: AuditAppliedFilters
+  userDir: Record<string, SiteOpsUsageAuditUser>
+  onDiscoverUsers: (users: SiteOpsUsageAuditUser[]) => void
+  onApplyPatch: (patch: AuditFilterFields) => void
+}) {
+  const { instanceId, generation, credGen, onAuthRequired } = suggestScope
+  const userInputId = useId()
+  const [draft, setDraft] = useState(() => auditFilterFields(appliedFilters))
+
+  useEffect(() => {
+    setDraft(auditFilterFields(appliedFilters))
+  }, [appliedFilters])
+
+  function updateDraft(patch: Partial<AuditFilterFields>) {
+    setDraft((prev) => ({ ...prev, ...patch }))
+  }
+
+  function toggleDraftUser(user: SiteOpsUsageAuditUser) {
+    setDraft((prev) => ({
+      ...prev,
+      users: prev.users.some((selected) => selected.user_id === user.user_id)
+        ? prev.users.filter((selected) => selected.user_id !== user.user_id)
+        : [...prev.users, user],
+    }))
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    onApplyPatch(draft)
+  }
+
+  function resetFilters() {
+    const fresh = auditFilterFields(newExtendedFilterState())
+    setDraft(fresh)
+    onApplyPatch(fresh)
+  }
+
+  const fieldClass = auditFilterFieldClass
+  const labelClass = auditFilterLabelClass
+  const inputClass = auditFilterInputClass
+
+  return (
+    <form
+      aria-label="调用明细筛选"
+      onSubmit={handleSubmit}
+      className="space-y-3 rounded-lg border bg-muted/25 p-3 sm:p-4"
+    >
+      <div className="grid grid-cols-1 gap-x-4 gap-y-2.5 sm:grid-cols-2 xl:grid-cols-3">
+        <div className={fieldClass}>
+          <label htmlFor={userInputId} className={labelClass}>客户邮箱</label>
+          <AuditUserPicker
+            inputId={userInputId}
+            instanceId={instanceId}
+            generation={generation}
+            credGen={credGen}
+            selected={draft.users}
+            userDir={userDir}
+            onDiscoverUsers={onDiscoverUsers}
+            onToggleUser={toggleDraftUser}
+            onClearUsers={() => updateDraft({ users: [] })}
+            onAuthRequired={onAuthRequired}
+          />
+        </div>
+        <label className={fieldClass}>
+          <span className={labelClass}>API Key</span>
+          <Input
+            className={inputClass}
+            inputMode="numeric"
+            placeholder="API Key ID"
+            value={draft.apiKeyId}
+            onChange={(event) => updateDraft({ apiKeyId: event.target.value })}
+          />
+        </label>
+        <label className={fieldClass}>
+          <span className={labelClass}>分组 ID</span>
+          <Input
+            className={inputClass}
+            inputMode="numeric"
+            placeholder="正整数分组 ID"
+            value={draft.groupId}
+            onChange={(event) => updateDraft({ groupId: event.target.value })}
+          />
+        </label>
+        <AuditFilterSuggestInput
+          {...suggestScope}
+          field="model"
+          label="模型"
+          value={draft.model}
+          onChange={(model) => updateDraft({ model })}
+        />
+        <AuditFilterSuggestInput
+          {...suggestScope}
+          field="upstream_model"
+          label="上游模型"
+          value={draft.upstreamModel}
+          onChange={(upstreamModel) => updateDraft({ upstreamModel })}
+        />
+        <AuditFilterSuggestInput
+          {...suggestScope}
+          field="inbound_endpoint"
+          label="入口路径"
+          value={draft.inboundEndpoint}
+          onChange={(inboundEndpoint) => updateDraft({ inboundEndpoint })}
+        />
+        <AuditFilterSuggestInput
+          {...suggestScope}
+          field="ip"
+          label="IP / 网段"
+          placeholder="1.2.3.4 或 10.0.0.0/24"
+          value={draft.ip}
+          onChange={(ip) => updateDraft({ ip, ipRawExact: "" })}
+          onSelect={(value) => updateDraft({ ip: value, ipRawExact: "" })}
+          filterOption={(value) => !/[,\s]/.test(value)}
+        />
+        <label className={fieldClass}>
+          <span className={labelClass}>客户端</span>
+          <select
+            className={selectClass}
+            value={draft.clientFamily}
+            onChange={(event) =>
+              updateDraft({ clientFamily: event.target.value as AuditFilterFields["clientFamily"] })
+            }
+          >
+            <option value="">全部客户端</option>
+            {Object.entries(usageAuditClientLabels).map(([family, label]) => (
+              <option key={family} value={family}>{label}</option>
+            ))}
+          </select>
+        </label>
+        <AuditFilterSuggestInput
+          {...suggestScope}
+          field="ua"
+          label="User-Agent"
+          placeholder={auditUAModes[draft.uaMode].placeholder}
+          value={draft.ua}
+          onChange={(ua) => updateDraft({ ua })}
+        />
+        <label className={fieldClass}>
+          <span className={labelClass}>匹配方式</span>
+          <select
+            className={selectClass}
+            title="包含/排除按关键词做子串匹配；完全匹配要求整段 UA 一致。多个筛选条件同时满足。"
+            value={draft.uaMode}
+            onChange={(event) =>
+              updateDraft({ uaMode: event.target.value as AuditFilterFields["uaMode"] })
+            }
+          >
+            {Object.entries(auditUAModes).map(([mode, { label }]) => (
+              <option key={mode} value={mode}>{label}</option>
+            ))}
+          </select>
+        </label>
+        <label className={fieldClass}>
+          <span className={labelClass}>计费类型</span>
+          <select
+            className={selectClass}
+            value={draft.billingType}
+            onChange={(event) =>
+              updateDraft({ billingType: event.target.value as AuditFilterFields["billingType"] })
+            }
+          >
+            <option value="">全部</option>
+            <option value="0">按量余额</option>
+            <option value="1">订阅套餐</option>
+          </select>
+        </label>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs text-muted-foreground">
+          多个条件同时满足；UA 的「包含/排除」按关键词做子串匹配，「完全匹配」要求整段 UA 一字不差。
+        </p>
+        <div className="flex justify-end gap-2">
+          <Button type="submit" size="sm" className="text-xs">搜索</Button>
+          <Button type="button" size="sm" variant="outline" className="text-xs" onClick={resetFilters}>
+            重置
+          </Button>
+        </div>
+      </div>
+    </form>
+  )
+}
+
+function AuditRecordsTable({
   items,
   coverageComplete,
   hasAnyFilter,
-  appliedFilters,
   userDir,
   ipMeta,
   copiedKey,
   onCopy,
-  onDiscoverUsers,
-  onAuthRequired,
-  onApplyPatch,
-  onSelectPreset,
-  onApplyCustomWindow,
   onResetFilters,
   onPickUser,
-  onToggleUser,
   onFilterKey,
   onFilterModel,
   onFilterUpstreamModel,
@@ -3291,25 +3438,15 @@ function AuditRecordsTable({
   onFilterClientFamily,
   onFilterUA,
 }: {
-  instanceId: number
-  generation: number
-  credGen: number
   items: SiteOpsUsageAuditItem[]
   coverageComplete: boolean
   hasAnyFilter: boolean
-  appliedFilters: AuditAppliedFilters
   userDir: Record<string, SiteOpsUsageAuditUser>
   ipMeta?: Record<string, IPLocation>
   copiedKey: string | null
   onCopy: (key: string, text: string) => void
-  onDiscoverUsers: (users: SiteOpsUsageAuditUser[]) => void
-  onAuthRequired: () => void
-  onApplyPatch: (patch: Partial<AuditAppliedFilters>) => boolean
-  onSelectPreset: (preset: UsageAuditPreset) => void
-  onApplyCustomWindow: (startDate: string, endDate: string) => boolean
   onResetFilters: () => void
   onPickUser: (user: SiteOpsUsageAuditUser) => void
-  onToggleUser: (user: SiteOpsUsageAuditUser) => void
   onFilterKey: (apiKeyId: string) => void
   onFilterModel: (model: string) => void
   onFilterUpstreamModel: (upstreamModel: string) => void
@@ -3318,601 +3455,16 @@ function AuditRecordsTable({
   onFilterClientFamily: (family: SiteOpsUsageAuditClientFamily) => void
   onFilterUA: (uaRaw: string) => void
 }) {
-  const [expandedUAIds, setExpandedUAIds] = useState<Set<string>>(() => new Set())
-  const [openCol, setOpenCol] = useState<ColumnFilterKey | null>(null)
-
-  // 各列独立的局部草稿状态（打开对应 Popover 时才从 appliedFilters 同步，应用时仅提交该列字段）
-  const [colStartDate, setColStartDate] = useState(appliedFilters.customStartDate)
-  const [colEndDate, setColEndDate] = useState(appliedFilters.customEndDate)
-  const [colApiKeyId, setColApiKeyId] = useState(appliedFilters.apiKeyId)
-  const [colModel, setColModel] = useState(appliedFilters.model)
-  const [colUpstreamModel, setColUpstreamModel] = useState(appliedFilters.upstreamModel)
-  const [colInboundEndpoint, setColInboundEndpoint] = useState(appliedFilters.inboundEndpoint)
-  const [colIP, setColIP] = useState(appliedFilters.ip)
-  const [colIPAmbiguous, setColIPAmbiguous] = useState(appliedFilters.ipAmbiguous)
-  const [colClientFamily, setColClientFamily] = useState<AuditAppliedFilters["clientFamily"]>(
-    appliedFilters.clientFamily,
-  )
-  const [colUA, setColUA] = useState(appliedFilters.ua)
-  const [colUAMode, setColUAMode] = useState<AuditAppliedFilters["uaMode"]>(appliedFilters.uaMode)
-
-  function handleColOpenChange(col: ColumnFilterKey, nextOpen: boolean) {
-    if (!nextOpen) {
-      setOpenCol((cur) => (cur === col ? null : cur))
-      return
-    }
-    if (col === "time") {
-      setColStartDate(appliedFilters.customStartDate)
-      setColEndDate(appliedFilters.customEndDate)
-    } else if (col === "user") {
-      setColApiKeyId(appliedFilters.apiKeyId)
-    } else if (col === "model") {
-      setColModel(appliedFilters.model)
-      setColUpstreamModel(appliedFilters.upstreamModel)
-      setColInboundEndpoint(appliedFilters.inboundEndpoint)
-    } else if (col === "ip") {
-      setColIP(appliedFilters.ipRawExact ? "" : appliedFilters.ip)
-      setColIPAmbiguous(appliedFilters.ipAmbiguous)
-    } else if (col === "ua") {
-      setColClientFamily(appliedFilters.clientFamily)
-      setColUA(appliedFilters.ua)
-      setColUAMode(appliedFilters.uaMode)
-    }
-    setOpenCol(col)
-  }
-
-  function toggleExpandUA(recordId: string) {
-    setExpandedUAIds((prev) => {
-      const next = new Set(prev)
-      if (next.has(recordId)) next.delete(recordId)
-      else next.add(recordId)
-      return next
-    })
-  }
-
-  // 6 列表头激活态严格从 appliedFilters 计算
-  const timeActive = appliedFilters.preset !== "24h"
-  const userActive = appliedFilters.users.length > 0 || appliedFilters.apiKeyId.trim() !== ""
-  const modelActive =
-    appliedFilters.model.trim() !== "" ||
-    appliedFilters.upstreamModel.trim() !== "" ||
-    appliedFilters.inboundEndpoint.trim() !== ""
-  const ipActive =
-    appliedFilters.ip.trim() !== "" ||
-    appliedFilters.ipRawExact !== "" ||
-    appliedFilters.ipAmbiguous
-  const uaActive = appliedFilters.clientFamily !== "" || appliedFilters.ua !== ""
-  const billingActive = appliedFilters.billingType !== ""
-
   return (
     <Table className="min-w-[74rem] table-fixed">
       <TableHeader>
         <TableRow className="bg-muted/25 hover:bg-muted/25">
-          {/* 1. 调用时间 */}
-          <TableHead className="w-40 text-xs font-semibold text-foreground/80">
-            <div className="flex items-center justify-between gap-1">
-              <span>调用时间</span>
-              <ColumnFilterButton
-                label="调用时间"
-                active={timeActive}
-                open={openCol === "time"}
-                onOpenChange={(v) => handleColOpenChange("time", v)}
-                contentClassName="w-72 p-3.5"
-              >
-                <div className="space-y-3">
-                  <div className="text-xs font-semibold text-foreground">快捷切换时间窗</div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(
-                      [
-                        { key: "24h", label: "近 24 小时" },
-                        { key: "7d", label: "近 7 天" },
-                        { key: "30d", label: "近 30 天" },
-                      ] as const
-                    ).map((p) => (
-                      <Button
-                        key={p.key}
-                        type="button"
-                        size="sm"
-                        variant={appliedFilters.preset === p.key ? "default" : "outline"}
-                        className="h-7 px-2 text-xs"
-                        onClick={() => {
-                          onSelectPreset(p.key)
-                          setOpenCol(null)
-                        }}
-                      >
-                        {p.label}
-                      </Button>
-                    ))}
-                  </div>
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault()
-                      if (onApplyCustomWindow(colStartDate, colEndDate)) {
-                        setOpenCol(null)
-                      }
-                    }}
-                    className="space-y-2 border-t pt-2.5"
-                  >
-                    <div className="text-xs font-medium text-muted-foreground">自定义日期范围</div>
-                    <div className="grid gap-2">
-                      <label className="grid gap-1">
-                        <span className="text-xs text-muted-foreground">开始日期</span>
-                        <Input
-                          type="date"
-                          required
-                          className="h-8 font-mono text-xs"
-                          value={colStartDate}
-                          onChange={(e) => setColStartDate(e.target.value)}
-                        />
-                      </label>
-                      <label className="grid gap-1">
-                        <span className="text-xs text-muted-foreground">结束日期</span>
-                        <Input
-                          type="date"
-                          required
-                          className="h-8 font-mono text-xs"
-                          value={colEndDate}
-                          onChange={(e) => setColEndDate(e.target.value)}
-                        />
-                      </label>
-                    </div>
-                    <div className="flex justify-end gap-1.5 pt-1">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        className="h-7 text-xs"
-                        onClick={() => setOpenCol(null)}
-                      >
-                        取消
-                      </Button>
-                      <Button type="submit" size="sm" className="h-7 text-xs">
-                        应用时间窗
-                      </Button>
-                    </div>
-                  </form>
-                </div>
-              </ColumnFilterButton>
-            </div>
-          </TableHead>
-
-          {/* 2. 客户邮箱 / API Key */}
-          <TableHead className="w-60 text-xs font-semibold text-foreground/80">
-            <div className="flex items-center justify-between gap-1">
-              <span>客户邮箱 / API Key</span>
-              <ColumnFilterButton
-                label="客户邮箱 / API Key"
-                active={userActive}
-                open={openCol === "user"}
-                onOpenChange={(v) => handleColOpenChange("user", v)}
-                contentClassName="w-80 p-3.5"
-              >
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-foreground">按客户邮箱 / API Key 筛选</span>
-                    {userActive && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onApplyPatch({ users: [], apiKeyId: "" })
-                          setOpenCol(null)
-                        }}
-                        className="text-xs text-muted-foreground hover:text-foreground"
-                      >
-                        清空此列
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <span className="text-xs font-medium text-muted-foreground">多选客户邮箱</span>
-                    <AuditUserPicker
-                      instanceId={instanceId}
-                      generation={generation}
-                      credGen={credGen}
-                      selected={appliedFilters.users}
-                      userDir={userDir}
-                      inlineDropdown
-                      onDiscoverUsers={onDiscoverUsers}
-                      onToggleUser={onToggleUser}
-                      onClearUsers={() => onApplyPatch({ users: [] })}
-                      onAuthRequired={onAuthRequired}
-                    />
-                  </div>
-
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault()
-                      if (onApplyPatch({ apiKeyId: colApiKeyId })) {
-                        setOpenCol(null)
-                      }
-                    }}
-                    className="space-y-2 border-t pt-2.5"
-                  >
-                    <label className="grid gap-1">
-                      <span className="text-xs font-medium text-muted-foreground">API Key ID（正整数）</span>
-                      <Input
-                        className="h-8 font-mono text-xs"
-                        inputMode="numeric"
-                        placeholder="如 1024"
-                        value={colApiKeyId}
-                        onChange={(e) => setColApiKeyId(e.target.value)}
-                      />
-                    </label>
-                    <div className="flex justify-end gap-1.5">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        className="h-7 text-xs"
-                        onClick={() => setOpenCol(null)}
-                      >
-                        关闭
-                      </Button>
-                      <Button type="submit" size="sm" className="h-7 text-xs">
-                        应用 Key
-                      </Button>
-                    </div>
-                  </form>
-                </div>
-              </ColumnFilterButton>
-            </div>
-          </TableHead>
-
-          {/* 3. 模型 / 入口 */}
-          <TableHead className="w-52 text-xs font-semibold text-foreground/80">
-            <div className="flex items-center justify-between gap-1">
-              <span>模型 / 入口</span>
-              <ColumnFilterButton
-                label="模型 / 入口"
-                active={modelActive}
-                open={openCol === "model"}
-                onOpenChange={(v) => handleColOpenChange("model", v)}
-                contentClassName="w-76 p-3.5"
-              >
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    if (
-                      onApplyPatch({
-                        model: colModel,
-                        upstreamModel: colUpstreamModel,
-                        inboundEndpoint: colInboundEndpoint,
-                      })
-                    ) {
-                      setOpenCol(null)
-                    }
-                  }}
-                  className="space-y-2.5"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-foreground">按模型 / 入口精确筛选</span>
-                    {modelActive && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onApplyPatch({ model: "", upstreamModel: "", inboundEndpoint: "" })
-                          setOpenCol(null)
-                        }}
-                        className="text-xs text-muted-foreground hover:text-foreground"
-                      >
-                        清空此列
-                      </button>
-                    )}
-                  </div>
-                  <label className="grid gap-1">
-                    <span className="text-xs font-medium text-muted-foreground">请求模型（model）</span>
-                    <Input
-                      className="h-8 font-mono text-xs"
-                      placeholder="例如 claude-sonnet-4-5"
-                      value={colModel}
-                      onChange={(e) => setColModel(e.target.value)}
-                    />
-                  </label>
-                  <label className="grid gap-1">
-                    <span className="text-xs font-medium text-muted-foreground">上游模型（upstream_model）</span>
-                    <Input
-                      className="h-8 font-mono text-xs"
-                      placeholder="实际转发上游模型名"
-                      value={colUpstreamModel}
-                      onChange={(e) => setColUpstreamModel(e.target.value)}
-                    />
-                  </label>
-                  <label className="grid gap-1">
-                    <span className="text-xs font-medium text-muted-foreground">入口路径（inbound_endpoint）</span>
-                    <Input
-                      className="h-8 font-mono text-xs"
-                      placeholder="例如 /v1/messages"
-                      value={colInboundEndpoint}
-                      onChange={(e) => setColInboundEndpoint(e.target.value)}
-                    />
-                  </label>
-                  <div className="flex justify-end gap-1.5 border-t pt-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 text-xs"
-                      onClick={() => setOpenCol(null)}
-                    >
-                      取消
-                    </Button>
-                    <Button type="submit" size="sm" className="h-7 text-xs">
-                      应用
-                    </Button>
-                  </div>
-                </form>
-              </ColumnFilterButton>
-            </div>
-          </TableHead>
-
-          {/* 4. IP 地址 / 归属地 */}
-          <TableHead className="w-56 text-xs font-semibold text-foreground/80">
-            <div className="flex items-center justify-between gap-1">
-              <span>IP 地址 / 归属地</span>
-              <ColumnFilterButton
-                label="IP 地址 / 归属地"
-                active={ipActive}
-                open={openCol === "ip"}
-                onOpenChange={(v) => handleColOpenChange("ip", v)}
-                contentClassName="w-76 p-3.5"
-              >
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    const trimmed = colIP.trim()
-                    const patch: Partial<AuditAppliedFilters> = {
-                      ipAmbiguous: colIPAmbiguous,
-                    }
-                    if (trimmed) {
-                      patch.ip = trimmed
-                      patch.ipRawExact = ""
-                    } else if (!appliedFilters.ipRawExact) {
-                      patch.ip = ""
-                    }
-                    if (onApplyPatch(patch)) {
-                      setOpenCol(null)
-                    }
-                  }}
-                  className="space-y-3"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-foreground">按 IP / 网段筛选</span>
-                    {ipActive && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onApplyPatch({ ip: "", ipRawExact: "", ipAmbiguous: false })
-                          setOpenCol(null)
-                        }}
-                        className="text-xs text-muted-foreground hover:text-foreground"
-                      >
-                        清空此列
-                      </button>
-                    )}
-                  </div>
-
-                  {appliedFilters.ipRawExact && (
-                    <div className="flex items-center justify-between gap-2 rounded-md border border-sky-500/35 bg-sky-500/10 px-2.5 py-1.5 text-xs">
-                      <span className="min-w-0 truncate font-mono text-sky-800 dark:text-sky-200">
-                        精确原文：{appliedFilters.ipRawExact}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onApplyPatch({ ipRawExact: "" })}
-                        className="shrink-0 text-sky-700 hover:underline dark:text-sky-300"
-                      >
-                        清除
-                      </button>
-                    </div>
-                  )}
-
-                  <label className="grid gap-1">
-                    <span className="text-xs font-medium text-muted-foreground">IP 地址或 CIDR</span>
-                    <Input
-                      className="h-8 font-mono text-xs"
-                      placeholder="如 1.2.3.4 或 10.0.0.0/24"
-                      value={colIP}
-                      onChange={(e) => setColIP(e.target.value)}
-                    />
-                  </label>
-
-                  <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border bg-muted/25 px-3 py-2">
-                    <div className="space-y-0.5">
-                      <div className="text-xs font-medium text-foreground">仅看多跳 / 非单 IP</div>
-                      <div className="text-xs text-muted-foreground">筛选含多级代理链的异常 IP 原文</div>
-                    </div>
-                    <Switch checked={colIPAmbiguous} onCheckedChange={setColIPAmbiguous} />
-                  </label>
-
-                  <div className="flex justify-end gap-1.5 border-t pt-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 text-xs"
-                      onClick={() => setOpenCol(null)}
-                    >
-                      取消
-                    </Button>
-                    <Button type="submit" size="sm" className="h-7 text-xs">
-                      应用
-                    </Button>
-                  </div>
-                </form>
-              </ColumnFilterButton>
-            </div>
-          </TableHead>
-
-          {/* 5. 客户端 / User-Agent */}
-          <TableHead className="w-80 text-xs font-semibold text-foreground/80">
-            <div className="flex items-center justify-between gap-1">
-              <span>客户端 / User-Agent</span>
-              <ColumnFilterButton
-                label="客户端 / User-Agent"
-                active={uaActive}
-                open={openCol === "ua"}
-                onOpenChange={(v) => handleColOpenChange("ua", v)}
-                align="end"
-                contentClassName="w-80 p-3.5"
-              >
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    if (
-                      onApplyPatch({
-                        clientFamily: colClientFamily,
-                        ua: colUA,
-                        uaMode: colUAMode,
-                      })
-                    ) {
-                      setOpenCol(null)
-                    }
-                  }}
-                  className="space-y-3"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-foreground">按客户端 / User-Agent 筛选</span>
-                    {uaActive && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onApplyPatch({ clientFamily: "", ua: "", uaMode: "substring" })
-                          setOpenCol(null)
-                        }}
-                        className="text-xs text-muted-foreground hover:text-foreground"
-                      >
-                        清空此列
-                      </button>
-                    )}
-                  </div>
-
-                  <label className="grid gap-1">
-                    <span className="text-xs font-medium text-muted-foreground">客户端家族</span>
-                    <select
-                      className={selectClass}
-                      value={colClientFamily}
-                      onChange={(e) =>
-                        setColClientFamily(e.target.value as AuditAppliedFilters["clientFamily"])
-                      }
-                    >
-                      <option value="">全部客户端</option>
-                      {Object.entries(usageAuditClientLabels).map(([family, label]) => (
-                        <option key={family} value={family}>
-                          {label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <div className="grid gap-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-muted-foreground">User-Agent 过滤</span>
-                      <div className="inline-flex rounded border bg-muted/50 p-0.5 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => setColUAMode("substring")}
-                          className={`rounded px-2 py-0.5 transition-colors ${
-                            colUAMode === "substring"
-                              ? "bg-background font-medium text-foreground shadow-2xs"
-                              : "text-muted-foreground hover:text-foreground"
-                          }`}
-                        >
-                          包含
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setColUAMode("exact")}
-                          className={`rounded px-2 py-0.5 transition-colors ${
-                            colUAMode === "exact"
-                              ? "bg-background font-medium text-foreground shadow-2xs"
-                              : "text-muted-foreground hover:text-foreground"
-                          }`}
-                        >
-                          精确
-                        </button>
-                      </div>
-                    </div>
-                    <Input
-                      className="h-8 font-mono text-xs"
-                      spellCheck={false}
-                      placeholder={
-                        colUAMode === "exact" ? "完整原始 UA 字符串" : "关键词，如 claude-cli / Cursor"
-                      }
-                      value={colUA}
-                      onChange={(e) => setColUA(e.target.value)}
-                    />
-                  </div>
-
-                  <div className="flex justify-end gap-1.5 border-t pt-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 text-xs"
-                      onClick={() => setOpenCol(null)}
-                    >
-                      取消
-                    </Button>
-                    <Button type="submit" size="sm" className="h-7 text-xs">
-                      应用
-                    </Button>
-                  </div>
-                </form>
-              </ColumnFilterButton>
-            </div>
-          </TableHead>
-
-          {/* 6. Tokens / 费用 */}
-          <TableHead className="w-36 text-right text-xs font-semibold text-foreground/80">
-            <div className="flex items-center justify-end gap-1.5">
-              <span>Tokens / 费用</span>
-              <ColumnFilterButton
-                label="计费类型"
-                active={billingActive}
-                open={openCol === "billing"}
-                onOpenChange={(v) => handleColOpenChange("billing", v)}
-                align="end"
-                contentClassName="w-56 p-3"
-              >
-                <div className="space-y-2">
-                  <div className="text-xs font-semibold text-foreground">按计费类型筛选</div>
-                  <div className="grid gap-1.5">
-                    {(
-                      [
-                        { value: "", label: "全部计费方式", desc: "按量余额 + 订阅套餐" },
-                        { value: "0", label: "按量余额", desc: "仅按量扣费调用" },
-                        { value: "1", label: "订阅套餐", desc: "仅套餐额度调用" },
-                      ] as const
-                    ).map((opt) => {
-                      const selected = appliedFilters.billingType === opt.value
-                      return (
-                        <button
-                          key={opt.value || "all"}
-                          type="button"
-                          onClick={() => {
-                            onApplyPatch({ billingType: opt.value })
-                            setOpenCol(null)
-                          }}
-                          className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-left text-xs transition-colors ${
-                            selected
-                              ? "border-primary/50 bg-primary/10 text-foreground"
-                              : "border-transparent bg-muted/35 text-foreground hover:border-border hover:bg-muted/60"
-                          }`}
-                        >
-                          <div>
-                            <div className="font-medium">{opt.label}</div>
-                            <div className="text-xs text-muted-foreground">{opt.desc}</div>
-                          </div>
-                          {selected && <Check className="size-3.5 shrink-0 text-primary" />}
-                        </button>
-                      )
-                    })}
-                  </div>
-                </div>
-              </ColumnFilterButton>
-            </div>
-          </TableHead>
+          <TableHead className="w-40 text-xs font-semibold text-foreground/80">调用时间</TableHead>
+          <TableHead className="w-60 text-xs font-semibold text-foreground/80">客户邮箱 / API Key</TableHead>
+          <TableHead className="w-52 text-xs font-semibold text-foreground/80">模型 / 入口</TableHead>
+          <TableHead className="w-56 text-xs font-semibold text-foreground/80">IP 地址 / 归属地</TableHead>
+          <TableHead className="w-80 text-xs font-semibold text-foreground/80">客户端 / User-Agent</TableHead>
+          <TableHead className="w-36 text-right text-xs font-semibold text-foreground/80">Tokens / 费用</TableHead>
         </TableRow>
       </TableHeader>
 
@@ -3952,9 +3504,7 @@ function AuditRecordsTable({
             }
             const userDisplay = usageAuditUserDisplay(record.user_id, resolvedUser)
             const keyDisplay = formatUsageAuditAPIKey(record.api_key_id, record.api_key_name)
-            const famLabel = usageAuditClientLabels[record.client_family] ?? record.client_family
-            const isLongUA = record.ua_raw.length > 68
-            const isUAExpanded = expandedUAIds.has(record.id)
+            const client = usageAuditClientDetails(record)
             const ipLoc = resolveIPMeta(ipMeta, record.ip, record.ip_raw)
 
             return (
@@ -4083,49 +3633,49 @@ function AuditRecordsTable({
 
                 {/* 5. 客户端 / User-Agent */}
                 <TableCell className="py-3 align-top whitespace-normal overflow-hidden">
-                  <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => onFilterClientFamily(record.client_family)}
-                      title={`点击按客户端「${famLabel}」筛选`}
+                      title={`${client.label} · 点击按客户端家族「${client.familyLabel}」筛选`}
                       className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium transition-colors ${clientFamilyBadgeCls(record.client_family)}`}
                     >
                       <span
                         className={`size-1.5 shrink-0 rounded-full ${familyDotCls[record.client_family] ?? "bg-primary"}`}
                       />
                       <span className="truncate">
-                        {famLabel}
-                        {record.client_version ? ` ${record.client_version}` : ""}
+                        {!record.ua_raw && record.client_family === "missing" ? "未上报 UA" : client.label}
                       </span>
                     </button>
-                  </div>
-                  {record.ua_raw ? (
-                    <div className="space-y-1">
-                      <div className="flex min-w-0 items-start gap-1">
+                    {client.platformLabel && (
+                      <Badge variant="secondary" className="px-2 py-0.5 text-xs font-normal text-muted-foreground">
+                        {client.platformLabel}
+                      </Badge>
+                    )}
+                    {record.ua_raw ? (
+                      <div className="inline-flex shrink-0 items-center gap-1">
                         <Tooltip>
                           <TooltipTrigger asChild>
                             <button
                               type="button"
-                              className={`min-w-0 flex-1 break-all text-left font-mono text-xs leading-relaxed text-muted-foreground underline-offset-2 hover:text-primary hover:underline ${
-                                isLongUA && !isUAExpanded ? "line-clamp-2" : ""
-                              }`}
+                              title="点击按完整 UA 精确筛选"
+                              aria-label="按完整 UA 精确筛选"
+                              className="rounded border px-1 text-xs text-muted-foreground hover:border-primary/40 hover:text-primary"
                               onClick={() => onFilterUA(record.ua_raw)}
                             >
-                              {record.ua_raw}
+                              UA
                             </button>
                           </TooltipTrigger>
-                          {isLongUA && !isUAExpanded && (
-                            <TooltipContent className="max-w-md break-all font-mono text-xs">
-                              {record.ua_raw}
-                            </TooltipContent>
-                          )}
+                          <TooltipContent className="max-w-[min(28rem,calc(100vw-2rem))] font-mono text-xs">
+                            <div className="max-h-48 overflow-y-auto break-all whitespace-pre-wrap">{record.ua_raw}</div>
+                          </TooltipContent>
                         </Tooltip>
                         <button
                           type="button"
                           title="复制完整 UA"
                           aria-label="复制完整 UA"
                           onClick={() => onCopy(uaCopyKey, record.ua_raw)}
-                          className="mt-0.5 shrink-0 rounded p-0.5 text-muted-foreground opacity-55 transition-opacity group-hover:opacity-100 hover:bg-muted hover:text-foreground"
+                          className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                         >
                           {copiedKey === uaCopyKey ? (
                             <Check className="size-3.5 text-emerald-600" />
@@ -4134,19 +3684,10 @@ function AuditRecordsTable({
                           )}
                         </button>
                       </div>
-                      {isLongUA && (
-                        <button
-                          type="button"
-                          onClick={() => toggleExpandUA(record.id)}
-                          className="text-xs font-medium text-primary/85 hover:text-primary hover:underline"
-                        >
-                          {isUAExpanded ? "收起完整 UA" : "展开完整 UA"}
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    <span className="text-xs text-muted-foreground">未上报 UA</span>
-                  )}
+                    ) : record.client_family !== "missing" && (
+                      <span className="text-xs text-muted-foreground">未上报 UA</span>
+                    )}
+                  </div>
                 </TableCell>
 
                 {/* 6. Tokens / 费用 + 计费语义色标签 */}

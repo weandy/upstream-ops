@@ -171,7 +171,7 @@ func TestSiteOpsUsageAuditStrictInput(t *testing.T) {
 		`"unknown":true`, `"page":0`, `"page_size":201`, `"filters":{"user_ids":[10000000000000000000]}`,
 		`"filters":{"group_id":-1}`, `"filters":{"billing_type":2}`, `"filters":{"ip":"1.2.3.256"}`,
 		`"filters":{"ip":"fe80::1%eth0"}`, `"filters":{"ip":"192.0.2.0/33"}`, `"filters":{"client_family":"unknown"}`,
-		`"filters":{"user_ids":[1.0]}`, `"filters":{"user_ids":["1e2"]}`,
+		`"filters":{"user_ids":[1.0]}`, `"filters":{"user_ids":["1e2"]}`, `"filters":{"ua_exact":"curl","ua_exclude":true}`,
 	} {
 		body := strings.TrimSuffix(usageAuditTestBody, "}") + "," + extra + "}"
 		auditRequest(t, r, usageAuditHTTP(1, body), 400, "SITE_OPS_INVALID_INPUT")
@@ -182,7 +182,7 @@ func TestSiteOpsUsageAuditStrictInput(t *testing.T) {
 	req := usageAuditHTTP(1, usageAuditTestBody)
 	req.URL.RawQuery = "ip=192.0.2.1"
 	auditRequest(t, r, req, 400, "SITE_OPS_INVALID_INPUT")
-	for _, route := range []string{"", "/sync/status", "/sync/ensure", "/users/search", "/query", "/breakdown"} {
+	for _, route := range []string{"", "/sync/status", "/sync/ensure", "/users/search", "/filter-options", "/query", "/breakdown"} {
 		req := usageAuditHTTPRoute(1, route, usageAuditTestBody)
 		req.RemoteAddr = "192.0.2.1:40500"
 		auditRequest(t, r, req, 403, "SITE_OPS_AUTH_REQUIRED")

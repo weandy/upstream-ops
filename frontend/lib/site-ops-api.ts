@@ -2,6 +2,18 @@
  * 自有 Sub2API 站点运维模块（/api/site-ops/*）API 封装（Wave 1 P0-A + P0-B）。
  */
 import { apiFetch, type ApiError } from "@/lib/api"
+import {
+  mockUsageAuditAnomalyAnalyze,
+  mockUsageAuditAnomalyConfig,
+  mockUsageAuditAnomalyConfigUpdate,
+  mockUsageAuditBreakdown,
+  mockUsageAuditEnsure,
+  mockUsageAuditFilterOptions,
+  mockUsageAuditQuery,
+  mockUsageAuditStatus,
+  mockUsageAuditUsersSearch,
+  usageAuditMockEnabled,
+} from "@/lib/site-ops-usage-audit-mock"
 import type {
   SiteOpsAccountCostView,
   SiteOpsAnalyticsLightsResponse,
@@ -53,6 +65,8 @@ import type {
   SiteOpsUsageAuditAnomalyDetailResult,
   SiteOpsUsageAuditBreakdownRequest,
   SiteOpsUsageAuditEnsureRequest,
+  SiteOpsUsageAuditFilterOptionsRequest,
+  SiteOpsUsageAuditFilterOptionsResponse,
   SiteOpsUsageAuditPage,
   SiteOpsUsageAuditQueryRequest,
   SiteOpsUsageAuditQueryResponse,
@@ -103,6 +117,7 @@ export function fetchSiteOpsUsageAuditStatus(
   input: SiteOpsUsageAuditStatusRequest,
   signal?: AbortSignal,
 ): Promise<SiteOpsUsageAuditStatusResponse> {
+  if (usageAuditMockEnabled) return Promise.resolve(mockUsageAuditStatus(id, input))
   return usageAuditPost<SiteOpsUsageAuditStatusResponse>(id, "sync/status", input, signal)
 }
 
@@ -111,6 +126,7 @@ export function ensureSiteOpsUsageAuditSync(
   input: SiteOpsUsageAuditEnsureRequest,
   signal?: AbortSignal,
 ): Promise<SiteOpsUsageAuditStatusResponse> {
+  if (usageAuditMockEnabled) return Promise.resolve(mockUsageAuditEnsure(id, input))
   return usageAuditPost<SiteOpsUsageAuditStatusResponse>(id, "sync/ensure", input, signal)
 }
 
@@ -119,6 +135,7 @@ export function searchSiteOpsUsageAuditUsers(
   input: SiteOpsUsageAuditUsersSearchRequest,
   signal?: AbortSignal,
 ): Promise<SiteOpsUsageAuditUsersSearchResponse> {
+  if (usageAuditMockEnabled) return Promise.resolve(mockUsageAuditUsersSearch(id, input))
   return usageAuditPost<SiteOpsUsageAuditUsersSearchResponse>(id, "users/search", input, signal)
 }
 
@@ -127,7 +144,17 @@ export function querySiteOpsUsageAudit(
   input: SiteOpsUsageAuditQueryRequest,
   signal?: AbortSignal,
 ): Promise<SiteOpsUsageAuditQueryResponse> {
+  if (usageAuditMockEnabled) return Promise.resolve(mockUsageAuditQuery(id, input))
   return usageAuditPost<SiteOpsUsageAuditQueryResponse>(id, "query", input, signal)
+}
+
+export function fetchSiteOpsUsageAuditFilterOptions(
+  id: number,
+  input: SiteOpsUsageAuditFilterOptionsRequest,
+  signal?: AbortSignal,
+): Promise<SiteOpsUsageAuditFilterOptionsResponse> {
+  if (usageAuditMockEnabled) return Promise.resolve(mockUsageAuditFilterOptions(input))
+  return usageAuditPost<SiteOpsUsageAuditFilterOptionsResponse>(id, "filter-options", input, signal)
 }
 
 export function fetchSiteOpsUsageAuditBreakdown<T>(
@@ -135,6 +162,7 @@ export function fetchSiteOpsUsageAuditBreakdown<T>(
   input: SiteOpsUsageAuditBreakdownRequest,
   signal?: AbortSignal,
 ): Promise<SiteOpsUsageAuditPage<T>> {
+  if (usageAuditMockEnabled) return Promise.resolve(mockUsageAuditBreakdown<T>(id, input))
   return usageAuditPost<SiteOpsUsageAuditPage<T>>(id, "breakdown", input, signal)
 }
 
@@ -142,6 +170,7 @@ export function fetchSiteOpsUsageAuditAnomalyConfig(
   id: number,
   signal?: AbortSignal,
 ): Promise<SiteOpsUsageAuditAnomalyConfigResult> {
+  if (usageAuditMockEnabled) return Promise.resolve(mockUsageAuditAnomalyConfig(id))
   return usageAuditPost<SiteOpsUsageAuditAnomalyConfigResult>(id, "anomalies/config/get", {}, signal)
 }
 
@@ -150,6 +179,7 @@ export function updateSiteOpsUsageAuditAnomalyConfig(
   input: SiteOpsUsageAuditAnomalyConfigUpdate,
   signal?: AbortSignal,
 ): Promise<SiteOpsUsageAuditAnomalyConfigResult> {
+  if (usageAuditMockEnabled) return Promise.resolve(mockUsageAuditAnomalyConfigUpdate(id, input))
   return usageAuditRequest<SiteOpsUsageAuditAnomalyConfigResult>(id, "anomalies/config", "PUT", input, signal)
 }
 
@@ -158,6 +188,7 @@ export function analyzeSiteOpsUsageAuditAnomalies(
   input: SiteOpsUsageAuditAnomalyAnalyzeRequest,
   signal?: AbortSignal,
 ): Promise<SiteOpsUsageAuditAnomalyAnalyzeResult> {
+  if (usageAuditMockEnabled) return Promise.resolve(mockUsageAuditAnomalyAnalyze(id, input))
   return usageAuditPost<SiteOpsUsageAuditAnomalyAnalyzeResult>(id, "anomalies/analyze", input, signal)
 }
 

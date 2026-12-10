@@ -134,7 +134,22 @@ type UsageAuditFilters struct {
 	IPRawExact      *string        `json:"ip_raw_exact"`
 	UA              *string        `json:"ua"`
 	UAExact         *string        `json:"ua_exact"`
+	UAExclude       bool           `json:"ua_exclude"`
 	ClientFamily    string         `json:"client_family"`
+}
+
+type UsageAuditFilterOptionsRequest struct {
+	UsageAuditEpoch
+	Window UsageAuditWindow `json:"window"`
+	Field  string           `json:"field"`
+	Query  string           `json:"q"`
+	Limit  *int             `json:"limit"`
+}
+
+type UsageAuditFilterOptionsResult struct {
+	Items     []string `json:"items"`
+	Total     int64    `json:"total"`
+	Truncated bool     `json:"truncated"`
 }
 
 type UsageAuditQueryRequest struct {
