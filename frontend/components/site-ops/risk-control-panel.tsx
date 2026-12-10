@@ -158,6 +158,8 @@ export function RiskControlPanel({
   const [unbanningUserId, setUnbanningUserId] = useState<number | null>(null)
   const [detailRow, setDetailRow] = useState<SiteOpsRiskControlLog | null>(null)
   const [copiedHash, setCopiedHash] = useState(false)
+  const [copiedExcerptId, setCopiedExcerptId] = useState<number | null>(null)
+  const copyExcerptTimer = useRef<number | undefined>(undefined)
 
   const statusSeq = useRef(0)
   const logsSeq = useRef(0)
@@ -405,6 +407,19 @@ export function RiskControlPanel({
         setCopiedHash(true)
         window.setTimeout(() => setCopiedHash(false), 1500)
         toast.success("已复制输入哈希")
+      })
+      .catch(() => {
+        toast.error("复制失败")
+      })
+  }
+
+  function handleCopyExcerpt(row: SiteOpsRiskControlLog) {
+    void copyText(row.input_excerpt)
+      .then(() => {
+        setCopiedExcerptId(row.id)
+        window.clearTimeout(copyExcerptTimer.current)
+        copyExcerptTimer.current = window.setTimeout(() => setCopiedExcerptId(null), 1500)
+        toast.success("已复制内容摘录")
       })
       .catch(() => {
         toast.error("复制失败")
@@ -856,13 +871,18 @@ export function RiskControlPanel({
                           )}
                         </TableCell>
                         <TableCell className="max-w-56 text-xs text-muted-foreground">
-                          <button
-                            type="button"
-                            className="line-clamp-2 text-left hover:text-foreground hover:underline"
-                            onClick={() => setDetailRow(row)}
-                          >
-                            {row.input_excerpt || "（无摘录，点击查看详情）"}
-                          </button>
+                          <div className="max-w-56">
+                            <button
+                              type="button"
+                              className="block w-full text-left hover:text-foreground hover:underline"
+                              title={row.input_excerpt || undefined}
+                              onClick={() => setDetailRow(row)}
+                            >
+                              <span className="line-clamp-2 break-words wrap-anywhere whitespace-normal">
+                                {row.input_excerpt || "（无摘录，点击查看详情）"}
+                              </span>
+                            </button>
+                          </div>
                         </TableCell>
                         <TableCell className="whitespace-nowrap text-right">
                           <div className="inline-flex items-center gap-1">
@@ -1008,7 +1028,21 @@ export function RiskControlPanel({
               )}
 
               <div>
-                <p className="mb-1.5 font-medium text-muted-foreground">输入摘录</p>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <p className="font-medium text-muted-foreground">内容摘录</p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-xs"
+                    aria-label="复制内容摘录"
+                    disabled={!detailRow.input_excerpt}
+                    onClick={() => handleCopyExcerpt(detailRow)}
+                  >
+                    {copiedExcerptId === detailRow.id ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                    复制
+                  </Button>
+                </div>
                 <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-xl border bg-muted/25 p-3.5 font-mono text-xs leading-relaxed">
                   {detailRow.input_excerpt || "（无内容摘录）"}
                 </pre>
