@@ -39,7 +39,7 @@ func TestMailAddressAndScopeBinding(t *testing.T) {
 		t.Fatal(e)
 	}
 	same, _ := MailEmailHash(seed, strings.ToUpper(addr))
-	if same != p.EmailHash || strings.Contains(p.PayloadCipher, addr) || p.EmailMasked == addr {
+	if same != p.EmailHash || strings.Contains(p.PayloadCipher, addr) || p.EmailMasked != addr {
 		t.Fatal("unsafe projection")
 	}
 	row := storage.SiteOpsMailItem{BatchID: 3, UserID: 17, EmailHash: p.EmailHash, PayloadCipher: &p.PayloadCipher}

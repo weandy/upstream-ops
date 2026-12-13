@@ -335,7 +335,7 @@ func registerSiteOpsMail(sg *gin.RouterGroup, d *Deps) {
 		return h.m.PreviewAudience(in)
 	}))
 	route("POST", "/batches", func(h mailEndpoint) {
-		in, ok := mailBody[siteops.CreateMailBatchInput](h.c, normal, nil)
+		in, ok := mailBody[siteops.CreateMailBatchInput](h.c, template, nil)
 		if !ok {
 			return
 		}

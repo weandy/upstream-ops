@@ -58,7 +58,16 @@ func (c *Client) FetchMailUsersPage(ctx context.Context, inst TargetEndpoint, pa
 	r := c.fetchShared(ctx, inst, mailRequestSpec(EndpointUsersPage, "/users", page), func(raw []byte) ([]byte, error) {
 		var err error
 		result, err = mailPage(raw, "users", func(w userWire) (MailDirectoryUser, error) {
-			u := MailDirectoryUser{ID: w.ID, Status: enum(w.Status, "active", "disabled", "banned", "inactive"), Role: enum(w.Role, "user", "member", "admin"), BalanceUSD: w.Balance, ConcurrencyLimit: w.Concurrency, CreatedAt: w.CreatedAt}
+			u := MailDirectoryUser{
+				ID:                   w.ID,
+				Status:               enum(w.Status, "active", "disabled", "banned", "inactive"),
+				Role:                 enum(w.Role, "user", "member", "admin"),
+				BalanceUSD:           w.Balance,
+				ConcurrencyLimit:     w.Concurrency,
+				CreatedAt:            w.CreatedAt,
+				AllowedGroups:        cleanPositiveIDs(w.AllowedGroups),
+				RestrictPublicGroups: w.RestrictPublicGroups,
+			}
 			if addr, e := NormalizeBareEmail(w.Email); e == nil && u.ID > 0 && u.Status == "active" && (u.Role == "member" || u.Role == "user") && project != nil {
 				u.Address, projectErr = project(u, addr)
 			}

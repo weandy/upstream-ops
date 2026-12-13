@@ -233,7 +233,7 @@ func TestMailDeliveryFivePrivacySurfacesAndRetry(t *testing.T) {
 	}
 	noLeaks := func(surface string, b []byte) {
 		t.Helper()
-		for _, secret := range []string{testMailPassword, testMailAddress, "synthetic-account", "synthetic-peer-error-canary"} {
+		for _, secret := range []string{testMailPassword, "synthetic-account", "synthetic-peer-error-canary"} {
 			if bytes.Contains(b, []byte(secret)) {
 				t.Fatalf("canary on %s", surface)
 			}
@@ -241,6 +241,12 @@ func TestMailDeliveryFivePrivacySurfacesAndRetry(t *testing.T) {
 	}
 	noLeaks("API", encoded)
 	noLeaks("slog", h.log.Bytes())
+	if v.SMTPFromMasked != "sender@example.com" || smtp.FromMasked != "sender@example.com" {
+		t.Fatalf("expected full sender email without masking, overview=%q smtp=%q", v.SMTPFromMasked, smtp.FromMasked)
+	}
+	if !bytes.Contains(encoded, []byte(testMailAddress)) {
+		t.Fatalf("expected full recipient email in API view without PII masking")
+	}
 	var tables []string
 	if e = h.db.Raw("SELECT name FROM sqlite_master WHERE type='table'").Scan(&tables).Error; e != nil {
 		t.Fatal(e)

@@ -6,6 +6,7 @@ import {
   Copy,
   Eye,
   FileText,
+  LayoutTemplate,
   Plus,
   Save,
   Sparkles,
@@ -18,7 +19,15 @@ import { useConfirm } from "@/components/ui/confirm-dialog"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { copyScope, useMailAction, useMailRead, type MailContext } from "@/lib/site-ops-mail-api"
-import { byteLength, confirmMailDiscard, leaveMailDraft, mailPreviewDocument } from "@/lib/site-ops-mail-state"
+import {
+  buildCustomMailCardHTML,
+  byteLength,
+  confirmMailDiscard,
+  defaultMailCardDraft,
+  leaveMailDraft,
+  MAIL_TEMPLATE_VARIABLES,
+  mailPreviewDocument,
+} from "@/lib/site-ops-mail-state"
 import type {
   MailCopySource,
   MailTemplateCategory,
@@ -40,18 +49,6 @@ const categoryTones: Record<MailTemplateCategory, string> = {
   reactivation: "border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300",
   announcement: "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
 }
-
-const variables: MailTemplateVar[] = [
-  "SiteName",
-  "SiteURL",
-  "UserID",
-  "EmailMasked",
-  "BalanceUSD",
-  "PlanName",
-  "ExpiresDate",
-  "ExpiresInDays",
-  "TodayDate",
-]
 
 const empty: MailTemplateView = {
   id: 0,
@@ -83,7 +80,7 @@ export function MailPreview({ preview }: { preview: MailTemplatePreview }) {
       <div className="bg-muted/20 p-3">
         <iframe
           title="邮件 HTML 安全预览"
-          className="h-72 w-full rounded-lg border bg-white shadow-xs"
+          className="h-96 w-full rounded-lg border bg-white shadow-xs"
           sandbox=""
           referrerPolicy="no-referrer"
           srcDoc={mailPreviewDocument(preview.preview_html)}
@@ -427,19 +424,47 @@ export function MailTemplates({
 
               {/* 变量插入条 */}
               <div className="space-y-1.5 rounded-xl border bg-muted/25 p-3">
-                <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                  <Sparkles className="size-3" />
-                  <span>点击插入动态变量（将插入当前光标所在的主题或正文框）</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Sparkles className="size-3" />
+                    <span>点击插入客户动态变量（将插入当前光标所在的主题或正文框）</span>
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={async () => {
+                      if (form.html_body.trim()) {
+                        const ok = await confirm({
+                          title: "套用标准卡片骨架？",
+                          description: "将以当前分类对应的安全 HTML 卡片替换现有 HTML 正文（未保存前不会影响线上模板）。",
+                          confirmLabel: "套用骨架",
+                        })
+                        if (!ok) return
+                      }
+                      const draft = defaultMailCardDraft(form.category)
+                      update({
+                        subject: form.subject.trim() || `{{.SiteName}} ${draft.badge}`,
+                        html_body: buildCustomMailCardHTML(draft),
+                      })
+                    }}
+                  >
+                    <LayoutTemplate className="size-3" />
+                    套用标准卡片骨架
+                  </Button>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {variables.map((v) => (
+                  {MAIL_TEMPLATE_VARIABLES.map((v) => (
                     <button
-                      key={v}
+                      key={v.key}
                       type="button"
-                      onClick={() => insert(v)}
-                      className="rounded-md border bg-background px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:border-primary/50 hover:bg-primary/5 hover:text-primary"
+                      title={`${v.desc}（{{.${v.key}}}）`}
+                      onClick={() => insert(v.key)}
+                      className="inline-flex items-center gap-1 rounded-md border bg-background px-2 py-0.5 text-[11px] text-foreground transition-colors hover:border-primary/50 hover:bg-primary/5 hover:text-primary"
                     >
-                      {"{{." + v + "}}"}
+                      <span className="font-medium">{v.label}</span>
+                      <span className="font-mono text-[10px] text-muted-foreground">{"{{." + v.key + "}}"}</span>
                     </button>
                   ))}
                 </div>
@@ -449,7 +474,7 @@ export function MailTemplates({
                 <span className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
                   <span className="inline-flex items-center gap-1.5">
                     <Code2 className="size-3.5" />
-                    HTML 正文
+                    HTML 正文（安全白名单内联卡片，支持表格布局与常见配色样式）
                   </span>
                   <span className={`font-mono text-[11px] tabular-nums ${htmlBytes > htmlLimit ? "font-semibold text-destructive" : ""}`}>
                     {htmlBytes.toLocaleString()} / {htmlLimit.toLocaleString()} B

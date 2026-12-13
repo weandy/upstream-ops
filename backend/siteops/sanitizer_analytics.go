@@ -67,7 +67,7 @@ func SanitizeSafeLabel(raw string, n int, fallback string) string {
 		return r
 	}, raw)), " ")
 	low := strings.ToLower(clean)
-	if clean == "" || strings.Contains(clean, "@") || reportEmailPattern.MatchString(clean) || strings.Contains(low, "http://") || strings.Contains(low, "https://") || strings.Contains(SanitizeErrorText(clean, len(clean)+1), "[redacted]") {
+	if clean == "" || strings.Contains(low, "http://") || strings.Contains(low, "https://") || strings.Contains(SanitizeErrorText(clean, len(clean)+1), "[redacted]") {
 		return fallback
 	}
 	r := []rune(clean)
@@ -164,13 +164,33 @@ func projectDirectoryPage[W, T any](raw []byte, requestedPage, limit int, keys [
 }
 
 type userWire struct {
-	ID          int64      `json:"id"`
-	Email       string     `json:"email"`
-	Status      string     `json:"status"`
-	Role        string     `json:"role"`
-	CreatedAt   *time.Time `json:"created_at"`
-	Balance     *float64   `json:"balance"`
-	Concurrency *int       `json:"concurrency"`
+	ID                   int64      `json:"id"`
+	Email                string     `json:"email"`
+	Status               string     `json:"status"`
+	Role                 string     `json:"role"`
+	CreatedAt            *time.Time `json:"created_at"`
+	Balance              *float64   `json:"balance"`
+	Concurrency          *int       `json:"concurrency"`
+	AllowedGroups        []int64    `json:"allowed_groups"`
+	RestrictPublicGroups bool       `json:"restrict_public_groups"`
+}
+
+func cleanPositiveIDs(raw []int64) []int64 {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[int64]bool, len(raw))
+	out := make([]int64, 0, len(raw))
+	for _, id := range raw {
+		if id > 0 && id <= MailMaxSafeID && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func ParseUsersPage(raw []byte) (AnalyticsPage[SanitizedAnalyticsUser], error) {
@@ -178,7 +198,8 @@ func ParseUsersPage(raw []byte) (AnalyticsPage[SanitizedAnalyticsUser], error) {
 }
 func parseUsersPage(raw []byte, page int) (AnalyticsPage[SanitizedAnalyticsUser], error) {
 	return projectDirectoryPage(raw, page, 100, []string{"items", "users", "rows", "list"}, func(w userWire) (SanitizedAnalyticsUser, bool) {
-		return SanitizedAnalyticsUser{w.ID, SanitizeEmailDisplay(w.Email), MaskEmailStrict(w.Email), enum(w.Role, "admin", "user", "member"), enum(w.Status, "active", "disabled", "banned", "inactive"), w.CreatedAt, w.Balance, w.Concurrency}, w.ID > 0
+		displayEmail := SanitizeEmailDisplay(w.Email)
+		return SanitizedAnalyticsUser{w.ID, displayEmail, displayEmail, enum(w.Role, "admin", "user", "member"), enum(w.Status, "active", "disabled", "banned", "inactive"), w.CreatedAt, w.Balance, w.Concurrency}, w.ID > 0
 	})
 }
 
@@ -301,7 +322,8 @@ func parseSubscriptionsPage(raw []byte, page int) (AnalyticsPage[SanitizedSubscr
 		if email == "" {
 			email = w.UserEmail
 		}
-		return SanitizedSubscription{w.ID, w.UserID, w.GroupID, SanitizeEmailDisplay(email), MaskEmailStrict(email), enum(w.Status, "active", "expired", "revoked", "cancelled", "inactive"), w.StartsAt, w.ExpiresAt, w.RevokedAt, g, listWindow(g.DailyLimitUSD, w.Daily, w.DailyStart), listWindow(g.WeeklyLimitUSD, w.Weekly, w.WeeklyStart), listWindow(g.MonthlyLimitUSD, w.Monthly, w.MonthlyStart)}, w.ID > 0 && w.UserID > 0 && w.GroupID > 0
+		displayEmail := SanitizeEmailDisplay(email)
+		return SanitizedSubscription{w.ID, w.UserID, w.GroupID, displayEmail, displayEmail, enum(w.Status, "active", "expired", "revoked", "cancelled", "inactive"), w.StartsAt, w.ExpiresAt, w.RevokedAt, g, listWindow(g.DailyLimitUSD, w.Daily, w.DailyStart), listWindow(g.WeeklyLimitUSD, w.Weekly, w.WeeklyStart), listWindow(g.MonthlyLimitUSD, w.Monthly, w.MonthlyStart)}, w.ID > 0 && w.UserID > 0 && w.GroupID > 0
 	})
 }
 

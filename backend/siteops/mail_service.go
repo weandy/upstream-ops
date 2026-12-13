@@ -82,7 +82,7 @@ func (m *MailSite) Overview(mode MailSecurityMode) (out MailOverview, err error)
 	out = MailOverview{SecurityMode: mode, Generation: m.key.Generation, CredGen: m.key.CredGen, TemplateCount: int(rows.TemplateCount), SuppressionCount: int(rows.SuppressionCount), CopyableSources: []MailCopySource{}}
 	if rows.SMTP != nil {
 		out.SMTPReady = true
-		out.SMTPFromMasked = rows.SMTP.FromMasked
+		out.SMTPFromMasked = m.displayFromEmail(*rows.SMTP)
 	}
 	if rows.ActiveBatch != nil {
 		v := batchView(*rows.ActiveBatch)
@@ -105,6 +105,14 @@ func (m *MailSite) Overview(mode MailSecurityMode) (out MailOverview, err error)
 	return
 }
 
+func (m *MailSite) displayFromEmail(r storage.SiteOpsMailSMTP) string {
+	if strings.Contains(r.FromMasked, "***") || strings.TrimSpace(r.FromMasked) == "" {
+		if ident, _, err := m.smtpSecrets(r); err == nil && ident.FromEmail != "" {
+			return ident.FromEmail
+		}
+	}
+	return r.FromMasked
+}
 func smtpView(r storage.SiteOpsMailSMTP) MailSMTPView {
 	return MailSMTPView{Revision: r.Revision, Host: r.Host, Port: r.Port, TLSMode: MailTLSMode(r.TLSMode), AuthMode: MailAuthMode(r.AuthMode), FromName: r.FromName, FromMasked: r.FromMasked, HasUsername: r.HasUsername, HasPassword: r.HasPassword, ReplyTo: r.ReplyTo, UnsubscribeURL: r.UnsubscribeURL, RatePerMinute: r.RatePerMinute, MaxConcurrency: r.MaxConcurrency, ReconnectEvery: r.ReconnectEvery}
 }
@@ -112,6 +120,9 @@ func (m *MailSite) SMTP() (MailSMTPView, error) {
 	r, e := m.store.GetMailSMTP(m.ctx, m.key)
 	if errors.Is(e, ErrMailResourceNotFound) {
 		return MailSMTPView{Port: 465, TLSMode: MailTLSModeImplicit, AuthMode: MailAuthModeAuto, RatePerMinute: 30, MaxConcurrency: 1, ReconnectEvery: 50}, nil
+	}
+	if e == nil {
+		r.FromMasked = m.displayFromEmail(r)
 	}
 	return smtpView(r), e
 }
@@ -161,7 +172,7 @@ func (m *MailSite) sealSMTP(r *storage.SiteOpsMailSMTP, ident MailSMTPIdentity, 
 		return ErrMailInvalidInput
 	}
 	r.InstanceID, r.TargetBinding = m.key.InstanceID, m.key.TargetBinding
-	r.FromMasked = *MaskEmailStrict(addr)
+	r.FromMasked = addr
 	r.HasUsername, r.HasPassword = ident.Username != "", password != ""
 	r.IdentityCipher, e = SealMailSMTPIdentity(m.s.deps.Cipher, *r, ident)
 	if e != nil {
@@ -364,7 +375,7 @@ func (m *MailSite) PreviewTemplate(in MailTemplatePreviewInput) (MailTemplatePre
 	}
 	vars := m.staticVars(time.Now())
 	vars.UserID = "U#1042"
-	vars.EmailMasked = "d***@example.com"
+	vars.EmailMasked = "demo@example.com"
 	vars.BalanceUSD = "$28.50"
 	vars.PlanName = "示例套餐"
 	vars.ExpiresDate = vars.TodayDate
@@ -417,11 +428,11 @@ func (m *MailSite) Candidates(page int) (out MailCandidatePage, err error) {
 		return
 	}
 	r, _, err := m.s.deps.MailClient.FetchMailUsersPage(m.ctx, target, page, func(_ MailDirectoryUser, email string) (MailAddressProjection, error) {
-		masked := MaskEmailStrict(email)
-		if masked == nil {
+		addr, normErr := NormalizeBareEmail(email)
+		if normErr != nil {
 			return MailAddressProjection{}, nil
 		}
-		return MailAddressProjection{EmailMasked: *masked}, nil
+		return MailAddressProjection{EmailMasked: addr}, nil
 	})
 	if err != nil {
 		return
@@ -449,7 +460,17 @@ func (m *MailSite) Groups() ([]MailGroupOption, error) {
 	out := []MailGroupOption{}
 	for _, r := range rows {
 		if r.ID > 0 && r.ID <= MailMaxSafeID {
-			out = append(out, MailGroupOption{r.ID, r.Name})
+			subType := ""
+			if r.SubscriptionType != nil {
+				subType = *r.SubscriptionType
+			}
+			exclusive := r.IsExclusive != nil && *r.IsExclusive
+			out = append(out, MailGroupOption{
+				ID:               r.ID,
+				Name:             r.Name,
+				SubscriptionType: subType,
+				IsExclusive:      exclusive,
+			})
 		}
 	}
 	return out, nil
@@ -495,6 +516,7 @@ func sortedUnique[T cmp.Ordered](in []T) []T {
 }
 func canonicalAudience(a MailAudienceSpec) MailAudienceSpec {
 	a.UserIDs = sortedUnique(a.UserIDs)
+	a.ExcludeUserIDs = sortedUnique(a.ExcludeUserIDs)
 	a.GroupIDs = sortedUnique(a.GroupIDs)
 	a.Tags = sortedUnique(a.Tags)
 	a.ActivityStates = sortedUnique(a.ActivityStates)
@@ -542,10 +564,53 @@ func (m *MailSite) CreateBatch(in CreateMailBatchInput) (out MailBatchView, repl
 	if err = ValidateMailAudience(in.Audience); err != nil {
 		return
 	}
+	in.Audience = canonicalAudience(in.Audience)
+	if in.CustomContent != nil {
+		if in.TemplateID != 0 || in.TemplateRevision != 0 {
+			return out, false, ErrMailInvalidInput
+		}
+		clean, _, vErr := ValidateMailTemplate(MailTemplatePreviewInput{
+			Subject:  in.CustomContent.Subject,
+			HTMLBody: in.CustomContent.HTMLBody,
+			TextBody: in.CustomContent.TextBody,
+		})
+		if vErr != nil {
+			return out, false, vErr
+		}
+		now := time.Now().UTC()
+		if _, vErr = RenderMailTemplate(clean, m.staticVars(now)); vErr != nil {
+			return out, false, vErr
+		}
+		if in.CustomContent.Category != "" && !slices.Contains([]MailTemplateCategory{
+			MailTemplateCategoryMarketing,
+			MailTemplateCategoryRenewal,
+			MailTemplateCategoryReactivation,
+			MailTemplateCategoryAnnouncement,
+		}, in.CustomContent.Category) {
+			return out, false, ErrMailInvalidInput
+		}
+		name := SanitizeSafeLabel(in.CustomContent.Name, 96, "自定义通知")
+		in.CustomContent = &MailCustomContent{
+			Name:     name,
+			Category: in.CustomContent.Category,
+			Subject:  clean.Subject,
+			HTMLBody: clean.HTMLBody,
+			TextBody: clean.TextBody,
+		}
+		p, pErr := m.batchParams(in.MailScopeInput, in.RequestID, in.SMTPRevision, MailBatchMode(in.Audience.Mode), in)
+		if pErr != nil {
+			return out, false, pErr
+		}
+		p.TemplateID, p.TemplateRevision, p.TemplateName = 0, 0, name
+		p.SnapshotJSON = m.snapshot(clean.Subject, clean.HTMLBody, clean.TextBody, p.Now)
+		a, _ := json.Marshal(in.Audience)
+		p.AudienceJSON = string(a)
+		r, sErr := m.submit(p)
+		return batchView(r.Batch), r.IdempotentReplay, sErr
+	}
 	if in.TemplateID == 0 || uint64(in.TemplateID) > MailMaxSafeID || in.TemplateRevision < 1 || in.TemplateRevision > MailMaxSafeID {
 		return out, false, ErrMailInvalidInput
 	}
-	in.Audience = canonicalAudience(in.Audience)
 	p, err := m.batchParams(in.MailScopeInput, in.RequestID, in.SMTPRevision, MailBatchMode(in.Audience.Mode), in)
 	if err != nil {
 		return

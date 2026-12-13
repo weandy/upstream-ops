@@ -297,7 +297,7 @@ func (j *mailJob) deliver(ctx context.Context, m *MailSite, lane *MailDeliveryLa
 	if e != nil {
 		return MailItemStatusFailed, MailSMTPFailure{Stage: MailSMTPStageConfig, Code: ErrCodeMailCryptoUnavailable}
 	}
-	v := MailTemplateVars{SiteName: snap.SiteName, SiteURL: snap.SiteURL, TodayDate: snap.Date, UserID: fmt.Sprintf("U#%d", item.UserID), EmailMasked: item.EmailMasked, BalanceUSD: payload.Vars.BalanceUSD, PlanName: payload.Vars.PlanName, ExpiresDate: payload.Vars.ExpiresDate, ExpiresInDays: payload.Vars.ExpiresInDays}
+	v := MailTemplateVars{SiteName: snap.SiteName, SiteURL: snap.SiteURL, TodayDate: snap.Date, UserID: fmt.Sprintf("U#%d", item.UserID), EmailMasked: payload.Email, BalanceUSD: payload.Vars.BalanceUSD, PlanName: payload.Vars.PlanName, ExpiresDate: payload.Vars.ExpiresDate, ExpiresInDays: payload.Vars.ExpiresInDays}
 	msg, e := RenderMailTemplate(snap.template(), v)
 	var body []byte
 	if e == nil {

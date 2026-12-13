@@ -70,7 +70,8 @@ func TestAnalyticsProjectionAndPrivacyCanaries(t *testing.T) {
 					t.Fatal(err)
 				}
 				allowBusinessFields := tc.name == "ParseUsersPage" || tc.name == "ParseSubscriptionsPage" ||
-					tc.name == "ParseUserAPIKeysPage" || tc.name == "ParseBackupsList"
+					tc.name == "ParseUserAPIKeysPage" || tc.name == "ParseBackupsList" ||
+					tc.name == "ParseGroupsAll" || tc.name == "ParseDashboardModels" || tc.name == "ParseDashboardGroups"
 				if allowBusinessFields {
 					noSecretCanaries(t, b)
 				} else {
@@ -174,8 +175,8 @@ func TestAnalyticsPersistedBusinessFieldsAndSecretProjection(t *testing.T) {
 	if result.User.Email == nil || *result.User.Email != "alice.chen@portal.example.com" {
 		t.Fatal("display email missing")
 	}
-	if result.User.EmailMasked == nil || *result.User.EmailMasked != "al***n@portal.example.com" {
-		t.Fatal("masked email missing")
+	if result.User.EmailMasked == nil || *result.User.EmailMasked != "alice.chen@portal.example.com" {
+		t.Fatalf("expected unmasked email in email_masked field, got %v", result.User.EmailMasked)
 	}
 	lights, err := svc.GetAnalyticsLights(ctx, inst.ID, false)
 	if err != nil {

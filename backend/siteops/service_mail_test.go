@@ -405,3 +405,134 @@ func TestMailOverviewOnlyIncludesConfiguredSMTPSources(t *testing.T) {
 		}
 	}
 }
+
+func TestMailGroupsExposeSubscriptionTypeAndExclusive(t *testing.T) {
+	h := newMailHarness(t)
+	h.s.deps.MailClient = &audienceFixture{
+		groups: []SanitizedGroupInfo{
+			{ID: 4, Name: "OpenAI(走余额)", SubscriptionType: ptr("standard"), IsExclusive: ptr(true), Status: "active"},
+			{ID: 10, Name: "CHATGPT(走订阅)", SubscriptionType: ptr("subscription"), IsExclusive: ptr(true), Status: "active"},
+			{ID: 21, Name: "DeepSeek分组", SubscriptionType: ptr("standard"), IsExclusive: ptr(false), Status: "active"},
+		},
+	}
+	got, err := h.Groups()
+	if err != nil || len(got) != 3 {
+		t.Fatalf("Groups: err=%v got=%+v", err, got)
+	}
+	if got[0].SubscriptionType != "standard" || !got[0].IsExclusive {
+		t.Fatalf("group 4 metadata mismatch: %+v", got[0])
+	}
+	if got[1].SubscriptionType != "subscription" || !got[1].IsExclusive {
+		t.Fatalf("group 10 metadata mismatch: %+v", got[1])
+	}
+	if got[2].SubscriptionType != "standard" || got[2].IsExclusive {
+		t.Fatalf("group 21 metadata mismatch: %+v", got[2])
+	}
+}
+
+func TestMailCreateBatchWithCustomContentAndExclusions(t *testing.T) {
+	h := newMailHarness(t)
+	h.startWorker(t)
+	in := CreateMailBatchInput{
+		MailScopeInput: h.scope,
+		RequestID:      uuid.NewString(),
+		SMTPRevision:   1,
+		Audience: MailAudienceSpec{
+			Mode:           MailAudienceModeAll,
+			ExcludeUserIDs: []int64{2, 4},
+		},
+		CustomContent: &MailCustomContent{
+			Name:     "临时维护通知",
+			Subject:  "{{.SiteName}} 维护通知",
+			HTMLBody: `<p>您好，账号 {{.EmailMasked}}，我们将于 {{.TodayDate}} 维护。</p><a href="{{.SiteURL}}">查看站点</a>`,
+		},
+	}
+	batch, replay, err := h.CreateBatch(in)
+	if err != nil || replay || batch.TemplateID != 0 || batch.TemplateName != "临时维护通知" {
+		t.Fatalf("CreateBatch custom: batch=%+v replay=%v err=%v", batch, replay, err)
+	}
+	done := h.wait(t, batch.ID)
+	if done.Status != MailBatchStatusCompleted || done.RecipientCount != 2 || done.SentCount != 2 || done.ExcludedCount != 2 {
+		t.Fatalf("custom batch completion: %+v", done)
+	}
+	if len(h.smtp.recipients) != 2 {
+		t.Fatalf("expected 2 individual recipients, got %v", h.smtp.recipients)
+	}
+	for _, r := range h.smtp.recipients {
+		if r == "two@example.com" || r == "four@example.com" {
+			t.Fatalf("excluded recipient received mail: %s", r)
+		}
+	}
+
+	// 非法自定义模板变量必须拒绝
+	bad := in
+	bad.RequestID = uuid.NewString()
+	bad.CustomContent = &MailCustomContent{
+		Subject:  "坏模板",
+		HTMLBody: "<p>{{.NotAllowed}}</p>",
+	}
+	if _, _, err := h.CreateBatch(bad); !errors.Is(err, ErrMailTemplateInvalid) {
+		t.Fatalf("expected ErrMailTemplateInvalid, got %v", err)
+	}
+}
+
+func TestEnsureMailBuiltinTemplatesUpgradesUntouchedLegacyOnly(t *testing.T) {
+	h := newMailHarness(t)
+	// 清空当前内置模板并手动写入模拟的旧版占位模板（1 条已改过，1 条未改过）
+	if err := h.db.Where("instance_id = ?", h.inst.ID).Delete(&storage.SiteOpsMailTemplate{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	legacyUntouched := storage.SiteOpsMailTemplate{
+		InstanceID:    h.inst.ID,
+		TargetBinding: h.key.TargetBinding,
+		TemplateKey:   "builtin:reactivation",
+		Revision:      1,
+		Name:          "余额提醒",
+		Category:      "reactivation",
+		Subject:       "{{.SiteName}} 账户余额提醒",
+		HTMLBody:      `<table role="presentation" width="100%"><tr><td style="padding: 24px; background-color: #f3f6fa"><h2>{{.SiteName}}</h2><p>您的账户余额为 {{.BalanceUSD}}。欢迎回来查看服务。</p><a href="{{.SiteURL}}" style="color: #245abc">访问站点</a></td></tr></table>`,
+		IsBuiltIn:     true,
+	}
+	legacyEdited := storage.SiteOpsMailTemplate{
+		InstanceID:    h.inst.ID,
+		TargetBinding: h.key.TargetBinding,
+		TemplateKey:   "builtin:marketing_promo",
+		Revision:      2,
+		Name:          "自定义活动通知",
+		Category:      "marketing",
+		Subject:       "我的自定义标题",
+		HTMLBody:      `<p>我的自定义正文</p>`,
+		IsBuiltIn:     true,
+	}
+	if err := h.db.Create(&legacyUntouched).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.Create(&legacyEdited).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.store.EnsureMailBuiltinTemplates(h.ctx, h.key, BuiltinMailTemplates(h.key)); err != nil {
+		t.Fatal(err)
+	}
+
+	var rows []storage.SiteOpsMailTemplate
+	if err := h.db.Where("instance_id = ?", h.inst.ID).Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]storage.SiteOpsMailTemplate{}
+	for _, r := range rows {
+		byKey[r.TemplateKey] = r
+	}
+	if len(byKey) != 4 {
+		t.Fatalf("expected 4 builtin templates after ensure, got %d", len(byKey))
+	}
+	if !strings.Contains(byKey["builtin:reactivation"].HTMLBody, "max-width: 560px") {
+		t.Fatalf("untouched legacy template should be upgraded: %s", byKey["builtin:reactivation"].HTMLBody)
+	}
+	if byKey["builtin:marketing_promo"].Subject != "我的自定义标题" || byKey["builtin:marketing_promo"].HTMLBody != "<p>我的自定义正文</p>" {
+		t.Fatalf("edited builtin template must not be overwritten: %+v", byKey["builtin:marketing_promo"])
+	}
+	if _, ok := byKey["builtin:service_announcement"]; !ok {
+		t.Fatalf("new announcement builtin template missing")
+	}
+}

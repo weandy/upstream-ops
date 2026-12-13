@@ -24,8 +24,7 @@ func NormalizeBareEmail(raw string) (string, error) {
 		}
 	}
 	email := local + "@" + strings.ToLower(domain)
-	mask := MaskEmailStrict(email)
-	if mask == nil || strings.EqualFold(*mask, email) || len(*mask) > 160 {
+	if SanitizeEmailDisplay(email) == nil {
 		return "", ErrMailInvalidInput
 	}
 	return email, nil
@@ -170,7 +169,7 @@ func ProjectMailItem(c *crypto.Cipher, s storage.MailScopeKey, seed []byte, batc
 	if err != nil {
 		return MailAddressProjection{}, err
 	}
-	out := MailAddressProjection{EmailHash: hash, EmailMasked: *MaskEmailStrict(addr)}
+	out := MailAddressProjection{EmailHash: hash, EmailMasked: addr}
 	if batch != 0 {
 		out.PayloadCipher, err = sealMail(c, itemBinding(s, batch, user, hash), sealedMailObject{Email: addr, Vars: &vars})
 	}

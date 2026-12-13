@@ -30,7 +30,7 @@ const (
 	MailMaxReconnectEvery       = 200
 	MailMaxProcessConnections   = 8
 	MailPreviewMaxPages         = 5
-	MailPreviewMaxSamples       = 20
+	MailPreviewMaxSamples       = 200
 	MailPreviewTimeout          = 5 * time.Second
 	MailTestTimeout             = 20 * time.Second
 	MailDialTimeout             = 5 * time.Second
@@ -410,13 +410,16 @@ type MailCandidatePage struct {
 }
 
 type MailGroupOption struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
+	ID               int64  `json:"id"`
+	Name             string `json:"name"`
+	SubscriptionType string `json:"subscription_type,omitempty"`
+	IsExclusive      bool   `json:"is_exclusive,omitempty"`
 }
 
 type MailAudienceSpec struct {
 	Mode           MailAudienceMode    `json:"mode"`
 	UserIDs        []int64             `json:"user_ids,omitempty"`
+	ExcludeUserIDs []int64             `json:"exclude_user_ids,omitempty"`
 	GroupIDs       []int64             `json:"group_ids,omitempty"`
 	Tags           []MailSegmentTag    `json:"tags,omitempty"`
 	ActivityStates []MailActivityState `json:"activity_states,omitempty"`
@@ -443,13 +446,22 @@ type MailAudiencePreview struct {
 	Samples         []MailAudienceSample `json:"samples"`
 }
 
+type MailCustomContent struct {
+	Name     string               `json:"name,omitempty"`
+	Category MailTemplateCategory `json:"category,omitempty"`
+	Subject  string               `json:"subject"`
+	HTMLBody string               `json:"html_body"`
+	TextBody string               `json:"text_body,omitempty"`
+}
+
 type CreateMailBatchInput struct {
 	MailScopeInput
-	RequestID        string           `json:"request_id"`
-	SMTPRevision     int64            `json:"smtp_revision"`
-	TemplateID       uint             `json:"template_id"`
-	TemplateRevision int64            `json:"template_revision"`
-	Audience         MailAudienceSpec `json:"audience"`
+	RequestID        string             `json:"request_id"`
+	SMTPRevision     int64              `json:"smtp_revision"`
+	TemplateID       uint               `json:"template_id,omitempty"`
+	TemplateRevision int64              `json:"template_revision,omitempty"`
+	CustomContent    *MailCustomContent `json:"custom_content,omitempty"`
+	Audience         MailAudienceSpec   `json:"audience"`
 }
 
 type MailBatchView struct {
@@ -617,12 +629,14 @@ type MailAddressProjection struct {
 type MailProjectAddress func(user MailDirectoryUser, email string) (MailAddressProjection, error)
 
 type MailDirectoryUser struct {
-	ID               int64
-	Role, Status     string
-	BalanceUSD       *float64
-	CreatedAt        *time.Time
-	ConcurrencyLimit *int
-	Address          MailAddressProjection
+	ID                   int64
+	Role, Status         string
+	BalanceUSD           *float64
+	CreatedAt            *time.Time
+	ConcurrencyLimit     *int
+	AllowedGroups        []int64
+	RestrictPublicGroups bool
+	Address              MailAddressProjection
 }
 
 type MailDirectorySubscription struct {

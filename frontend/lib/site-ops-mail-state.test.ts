@@ -3,7 +3,10 @@ import test from "node:test"
 import type { MailBatchStatus, SiteOpsMailDraft } from "./site-ops-mail-types"
 
 const { mailRequestId, mailPreviewDocument, mailPollDelay, activeMailBatch, matchesMailDraft, clearMailDraft,
-  leaveMailDraft, audienceError, audienceEstimate, positiveIds, byteLength, toggleValue }: typeof import("./site-ops-mail-state") =
+  leaveMailDraft, audienceError, audienceEstimate, positiveIds, byteLength, toggleValue,
+  isEmptyCompletedMailBatch, canSubmitMailEstimate, mailGroupBadgeLabel,
+  MAIL_TEMPLATE_VARIABLES, defaultMailCardDraft, buildCustomMailCardHTML,
+  excludeAudienceUser, restoreAudienceUser, parseManualUserIds }: typeof import("./site-ops-mail-state") =
   await import(new URL("./site-ops-mail-state.ts", import.meta.url).href)
 
 test("预览文档在服务端正文前应用固定 CSP，仅允许内联样式", () => {
@@ -71,4 +74,70 @@ test("区别估算与完整干跑，计入重复和退订；模板大小按 UTF-
   assert.match(audienceEstimate({ ...result, is_estimate: false }), /^干跑匹配 4 人/)
   assert.equal(byteLength("A中🙂"), 8)
   assert.equal(byteLength("中".repeat(8192)), 24576)
+})
+
+test("空批次判定、0 人干跑提交拦截与分组类型标签", () => {
+  assert.equal(isEmptyCompletedMailBatch({ status: "completed", recipient_count: 0 }), true)
+  assert.equal(isEmptyCompletedMailBatch({ status: "completed", recipient_count: 3 }), false)
+  assert.equal(isEmptyCompletedMailBatch({ status: "preparing", recipient_count: 0 }), false)
+  assert.equal(isEmptyCompletedMailBatch({ status: "failed", recipient_count: 0 }), false)
+
+  assert.equal(canSubmitMailEstimate(undefined), true)
+  assert.equal(canSubmitMailEstimate({ recipient_count: 0, excluded_count: 39, duplicate_count: 0, suppressed_count: 0, samples: [], is_estimate: false }), false)
+  assert.equal(canSubmitMailEstimate({ recipient_count: 0, excluded_count: 500, duplicate_count: 0, suppressed_count: 0, samples: [], is_estimate: true }), true)
+  assert.equal(canSubmitMailEstimate({ recipient_count: 4, excluded_count: 35, duplicate_count: 0, suppressed_count: 0, samples: [], is_estimate: false }), true)
+
+  assert.equal(mailGroupBadgeLabel({ id: 10, name: "CHATGPT", subscription_type: "subscription", is_exclusive: true }), "订阅")
+  assert.equal(mailGroupBadgeLabel({ id: 4, name: "OpenAI", subscription_type: "standard", is_exclusive: true }), "专属按量")
+  assert.equal(mailGroupBadgeLabel({ id: 21, name: "DeepSeek", subscription_type: "standard", is_exclusive: false }), "公开按量")
+  assert.equal(mailGroupBadgeLabel({ id: 99, name: "Legacy" }), "")
+})
+
+test("受众二次剔除校验、剔除恢复与手填 ID 解析", () => {
+  assert.equal(audienceError({ mode: "groups", group_ids: [4], exclude_user_ids: [10, 20] }), "")
+  assert.ok(audienceError({ mode: "groups", group_ids: [4], exclude_user_ids: [10, 10] }))
+  assert.ok(audienceError({ mode: "all", exclude_user_ids: [0] }))
+  const tooMany = Array.from({ length: 501 }, (_, i) => i + 1)
+  assert.ok(audienceError({ mode: "all", exclude_user_ids: tooMany }))
+
+  const afterExclude = excludeAudienceUser({ mode: "groups", group_ids: [4] }, 35)
+  assert.deepEqual(afterExclude.exclude_user_ids, [35])
+  const afterDup = excludeAudienceUser(afterExclude, 35)
+  assert.deepEqual(afterDup.exclude_user_ids, [35])
+  const afterRestore = restoreAudienceUser(afterDup, 35)
+  assert.equal(afterRestore.exclude_user_ids, undefined)
+
+  // 指定客户模式下，剔除直接从 user_ids 移除
+  const selectedRemoved = excludeAudienceUser({ mode: "selected", user_ids: [1, 2, 3] }, 2)
+  assert.deepEqual(selectedRemoved.user_ids, [1, 3])
+  assert.equal(selectedRemoved.exclude_user_ids, undefined)
+
+  assert.deepEqual(parseManualUserIds("#12, 34\n#12 56；abc -3 0"), [12, 34, 56])
+})
+
+test("可视化卡片 HTML 生成器转义特殊字符、保留动态变量并符合安全白名单", () => {
+  assert.equal(MAIL_TEMPLATE_VARIABLES.length, 9)
+  assert.ok(MAIL_TEMPLATE_VARIABLES.some((item) => item.key === "BalanceUSD" && item.label.includes("余额")))
+
+  const draft = defaultMailCardDraft("announcement")
+  draft.headline = "线路维护 <重要> & 升级"
+  draft.body = "第一段：你好 {{.EmailMasked}}\n第二行补充\n\n第二段：余额 {{.BalanceUSD}}"
+  draft.highlights = [
+    { label: "维护窗口", value: "{{.TodayDate}} 02:00-02:30" },
+    { label: "", value: "" },
+  ]
+  draft.ctaLabel = "进入控制台"
+  draft.ctaUrl = "javascript:alert(1)"
+  const html = buildCustomMailCardHTML(draft)
+
+  assert.ok(html.includes("&lt;重要&gt; &amp; 升级"))
+  assert.ok(html.includes("{{.EmailMasked}}"))
+  assert.ok(html.includes("{{.BalanceUSD}}"))
+  assert.ok(html.includes("第一段：你好 {{.EmailMasked}}<br/>第二行补充"))
+  assert.ok(html.includes("维护窗口"))
+  // 非法协议链接自动回退为 {{.SiteURL}}
+  assert.ok(html.includes('href="{{.SiteURL}}"'))
+  assert.ok(!html.includes("javascript:"))
+  assert.ok(!html.includes("<script"))
+  assert.ok(!html.includes("box-shadow"))
 })

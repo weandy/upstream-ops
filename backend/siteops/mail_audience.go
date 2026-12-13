@@ -120,6 +120,9 @@ func ValidateMailAudience(spec MailAudienceSpec) error {
 	if spec.Mode != MailAudienceModeSelected && len(spec.UserIDs) > 0 || spec.Mode != MailAudienceModeGroups && len(spec.GroupIDs) > 0 || spec.Mode != MailAudienceModeSegment && len(spec.Tags)+len(spec.ActivityStates) > 0 {
 		return ErrMailInvalidInput
 	}
+	if len(spec.ExcludeUserIDs) > 0 && !validIDs(spec.ExcludeUserIDs, MailMaxSelectedUsers) {
+		return ErrMailInvalidInput
+	}
 	return nil
 }
 
@@ -401,9 +404,44 @@ func ResolveMailAudience(ctx context.Context, c MailAudienceClient, o MailAudien
 	result.Preview.IsEstimate = scan.estimate
 	return result, nil
 }
+func matchesMailGroups(u MailDirectoryUser, subs []SanitizedSubscription, groupIDs []int64, groups map[int64]SanitizedGroupInfo, now time.Time) bool {
+	if mailSubscription(subs, groupIDs, now) != nil {
+		return true
+	}
+	for _, gid := range groupIDs {
+		g, ok := groups[gid]
+		if !ok || g.SubscriptionType == nil {
+			continue
+		}
+		if *g.SubscriptionType != "standard" && *g.SubscriptionType != "balance" {
+			continue
+		}
+		isExclusive := g.IsExclusive != nil && *g.IsExclusive
+		if !isExclusive && !u.RestrictPublicGroups {
+			return true
+		}
+		if slices.Contains(u.AllowedGroups, gid) {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveMail(ctx context.Context, c MailAudienceClient, o MailAudienceOptions, scan *mailScan) (MailAudienceResult, error) {
 	var result MailAudienceResult
 	needs := segmentNeeds(o.Spec)
+	groupMeta := map[int64]SanitizedGroupInfo{}
+	if o.Spec.Mode == MailAudienceModeGroups {
+		groups, _, err := c.FetchAnalyticsGroups(ctx, o.Target)
+		if err != nil {
+			return result, mailDomainError(err)
+		}
+		for _, g := range groups {
+			if g.ID > 0 {
+				groupMeta[g.ID] = g
+			}
+		}
+	}
 	subs := map[int64][]SanitizedSubscription{}
 	wantSubs := needs.subscriptions() || o.Spec.Mode == MailAudienceModeGroups
 	for _, v := range o.UsedVars {
@@ -432,9 +470,13 @@ func resolveMail(ctx context.Context, c MailAudienceClient, o MailAudienceOption
 	for id := range o.RetryFailed {
 		remaining[id] = true
 	}
+	excludedIDs := map[int64]bool{}
+	for _, id := range o.Spec.ExcludeUserIDs {
+		excludedIDs[id] = true
+	}
 	targeted := o.Spec.Mode == MailAudienceModeSelected || o.RetryFailed != nil
 	project := func(u MailDirectoryUser, email string) (MailAddressProjection, error) {
-		if targeted && !remaining[u.ID] {
+		if (targeted && !remaining[u.ID]) || excludedIDs[u.ID] {
 			return MailAddressProjection{}, nil
 		}
 		sub := mailSubscription(subs[u.ID], o.Spec.GroupIDs, o.AsOf)
@@ -450,7 +492,7 @@ func resolveMail(ctx context.Context, c MailAudienceClient, o MailAudienceOption
 				continue
 			}
 			delete(remaining, u.ID)
-			if u.Status != "active" || u.Role != "user" && u.Role != "member" || u.Address.EmailHash == "" || o.RetryFailed != nil && o.RetryFailed[u.ID] != u.Address.EmailHash || o.Spec.Mode == MailAudienceModeGroups && mailSubscription(subs[u.ID], o.Spec.GroupIDs, o.AsOf) == nil {
+			if excludedIDs[u.ID] || u.Status != "active" || u.Role != "user" && u.Role != "member" || u.Address.EmailHash == "" || o.RetryFailed != nil && o.RetryFailed[u.ID] != u.Address.EmailHash || o.Spec.Mode == MailAudienceModeGroups && !matchesMailGroups(u, subs[u.ID], o.Spec.GroupIDs, groupMeta, o.AsOf) {
 				result.Counts.Excluded++
 				continue
 			}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -235,15 +236,32 @@ func (s *SiteOpsStore) CopyMailSMTP(ctx context.Context, p MailCopySMTPParams) (
 	return p.TargetSMTP, err
 }
 
+func isLegacyBuiltinMailHTML(html string) bool {
+	return strings.HasPrefix(html, `<table role="presentation" width="100%"><tr><td style="padding: 24px; background-color: #f3f6fa"><h2>{{.SiteName}}</h2>`) &&
+		strings.HasSuffix(html, `<a href="{{.SiteURL}}" style="color: #245abc">访问站点</a></td></tr></table>`)
+}
+
 func (s *SiteOpsStore) EnsureMailBuiltinTemplates(ctx context.Context, k MailScopeKey, rows []SiteOpsMailTemplate) error {
 	return s.mailScopeTx(ctx, k, func(tx *gorm.DB) error {
 		for _, row := range rows {
-			var n int64
-			if err := mailScopeRows(tx, k).Model(&SiteOpsMailTemplate{}).Where("template_key = ?", row.TemplateKey).Count(&n).Error; err != nil {
-				return err
-			}
-			if n != 0 {
+			var existing SiteOpsMailTemplate
+			err := mailOne(mailScopeRows(tx, k).Where("template_key = ?", row.TemplateKey), &existing)
+			if err == nil {
+				// 仅平滑升级从未被用户手动改过的旧版占位内置模板，已编辑过的一律保留。
+				if existing.IsBuiltIn && existing.Revision == 1 && existing.TextBody == "" && isLegacyBuiltinMailHTML(existing.HTMLBody) {
+					if uErr := tx.Model(&existing).Select("name", "category", "subject", "html_body", "updated_at").Updates(SiteOpsMailTemplate{
+						Name:     row.Name,
+						Category: row.Category,
+						Subject:  row.Subject,
+						HTMLBody: row.HTMLBody,
+					}).Error; uErr != nil {
+						return uErr
+					}
+				}
 				continue
+			}
+			if !errors.Is(err, ErrMailNotFound) {
+				return err
 			}
 			row.ID, row.InstanceID, row.TargetBinding, row.Revision, row.IsBuiltIn = 0, k.InstanceID, k.TargetBinding, 1, true
 			if err := tx.Create(&row).Error; err != nil {
@@ -488,7 +506,7 @@ func (s *SiteOpsStore) CreateMailBatch(ctx context.Context, p MailBatchCreatePar
 		if smtp.Revision != p.SMTPRevision {
 			return ErrMailRevisionMismatch
 		}
-		if p.Mode != "retry_failed" {
+		if p.Mode != "retry_failed" && (p.TemplateID != 0 || p.TemplateRevision != 0) {
 			var tpl SiteOpsMailTemplate
 			if err = mailOne(mailScopeRows(tx, p.Scope).Select("revision").Where("id = ?", p.TemplateID), &tpl); err != nil {
 				return err
@@ -592,7 +610,7 @@ func recountMail(tx *gorm.DB, b *SiteOpsMailBatch, now time.Time, newSuppressed 
 		}
 		b.FinishedAt, b.ActiveSlot, b.LeaseUntil, b.Owner = &now, nil, nil, ""
 		fields["status"], fields["finished_at"], fields["active_slot"], fields["lease_until"], fields["owner"] = b.Status, now.UTC(), nil, nil, ""
-		if b.Mode == "selected" {
+		if b.Mode == "selected" || strings.Contains(b.AudienceJSON, `"exclude_user_ids"`) {
 			b.AudienceJSON = ""
 			fields["audience_json"] = ""
 		}

@@ -283,6 +283,7 @@ var ErrAnalyticsResourceNotFound = errors.New("site-ops analytics resource not f
 
 type SanitizedGroupInfo struct {
 	SubscriptionType *string  `json:"subscription_type,omitempty"`
+	IsExclusive      *bool    `json:"is_exclusive,omitempty"`
 	RateMultiplier   *float64 `json:"rate_multiplier,omitempty"`
 	DailyLimitUSD    *float64 `json:"daily_limit_usd,omitempty"`
 	WeeklyLimitUSD   *float64 `json:"weekly_limit_usd,omitempty"`

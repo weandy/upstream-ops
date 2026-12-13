@@ -18,7 +18,7 @@ import { useConfirm } from "@/components/ui/confirm-dialog"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { fullDateTime } from "@/lib/format"
 import { mailErrorDetails, mailErrorMessage, useMailAction, useMailRead, type MailContext } from "@/lib/site-ops-mail-api"
-import { activeMailBatch, mailPollDelay, mailRequestId } from "@/lib/site-ops-mail-state"
+import { activeMailBatch, isEmptyCompletedMailBatch, mailPollDelay, mailRequestId } from "@/lib/site-ops-mail-state"
 import type {
   MailBatchStatus,
   MailBatchView,
@@ -49,6 +49,16 @@ const batchBadgeCls: Record<MailBatchStatus, string> = {
   completed: "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
   completed_with_errors: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
   failed: "border-destructive/40 bg-destructive/10 text-destructive",
+}
+
+const emptyBatchBadgeCls = "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+
+function batchStatusLabel(batch: Pick<MailBatchView, "status" | "recipient_count">) {
+  return isEmptyCompletedMailBatch(batch) ? "无匹配收件人" : batchStates[batch.status]
+}
+
+function batchStatusClass(batch: Pick<MailBatchView, "status" | "recipient_count">) {
+  return isEmptyCompletedMailBatch(batch) ? emptyBatchBadgeCls : batchBadgeCls[batch.status]
 }
 
 const itemStates: Record<MailItemStatus, string> = {
@@ -187,8 +197,8 @@ export function MailBatches(props: Props) {
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-xs font-semibold text-muted-foreground">#{b.id}</span>
                     <span className="text-sm font-semibold text-foreground">{b.template_name || "测试发信"}</span>
-                    <Badge variant="outline" className={`text-[11px] ${batchBadgeCls[b.status]}`}>
-                      {batchStates[b.status]}
+                    <Badge variant="outline" className={`text-[11px] ${batchStatusClass(b)}`}>
+                      {batchStatusLabel(b)}
                     </Badge>
                     {b.mode === "test" && (
                       <Badge variant="secondary" className="text-[10px]">
@@ -219,6 +229,12 @@ export function MailBatches(props: Props) {
                   <span className="text-foreground">
                     已发 <strong>{b.sent_count}</strong> / {b.recipient_count}
                   </span>
+                  {b.recipient_count === 0 && b.excluded_count > 0 && (
+                    <span className="text-muted-foreground">条件排除 {b.excluded_count}</span>
+                  )}
+                  {b.recipient_count === 0 && b.suppressed_count > 0 && (
+                    <span className="text-muted-foreground">退订 {b.suppressed_count}</span>
+                  )}
                   {b.failed_count > 0 && <span className="text-destructive">失败 {b.failed_count}</span>}
                   {b.uncertain_count > 0 && (
                     <span className="text-amber-700 dark:text-amber-300">未知 {b.uncertain_count}</span>
@@ -395,8 +411,8 @@ function BatchDetail({
           </Button>
           <h3 className="text-sm font-semibold">发送批次 #{id}</h3>
           {batch && (
-            <Badge variant="outline" className={batchBadgeCls[batch.status]}>
-              {batchStates[batch.status]}
+            <Badge variant="outline" className={batchStatusClass(batch)}>
+              {batchStatusLabel(batch)}
             </Badge>
           )}
           {batch?.template_name && <span className="text-xs text-muted-foreground">· {batch.template_name}</span>}
@@ -451,13 +467,22 @@ function BatchDetail({
               <div className="rounded-xl border bg-muted/20 px-3 py-2.5">
                 <p className="text-[11px] text-muted-foreground">排除 / 取消</p>
                 <p className="mt-0.5 text-lg font-bold tabular-nums">
-                  {batch.suppressed_count + batch.cancelled_count}
+                  {batch.excluded_count + batch.suppressed_count + batch.cancelled_count}
                 </p>
                 <p className="text-[10px] text-muted-foreground tabular-nums">
-                  退订 {batch.suppressed_count} · 重复 {batch.duplicate_count}
+                  条件排除 {batch.excluded_count} · 退订 {batch.suppressed_count} · 重复 {batch.duplicate_count}
                 </p>
               </div>
             </div>
+
+            {isEmptyCompletedMailBatch(batch) && (
+              <div role="status" className="flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                <AlertTriangle className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>
+                  本次受众筛选未命中任何可发送客户（条件排除 {batch.excluded_count} · 退订 {batch.suppressed_count} · 重复 {batch.duplicate_count}），未向发信通道投递邮件。
+                </span>
+              </div>
+            )}
 
             {batch.abort_reason && (
               <div role="status" className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">

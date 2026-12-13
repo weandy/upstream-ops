@@ -73,7 +73,7 @@ func TestMailHTTPContract(t *testing.T) {
 		if rec.Code != status || json.Unmarshal(rec.Body.Bytes(), &res) != nil || res.Code != code || (code != "" && res.Error == "") || rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get(siteops.MailAuthModeHeader) != "local_loopback_only" {
 			t.Fatalf("%s %s got %d %s", method, path, rec.Code, rec.Body.String())
 		}
-		for _, secret := range []string{"api-recipient-canary@example.com", "api-password-canary", "api-user-canary", "target_binding", "payload_cipher", "email_hash"} {
+		for _, secret := range []string{"api-password-canary", "api-user-canary", "target_binding", "payload_cipher", "email_hash"} {
 			if strings.Contains(rec.Body.String(), secret) {
 				t.Fatal("HTTP response exposed a private field")
 			}
@@ -82,7 +82,7 @@ func TestMailHTTPContract(t *testing.T) {
 	}
 	var overview siteops.MailOverview
 	json.Unmarshal(call("GET", "/overview", "", 200, ""), &overview)
-	if overview.TemplateCount != 3 {
+	if overview.TemplateCount != 4 {
 		t.Fatal(overview)
 	}
 	call("GET", "/smtp", "", 200, "")
@@ -115,7 +115,9 @@ func TestMailHTTPContract(t *testing.T) {
 	call("PUT", tp, strings.Replace(body, `"expected_revision":0`, `"expected_revision":1`, 1), 200, "")
 	call("POST", "/templates/copy", strings.TrimSuffix(cp, "}")+`,"source_template_id":1}`, 400, "MAIL_INVALID_INPUT")
 	call("POST", "/templates/preview", `{`+scope+`,"subject":"Hello","html_body":"<p>Text</p>"}`, 200, "")
-	call("GET", "/candidates?page=1", "", 200, "")
+	if cand := string(call("GET", "/candidates?page=1", "", 200, "")); !strings.Contains(cand, "api-recipient-canary@example.com") {
+		t.Fatalf("expected full email in candidates response, got %s", cand)
+	}
 	call("GET", "/groups", "", 200, "")
 	call("POST", "/audience/preview", `{`+scope+`,"audience":{"mode":"selected","user_ids":[1]}}`, 200, "")
 	batch := fmt.Sprintf(`{%s,"request_id":"%s","smtp_revision":1,"template_id":%d,"template_revision":2,"audience":{"mode":"selected","user_ids":[1]}}`, scope, uuid.NewString(), tpl.ID)
@@ -128,6 +130,13 @@ func TestMailHTTPContract(t *testing.T) {
 	call("GET", bp, "", 200, "")
 	call("GET", bp+"/items", "", 200, "")
 	call("POST", bp+"/cancel", "{"+scope+"}", 200, "")
+	customBatch := fmt.Sprintf(`{%s,"request_id":"%s","smtp_revision":1,"custom_content":{"name":"临时维护通知","category":"announcement","subject":"站点维护通知","html_body":"<p>维护窗口说明</p>"},"audience":{"mode":"all","exclude_user_ids":[2]}}`, scope, uuid.NewString())
+	var cb siteops.MailBatchView
+	json.Unmarshal(call("POST", "/batches", customBatch, 202, ""), &cb)
+	if cb.TemplateID != 0 || cb.TemplateName != "临时维护通知" {
+		t.Fatalf("unexpected custom batch response: %+v", cb)
+	}
+	call("POST", fmt.Sprintf("/batches/%d/cancel", cb.ID), "{"+scope+"}", 200, "")
 	call("POST", bp+"/retry-failed", `{`+scope+`,"smtp_revision":1,"request_id":"`+uuid.NewString()+`"}`, 409, "MAIL_NO_RETRYABLE_ITEMS")
 	add := `{` + scope + `,"emails":["api-recipient-canary@example.com"]}`
 	call("POST", "/suppressions", add, 201, "")

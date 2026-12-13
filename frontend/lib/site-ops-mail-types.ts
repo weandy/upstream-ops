@@ -197,6 +197,8 @@ export interface MailCandidatePage {
 export interface MailGroupOption {
   id: number
   name: string
+  subscription_type?: string
+  is_exclusive?: boolean
 }
 
 export interface MailAudienceSpec {
@@ -205,6 +207,33 @@ export interface MailAudienceSpec {
   group_ids?: number[]
   tags?: MailSegmentTag[]
   activity_states?: MailActivityState[]
+  exclude_user_ids?: number[]
+}
+
+export interface MailCustomContent {
+  name?: string
+  category?: MailTemplateCategory
+  subject: string
+  html_body: string
+  text_body?: string
+}
+
+export type MailCardThemeKey = "blue" | "amber" | "emerald" | "sky" | "slate"
+
+export interface MailCardHighlight {
+  label: string
+  value: string
+}
+
+export interface MailCardDraft {
+  theme: MailCardThemeKey
+  badge: string
+  headline: string
+  body: string
+  highlights: MailCardHighlight[]
+  ctaLabel: string
+  ctaUrl: string
+  footerNote: string
 }
 
 export interface MailAudiencePreviewInput extends MailScopeInput {
@@ -229,8 +258,9 @@ export interface MailAudiencePreview {
 export interface CreateMailBatchInput extends MailScopeInput {
   request_id: string
   smtp_revision: number
-  template_id: number
-  template_revision: number
+  template_id?: number
+  template_revision?: number
+  custom_content?: MailCustomContent
   audience: MailAudienceSpec
 }
 
