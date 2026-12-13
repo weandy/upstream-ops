@@ -536,6 +536,9 @@ export default function EmbedAdminPage() {
                                 toggleTargetID(t.id, Boolean(v))
                               }
                             />
+                            <span className="font-mono text-[10px] text-muted-foreground">
+                              #{t.id}
+                            </span>
                             <Badge
                               variant="outline"
                               className={cn("text-[10px]", fam.badgeClass)}
@@ -545,6 +548,11 @@ export default function EmbedAdminPage() {
                             <span className="truncate font-medium">
                               {t.name}
                             </span>
+                            {t.slug && t.slug !== t.name ? (
+                              <span className="truncate font-mono text-[10px] text-muted-foreground">
+                                ({t.slug})
+                              </span>
+                            ) : null}
                           </div>
                           {!t.embed_visible || !t.enabled ? (
                             <Badge
@@ -573,7 +581,8 @@ export default function EmbedAdminPage() {
                           className="flex items-center justify-between rounded bg-muted/40 px-2 py-1 text-xs"
                         >
                           <span className="truncate font-mono">
-                            {idx + 1}. {t?.name ?? `Target #${id}`}
+                            {idx + 1}. #{id} {t?.name ?? `Target #${id}`}
+                            {t?.slug && t.slug !== t.name ? ` (${t.slug})` : ""}
                           </span>
                           <div className="flex items-center gap-1">
                             <Button

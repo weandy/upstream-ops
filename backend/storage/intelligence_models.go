@@ -32,7 +32,7 @@ const (
 // 可绑定已有监控渠道+源分组，或直连任意 BaseURL + APIKey。
 type ProbeTarget struct {
 	ID               uint      `gorm:"primaryKey" json:"id"`
-	Name             string    `gorm:"size:128;not null;uniqueIndex" json:"name"`
+	Name             string    `gorm:"size:128;not null;index" json:"name"`
 	Slug             string    `gorm:"size:128;not null;uniqueIndex" json:"slug"`
 	Family           string    `gorm:"size:32;not null;default:'other'" json:"family"`
 	SourceKind       string    `gorm:"size:16;not null;default:'direct';index" json:"source_kind"`

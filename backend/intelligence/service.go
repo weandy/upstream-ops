@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -224,7 +226,7 @@ func (s *Service) CreateTarget(in TargetInput) (*storage.ProbeTarget, error) {
 		return nil, err
 	}
 	if err := s.Targets.Create(target); err != nil {
-		return nil, err
+		return nil, friendlyTargetSaveError(err, target.Slug)
 	}
 	s.notifyPublicDataChanged()
 	return target, nil
@@ -241,7 +243,7 @@ func (s *Service) UpdateTarget(id uint, in TargetInput) (*storage.ProbeTarget, e
 		return nil, err
 	}
 	if err := s.Targets.Update(updated); err != nil {
-		return nil, err
+		return nil, friendlyTargetSaveError(err, updated.Slug)
 	}
 	if updated.Enabled {
 		_ = s.Configs.ResetTargetBackoff(updated.ID, time.Now().UTC())
@@ -288,31 +290,35 @@ func (s *Service) GetTarget(id uint) (*storage.ProbeTarget, error) {
 func (s *Service) normalizeTargetInput(existing *storage.ProbeTarget, in TargetInput) (*storage.ProbeTarget, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
-		return nil, errors.New("name is required")
-	}
-	slug := normalizeSlug(in.Slug)
-	if slug == "" {
-		slug = normalizeSlug(name)
-	}
-	if slug == "" {
-		slug = fmt.Sprintf("target-%d", time.Now().Unix())
+		return nil, errors.New("请填写监测目标名称")
 	}
 
 	sourceKind := normalizeSourceKind(in.SourceKind)
 	baseURL := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
+	var channelHint string
 	if sourceKind == storage.ProbeSourceChannel {
 		if in.ChannelID == 0 {
-			return nil, errors.New("channel_id is required when source_kind is channel")
+			return nil, errors.New("绑定监控渠道模式必须选择监控渠道")
 		}
 		if s.Channels != nil {
-			if _, err := s.Channels.FindByID(in.ChannelID); err != nil {
-				return nil, fmt.Errorf("channel %d not found: %w", in.ChannelID, err)
+			ch, err := s.Channels.FindByID(in.ChannelID)
+			if err != nil {
+				return nil, fmt.Errorf("未找到监控渠道 #%d: %w", in.ChannelID, err)
+			}
+			channelHint = ch.Name
+			if baseURL == "" {
+				channelHint = ch.SiteURL
 			}
 		}
 	} else {
 		if baseURL == "" {
-			return nil, errors.New("base_url is required when source_kind is direct")
+			return nil, errors.New("直连模式必须填写 Base URL")
 		}
+	}
+
+	slug, err := s.resolveUniqueTargetSlug(existing, name, in.Slug, baseURL, channelHint)
+	if err != nil {
+		return nil, err
 	}
 
 	if extra := strings.TrimSpace(in.ExtraHeadersJSON); extra != "" {
@@ -960,6 +966,90 @@ func normalizeSlug(raw string) string {
 		s = strings.TrimRight(s[:64], "-")
 	}
 	return s
+}
+
+func slugFromURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return ""
+	}
+	return normalizeSlug(u.Hostname())
+}
+
+func (s *Service) resolveUniqueTargetSlug(existing *storage.ProbeTarget, name, rawSlug, baseURL, channelHint string) (string, error) {
+	all, err := s.Targets.List()
+	if err != nil {
+		return "", err
+	}
+	used := make(map[string]storage.ProbeTarget, len(all))
+	for _, item := range all {
+		if existing != nil && item.ID == existing.ID {
+			continue
+		}
+		used[item.Slug] = item
+	}
+
+	trimmedRaw := strings.TrimSpace(rawSlug)
+	if trimmedRaw != "" {
+		slug := normalizeSlug(trimmedRaw)
+		if slug == "" {
+			return "", errors.New("URL 标识 Slug 仅支持英文字母、数字和连字符（-）")
+		}
+		if other, exists := used[slug]; exists {
+			return "", fmt.Errorf("URL 标识 Slug %q 已被监测目标 #%d（%s）占用，请更换或留空自动生成", slug, other.ID, other.Name)
+		}
+		return slug, nil
+	}
+
+	if existing != nil && strings.TrimSpace(existing.Slug) != "" {
+		if _, exists := used[existing.Slug]; !exists {
+			return existing.Slug, nil
+		}
+	}
+
+	base := normalizeSlug(name)
+	if base == "" {
+		base = slugFromURL(baseURL)
+	}
+	if base == "" {
+		base = slugFromURL(channelHint)
+	}
+	if base == "" {
+		base = normalizeSlug(channelHint)
+	}
+	if base == "" {
+		base = "target"
+	}
+
+	candidate := base
+	for n := 2; ; n++ {
+		if _, exists := used[candidate]; !exists {
+			return candidate, nil
+		}
+		suffix := "-" + strconv.Itoa(n)
+		prefix := base
+		if len(prefix) > 64-len(suffix) {
+			prefix = strings.TrimRight(prefix[:64-len(suffix)], "-")
+		}
+		if prefix == "" {
+			prefix = "target"
+		}
+		candidate = prefix + suffix
+	}
+}
+
+func friendlyTargetSaveError(err error, slug string) error {
+	if err == nil {
+		return nil
+	}
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "unique") || strings.Contains(low, "duplicate") {
+		if strings.Contains(low, "slug") {
+			return fmt.Errorf("URL 标识 Slug %q 已被其他监测目标占用，请更换或留空自动生成", slug)
+		}
+		return errors.New("监测目标保存发生唯一标识冲突，请重试或修改 Slug")
+	}
+	return err
 }
 
 func stableProbeKeyName(channelID uint, groupID *int64, groupName string) string {

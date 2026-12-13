@@ -426,3 +426,92 @@ func TestRunLivenessNowAppliesPersistedBudgetAndTimeout(t *testing.T) {
 		t.Fatalf("expected invalidation after each probe and the config save, got %d", invalidations)
 	}
 }
+
+func TestServiceCreateMultipleTargetsSameSiteAndAutoUniqueSlug(t *testing.T) {
+	db := openIntelTestDB(t)
+	cipher, err := crypto.NewCipher("multi-target-secret-32-bytes!!!!!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(db, cipher, nil, &stubLLMClient{}, nil)
+
+	// 1. 同一目标站纯中文名称连续创建两个同名目标：应成功保存并自动分配可读且唯一的 slug。
+	first, err := svc.CreateTarget(TargetInput{
+		Name:       "站内监测",
+		SourceKind: storage.ProbeSourceDirect,
+		BaseURL:    "https://api.portal.example.com",
+		Protocol:   storage.ProbeProtocolOpenAIChat,
+		Enabled:    true,
+	})
+	if err != nil {
+		t.Fatalf("create first target: %v", err)
+	}
+	if first.Slug == "" || strings.HasPrefix(first.Slug, "target-") {
+		t.Fatalf("expected readable host-based slug instead of timestamp fallback, got %q", first.Slug)
+	}
+
+	second, err := svc.CreateTarget(TargetInput{
+		Name:       "站内监测",
+		SourceKind: storage.ProbeSourceDirect,
+		BaseURL:    "https://api.portal.example.com",
+		Protocol:   storage.ProbeProtocolOpenAIResponses,
+		Enabled:    true,
+	})
+	if err != nil {
+		t.Fatalf("create second same-name target on same site failed: %v", err)
+	}
+	if second.ID == first.ID || second.Slug == first.Slug || !strings.HasSuffix(second.Slug, "-2") {
+		t.Fatalf("expected unique suffixed slug, first=%q second=%q", first.Slug, second.Slug)
+	}
+
+	// 2. 带相同英文后缀的中文名称留空 slug，自动去重。
+	third, err := svc.CreateTarget(TargetInput{
+		Name:       "主站 gpt-6-2-sol",
+		SourceKind: storage.ProbeSourceDirect,
+		BaseURL:    "https://api.portal.example.com",
+		Protocol:   storage.ProbeProtocolOpenAIChat,
+	})
+	if err != nil {
+		t.Fatalf("create third target: %v", err)
+	}
+	fourth, err := svc.CreateTarget(TargetInput{
+		Name:       "备用 gpt-6-2-sol",
+		SourceKind: storage.ProbeSourceDirect,
+		BaseURL:    "https://api.portal.example.com",
+		Protocol:   storage.ProbeProtocolOpenAIChat,
+	})
+	if err != nil {
+		t.Fatalf("create fourth target with colliding auto slug: %v", err)
+	}
+	if third.Slug != "gpt-6-2-sol" || fourth.Slug != "gpt-6-2-sol-2" {
+		t.Fatalf("unexpected auto slugs: third=%q fourth=%q", third.Slug, fourth.Slug)
+	}
+
+	// 3. 手动填写重复 slug 返回清晰中文错误。
+	_, err = svc.CreateTarget(TargetInput{
+		Name:       "冲突测试",
+		Slug:       third.Slug,
+		SourceKind: storage.ProbeSourceDirect,
+		BaseURL:    "https://api.portal.example.com",
+		Protocol:   storage.ProbeProtocolOpenAIChat,
+	})
+	if err == nil || !strings.Contains(err.Error(), "Slug") || strings.Contains(err.Error(), "UNIQUE constraint") {
+		t.Fatalf("expected friendly duplicate slug error, got %v", err)
+	}
+
+	// 4. 更新已有目标且留空 slug 时，保留原 slug 不变。
+	updated, err := svc.UpdateTarget(first.ID, TargetInput{
+		Name:       "站内监测-更新名",
+		Slug:       "",
+		SourceKind: storage.ProbeSourceDirect,
+		BaseURL:    "https://api.portal.example.com",
+		Protocol:   storage.ProbeProtocolOpenAIChat,
+		Enabled:    true,
+	})
+	if err != nil {
+		t.Fatalf("update target: %v", err)
+	}
+	if updated.Slug != first.Slug {
+		t.Fatalf("expected update with blank slug to preserve %q, got %q", first.Slug, updated.Slug)
+	}
+}

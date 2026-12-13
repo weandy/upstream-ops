@@ -537,3 +537,24 @@ func TestEmbedSitesCRUD(t *testing.T) {
 		t.Fatalf("delete embed site: %v", err)
 	}
 }
+
+func TestAutoMigrateRelaxesProbeTargetNameUniqueIndex(t *testing.T) {
+	db := openTestDB(t)
+	// 模拟老版本数据库已存在的唯一索引 idx_probe_targets_name。
+	_ = db.Exec("DROP INDEX IF EXISTS idx_probe_targets_name").Error
+	if err := db.Exec("CREATE UNIQUE INDEX idx_probe_targets_name ON probe_targets (name)").Error; err != nil {
+		t.Fatalf("create legacy unique index: %v", err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("re-run AutoMigrate: %v", err)
+	}
+	targets := NewProbeTargets(db)
+	t1 := &ProbeTarget{Name: "站内监测", Slug: "site-a", SourceKind: ProbeSourceDirect, BaseURL: "https://api.portal.example.com"}
+	t2 := &ProbeTarget{Name: "站内监测", Slug: "site-b", SourceKind: ProbeSourceDirect, BaseURL: "https://api.portal.example.com"}
+	if err := targets.Create(t1); err != nil {
+		t.Fatalf("create t1: %v", err)
+	}
+	if err := targets.Create(t2); err != nil {
+		t.Fatalf("create t2 with same name after migrate failed: %v", err)
+	}
+}

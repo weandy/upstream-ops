@@ -163,7 +163,11 @@ export default function IntelligencePage() {
       if (statusFilter === "disabled" && t.enabled) return false
       if (q) {
         const chName = channelNameMap.get(t.channel_id) ?? ""
-        const hay = `${t.name} ${t.slug} ${t.base_url} ${chName} ${t.source_group_name ?? ""}`.toLowerCase()
+        const models = (overviews[t.id]?.detector_configs ?? [])
+          .map((c) => c.model_name)
+          .filter(Boolean)
+          .join(" ")
+        const hay = `#${t.id} ${t.id} ${t.name} ${t.slug} ${t.base_url} ${chName} ${t.source_group_name ?? ""} ${models}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       if (onlyAlert) {
@@ -504,6 +508,13 @@ export default function IntelligencePage() {
             const pelicanRun = ov?.latest_runs?.pelican
             const customRun = ov?.latest_runs?.custom_prompt
             const promptCacheRun = ov?.latest_runs?.prompt_cache
+            const enabledModels = Array.from(
+              new Set(
+                enabledCfgs
+                  .map((c) => c.model_name?.trim())
+                  .filter((m): m is string => Boolean(m)),
+              ),
+            )
             const sourceText =
               target.source_kind === "channel"
                 ? `${channelNameMap.get(target.channel_id) ?? `渠道 #${target.channel_id}`}${target.source_group_name ? ` / ${target.source_group_name}` : ""}`
@@ -520,15 +531,18 @@ export default function IntelligencePage() {
                 <CardContent className="p-4">
                   <div className="flex flex-col gap-3.5 xl:flex-row xl:items-center xl:justify-between">
                     {/* 左侧：身份与元信息 */}
-                    <div className="min-w-0 space-y-1 xl:w-[250px] xl:shrink-0">
+                    <div className="min-w-0 space-y-1 xl:w-[270px] xl:shrink-0">
                       <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
+                          #{target.id}
+                        </span>
                         <Badge
                           variant="outline"
                           className={cn("text-[10px]", family.badgeClass)}
                         >
                           {family.label}
                         </Badge>
-                        <span className="truncate text-sm font-semibold text-foreground">
+                        <span className="truncate text-sm font-semibold text-foreground" title={target.name}>
                           {target.name}
                         </span>
                         {!target.enabled ? (
@@ -545,8 +559,11 @@ export default function IntelligencePage() {
                           </Badge>
                         ) : null}
                       </div>
-                      <p className="truncate font-mono text-[11px] text-muted-foreground">
+                      <p className="truncate font-mono text-[11px] text-muted-foreground" title={`${sourceText} (${target.slug})`}>
                         {sourceText}
+                        {target.slug && target.slug !== target.name ? (
+                          <span className="ml-1.5 text-[10px] opacity-75">[{target.slug}]</span>
+                        ) : null}
                       </p>
                       <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
                         <span>
@@ -559,6 +576,24 @@ export default function IntelligencePage() {
                         <span>·</span>
                         <span>已启 {enabledCfgs.length} 插件</span>
                       </div>
+                      {enabledModels.length > 0 ? (
+                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                          {enabledModels.slice(0, 3).map((model) => (
+                            <span
+                              key={model}
+                              className="max-w-[210px] truncate rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85"
+                              title={model}
+                            >
+                              {model}
+                            </span>
+                          ))}
+                          {enabledModels.length > 3 ? (
+                            <span className="text-[10px] text-muted-foreground">
+                              +{enabledModels.length - 3}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </div>
 
                     {/* 中部：4 项性能指标 + 略加宽的等高 60 分钟胶囊条 */}

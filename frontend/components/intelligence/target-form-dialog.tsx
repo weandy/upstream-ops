@@ -266,6 +266,7 @@ export function TargetFormDialog({
       onOpenChange(false)
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存失败")
+      toast.error(err instanceof Error ? err.message : "保存监测目标失败")
     } finally {
       setSubmitting(false)
     }
@@ -284,27 +285,42 @@ export function TargetFormDialog({
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="space-y-4">
+          {error ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              {error}
+            </div>
+          ) : null}
+
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="pt-name">目标名称</Label>
               <Input
                 id="pt-name"
-                placeholder="例如：codex-plus / claude-max"
+                placeholder="例如：主站 GPT-5 / Claude 专线"
                 value={form.name}
                 onChange={(e) => setForm({ ...form, name: e.target.value })}
                 required
                 disabled={submitting}
               />
+              <p className="text-[11px] leading-4 text-muted-foreground">
+                同一目标站可保存多个检测目标，建议写明模型或线路方便区分。
+              </p>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="pt-slug">URL 标识 Slug（可选）</Label>
               <Input
                 id="pt-slug"
-                placeholder="留空自动生成，如 codex-plus"
+                placeholder="留空自动生成唯一标识，如 api-example-2"
                 value={form.slug}
                 onChange={(e) => setForm({ ...form, slug: e.target.value })}
                 disabled={submitting}
               />
+              <p className="text-[11px] leading-4 text-muted-foreground">
+                留空将自动生成且遇冲突自动加 -2/-3；手填须全局唯一（英文字母、数字、连字符）。
+              </p>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="pt-family">模型家族标签</Label>
@@ -459,6 +475,12 @@ export function TargetFormDialog({
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="__none__">默认分组</SelectItem>
+                        {form.source_group_name &&
+                        !groups.some((g) => g.name === form.source_group_name) ? (
+                          <SelectItem value={form.source_group_name}>
+                            {form.source_group_name}（已保存）
+                          </SelectItem>
+                        ) : null}
                         {groups.map((g) => (
                           <SelectItem key={`${g.id ?? "n"}-${g.name}`} value={g.name}>
                             {g.name}

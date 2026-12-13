@@ -244,7 +244,43 @@ func AutoMigrate(db *gorm.DB) error {
 		&SiteOpsUsageAuditUser{}, &SiteOpsUsageAuditAPIKey{}, &SiteOpsUsageAuditAnomalyConfig{}); err != nil {
 		return fmt.Errorf("usage audit schema migration failed: %w", err)
 	}
+	if err := relaxProbeTargetNameUniqueIndex(db); err != nil {
+		return fmt.Errorf("relax probe_targets.name unique index: %w", err)
+	}
 	return backfillChannelTodayCostAt(db)
+}
+
+// relaxProbeTargetNameUniqueIndex 移除旧版 probe_targets.name 唯一索引并改为普通索引，
+// 允许同一目标站创建多个同名或同前缀监测目标（仍由 slug 保持唯一 URL 标识）。
+func relaxProbeTargetNameUniqueIndex(db *gorm.DB) error {
+	if !db.Migrator().HasTable(&ProbeTarget{}) {
+		return nil
+	}
+	indexes, err := db.Migrator().GetIndexes(&ProbeTarget{})
+	if err != nil {
+		return err
+	}
+	dropped := false
+	for _, idx := range indexes {
+		cols := idx.Columns()
+		if len(cols) != 1 || !strings.EqualFold(cols[0], "name") {
+			continue
+		}
+		unique, ok := idx.Unique()
+		if !ok || !unique {
+			continue
+		}
+		if err := db.Migrator().DropIndex(&ProbeTarget{}, idx.Name()); err != nil {
+			return err
+		}
+		dropped = true
+	}
+	if dropped && !db.Migrator().HasIndex(&ProbeTarget{}, "Name") {
+		if err := db.Migrator().CreateIndex(&ProbeTarget{}, "Name"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // backfillChannelTodayCostAt 给升级前写入的 today_cost 补上采集时间 today_cost_at。
