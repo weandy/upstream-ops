@@ -30,6 +30,29 @@ func formatAlertTimeUTC8(t time.Time) string {
 	return t.In(beijingLocation).Format("2006-01-02 15:04:05 (UTC+8)")
 }
 
+func detectorDisplayName(key string) string {
+	switch strings.TrimSpace(key) {
+	case DetectorKeyLiveness:
+		return "主动测活"
+	case DetectorKeyCandy:
+		return "Candy 智力题"
+	case DetectorKeyLMFPD:
+		return "LMFPD 风格指纹"
+	case DetectorKeyPelican:
+		return "Pelican SVG 绘图"
+	case DetectorKeyPromptCache:
+		return "提示词缓存探测"
+	case DetectorKeyCustomPrompt:
+		return "自定义提示词"
+	default:
+		clean := strings.TrimSpace(key)
+		if clean == "" {
+			return "模型检测"
+		}
+		return clean
+	}
+}
+
 // Alerter 负责主动测活与智力检测的连续异常阈值状态机、冷却去抖与告警推送。
 // 第一期严格边界：仅记录历史 + 推送通知，不自动禁用或修改上游渠道。
 type Alerter struct {
@@ -133,7 +156,7 @@ func (a *Alerter) handleLivenessAlert(
 			ModelName: cfg.ModelName,
 			Subject:   fmt.Sprintf("【测活恢复】%s（%s）", target.Name, cfg.ModelName),
 			Body: fmt.Sprintf(
-				"# 主动测活已恢复\n\n- **目标**：%s\n- **模型**：`%s`\n- **首字延迟**：`%d ms`\n- **生成速度**：`%.1f t/s`\n- **时间**：%s\n",
+				"主动测活已恢复\n目标：%s\n模型：%s\n首字延迟：%d ms · 生成速度：%.1f t/s\n恢复时间：%s",
 				target.Name, cfg.ModelName, res.FirstTokenMS, res.LivenessSample.TPS, formatAlertTimeUTC8(time.Now()),
 			),
 			Extra: map[string]any{"target_id": target.ID, "target_name": target.Name, "detector": DetectorKeyLiveness},
@@ -169,7 +192,7 @@ func (a *Alerter) handleLivenessAlert(
 		ModelName: cfg.ModelName,
 		Subject:   fmt.Sprintf("【测活异常】%s 连续 %d 次失败", target.Name, threshold),
 		Body: fmt.Sprintf(
-			"# 主动测活连续失败\n\n- **目标**：%s\n- **模型**：`%s`\n- **连续失败次数**：%d\n- **最近原因**：%s\n- **时间**：%s\n",
+			"主动测活连续失败\n目标：%s\n模型：%s\n状态：连续失败 %d 次\n原因：%s\n时间：%s",
 			target.Name, cfg.ModelName, threshold, errReason, formatAlertTimeUTC8(time.Now()),
 		),
 		Extra: map[string]any{"target_id": target.ID, "target_name": target.Name, "detector": DetectorKeyLiveness},
@@ -227,16 +250,24 @@ func (a *Alerter) handleIntelligenceAlert(
 	}
 	detail := strings.TrimSpace(res.Summary)
 	if res.ErrorMessage != "" {
-		detail = detail + " (" + res.ErrorMessage + ")"
+		if detail != "" {
+			detail = detail + "（" + strings.TrimSpace(res.ErrorMessage) + "）"
+		} else {
+			detail = strings.TrimSpace(res.ErrorMessage)
+		}
 	}
+	if detail == "" {
+		detail = "未返回更多详情"
+	}
+	detectorName := detectorDisplayName(cfg.DetectorKey)
 	msg := notify.Message{
 		Event:     event,
 		ChannelID: target.ChannelID,
 		ModelName: cfg.ModelName,
-		Subject:   fmt.Sprintf("【%s】%s · %s（连续 %d 次）", titlePrefix, target.Name, cfg.DetectorKey, threshold),
+		Subject:   fmt.Sprintf("【%s】%s · %s（连续 %d 次）", titlePrefix, target.Name, detectorName, threshold),
 		Body: fmt.Sprintf(
-			"# %s\n\n- **目标**：%s\n- **检测插件**：`%s`\n- **检测模型**：`%s`\n- **连续异常次数**：%d\n- **最近摘要**：%s\n- **时间**：%s\n",
-			titlePrefix, target.Name, cfg.DetectorKey, cfg.ModelName, threshold, detail, formatAlertTimeUTC8(time.Now()),
+			"%s\n目标：%s\n检测项：%s\n模型：%s\n状态：连续异常 %d 次\n摘要：%s\n时间：%s",
+			titlePrefix, target.Name, detectorName, cfg.ModelName, threshold, detail, formatAlertTimeUTC8(time.Now()),
 		),
 		Extra: map[string]any{"target_id": target.ID, "target_name": target.Name, "detector": cfg.DetectorKey},
 	}

@@ -138,6 +138,9 @@ func TestAlerterIntelligenceSuspectedAndErrorThresholds(t *testing.T) {
 	if len(msgs) != 1 || msgs[0].Event != storage.EventIntelligenceSuspected || !strings.Contains(msgs[0].Subject, "cc-max") {
 		t.Fatalf("expected intelligence_suspected alert, got %+v", msgs)
 	}
+	if !strings.Contains(msgs[0].Subject, "Candy 智力题") || !strings.Contains(msgs[0].Body, "Candy 智力题") {
+		t.Fatalf("expected Chinese detector label in alert, got subject=%q body=%q", msgs[0].Subject, msgs[0].Body)
+	}
 
 	// 2. 连续 2 次响应截断报错 -> 触发 intelligence_error！
 	stub.resp = &llmclient.Response{Content: "", Complete: false, HTTPStatus: 200, ErrorClass: llmclient.ErrorClassTruncated, ErrorMessage: "eof"}

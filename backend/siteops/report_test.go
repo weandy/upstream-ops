@@ -184,9 +184,12 @@ func TestDailyReportWeightedSLAAndMissing24hLatency(t *testing.T) {
 		t.Fatalf("expected 1 active firing alert, got %d", preview.Metrics.ActiveFiringAlerts)
 	}
 
-	// 6. 默认日报零 PII / 零密钥泄漏
-	if strings.Contains(preview.Body, "ops-user@portal.example.com") || strings.Contains(preview.Body, "sk-secret1234567890") {
-		t.Fatalf("daily report must not leak email or secret keys: %s", preview.Body)
+	// 6. 日报保留业务邮箱便于定位，仍严格剥离密钥凭据
+	if !strings.Contains(preview.Body, "ops-user@portal.example.com") {
+		t.Fatalf("daily report should preserve email business info without PII masking: %s", preview.Body)
+	}
+	if strings.Contains(preview.Body, "sk-secret1234567890") {
+		t.Fatalf("daily report must not leak secret keys: %s", preview.Body)
 	}
 }
 
@@ -262,40 +265,43 @@ func TestDailyReportPoolForecastSummaryAndLatencyFormat(t *testing.T) {
 		},
 	})
 
-	// 1. 延迟缺失文案不得再出现重复双括号「缺失（缺失（...））」
+	// 1. 延迟缺失文案不得再出现重复双括号「缺失（缺失（...））」且不含冗长开发免责注释
 	if strings.Contains(preview.Body, "缺失（缺失（") || strings.Contains(preview.Body, "（缺失（") {
 		t.Fatalf("latency line must not contain nested double parentheses: %s", preview.Body)
 	}
-	if !strings.Contains(preview.Body, "TTFT 缺失 / 总耗时 缺失（未采集上游 24h 延迟分位统计") {
+	if !strings.Contains(preview.Body, "TTFT 缺失 / 总耗时 缺失（上游未提供 24h 分位）") {
 		t.Fatalf("unexpected latency line format: %s", preview.Body)
 	}
 
-	// 2. 包含 P1-B 纯聚合号池周期预测风险摘要与高危分组名，且不含邮箱 PII
+	// 2. 包含 P1-B 纯聚合号池周期预测风险摘要与高危分组名，不泄露英文枚举和邮箱 PII
 	for _, want := range []string{
-		"号池周期预测风险（被动证实 8 号）",
-		"已耗尽 1",
-		"will_exhaust_high) 2",
-		"will_exhaust) 1",
-		"高危分组：claude-vip",
+		"号池周期预测（被动证实 8 号）",
+		"耗尽 1",
+		"高危 2",
+		"临界 1",
+		"风险分组：claude-vip",
 	} {
 		if !strings.Contains(preview.Body, want) {
 			t.Fatalf("expected %q in daily report body:\n%s", want, preview.Body)
 		}
 	}
-	if strings.Contains(preview.Body, "ops@portal.example.com") {
-		t.Fatalf("daily report must redact email PII from group name: %s", preview.Body)
+	if strings.Contains(preview.Body, "will_exhaust_high") {
+		t.Fatalf("raw internal risk enum leaked into daily report:\n%s", preview.Body)
+	}
+	if !strings.Contains(preview.Body, "ops@portal.example.com") {
+		t.Fatalf("daily report should preserve full group name without email PII redaction: %s", preview.Body)
 	}
 	if strings.Contains(preview.Body, "claude-safe") {
 		t.Fatalf("non-risk group must not be listed as high-risk group: %s", preview.Body)
 	}
 
-	// 3. ProvenCount == 0 时不追加号池周期预测风险段
+	// 3. ProvenCount == 0 时不追加号池周期预测段
 	emptyForecastPreview := BuildDailyReport(DailyReportInput{
 		Instance:     storage.SiteOpsInstance{ID: 3, Name: "portal-p1b"},
 		Now:          now,
 		PoolForecast: &PoolForecastResponse{InstanceID: 3, ProvenCount: 0},
 	})
-	if strings.Contains(emptyForecastPreview.Body, "号池周期预测风险") {
+	if strings.Contains(emptyForecastPreview.Body, "号池周期预测") {
 		t.Fatalf("zero proven accounts should not emit pool forecast section: %s", emptyForecastPreview.Body)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -12,14 +11,11 @@ import (
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
-var (
-	locUTC8             = time.FixedZone("UTC+8", 8*3600)
-	reportEmailPattern  = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
-)
+var locUTC8 = time.FixedZone("UTC+8", 8*3600)
 
+// sanitizeReportText 仅剥离密钥/凭据等机密信息，保留邮箱、分组名等业务信息便于运维定位。
 func sanitizeReportText(raw string, maxRunes int) string {
-	cleaned := reportEmailPattern.ReplaceAllString(raw, "[redacted]")
-	return SanitizeErrorText(cleaned, maxRunes)
+	return SanitizeErrorText(raw, maxRunes)
 }
 
 const (
@@ -249,14 +245,14 @@ func parseSnapshotFieldQuality(raw string) FieldQualityMap {
 
 func formatDailyReportBody(instName, dateLabel string, m DailyReportMetrics, firing []storage.SiteOpsEvent, pf *PoolForecastResponse) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "站点运维日报：%s（%s，UTC+8 00:00–24:00）\n", instName, dateLabel)
-	fmt.Fprintf(&b, "- 采样可达：%d / %d\n", m.ReachableSampleCount, m.SampleCount)
+	fmt.Fprintf(&b, "站点运维日报 · %s（%s，UTC+8 昨日全天）\n", instName, dateLabel)
+	fmt.Fprintf(&b, "- 探活可达：%d / %d 次采样\n", m.ReachableSampleCount, m.SampleCount)
 
 	if m.SLAPercent24h != nil && m.ReqTotal24h != nil && m.ErrTotal24h != nil {
-		fmt.Fprintf(&b, "- 昨日 24h SLA：%.2f%%（总请求 %d，错误 %d；%s）\n",
-			*m.SLAPercent24h, *m.ReqTotal24h, *m.ErrTotal24h, m.SLANote)
+		fmt.Fprintf(&b, "- 昨日 24h SLA：%.2f%%（总请求 %d，错误 %d，按小时请求量加权）\n",
+			*m.SLAPercent24h, *m.ReqTotal24h, *m.ErrTotal24h)
 	} else {
-		fmt.Fprintf(&b, "- 昨日 24h SLA：%s\n", m.SLANote)
+		b.WriteString("- 昨日 24h SLA：暂无有效可信请求样本\n")
 	}
 
 	ttftStr := "缺失"
@@ -267,34 +263,35 @@ func formatDailyReportBody(instName, dateLabel string, m DailyReportMetrics, fir
 	if m.DurationP95MS24h != nil {
 		durStr = fmt.Sprintf("%dms", *m.DurationP95MS24h)
 	}
-	latencyReason := m.Latency24hNote
-	switch latencyReason {
-	case dailyLatencyMissing:
-		latencyReason = "未采集上游 24h 延迟分位统计，不以 1h P95 平均冒充"
-	case dailyLatencyPartial:
-		latencyReason = "未采集到的上游 24h 延迟分位统计不以 1h P95 平均冒充"
+	switch {
+	case m.TTFTP95MS24h == nil && m.DurationP95MS24h == nil:
+		fmt.Fprintf(&b, "- 昨日延迟 P95：TTFT %s / 总耗时 %s（上游未提供 24h 分位）\n", ttftStr, durStr)
+	case m.TTFTP95MS24h == nil || m.DurationP95MS24h == nil:
+		fmt.Fprintf(&b, "- 昨日延迟 P95：TTFT %s / 总耗时 %s（部分上游未提供 24h 分位）\n", ttftStr, durStr)
+	default:
+		fmt.Fprintf(&b, "- 昨日延迟 P95：TTFT %s / 总耗时 %s\n", ttftStr, durStr)
 	}
-	fmt.Fprintf(&b, "- 昨日 24h 延迟 P95：TTFT %s / 总耗时 %s（%s）\n", ttftStr, durStr, latencyReason)
 
 	if m.PeakConcUsed != nil {
 		if m.PeakConcMax != nil && *m.PeakConcMax > 0 {
 			pct := float64(*m.PeakConcUsed) / float64(*m.PeakConcMax) * 100
-			fmt.Fprintf(&b, "- 昨日最高并发水位：%d / %d（%.1f%%，仅统计可信样本）\n", *m.PeakConcUsed, *m.PeakConcMax, pct)
+			fmt.Fprintf(&b, "- 并发峰值与切号：并发峰值 %d / %d（%.1f%%）；累计切号 %d 次（单分峰值 %d 次）\n",
+				*m.PeakConcUsed, *m.PeakConcMax, pct, m.TotalSwitches1m, m.PeakSwitches1m)
 		} else {
-			fmt.Fprintf(&b, "- 昨日最高并发水位：%d（仅统计可信样本）\n", *m.PeakConcUsed)
+			fmt.Fprintf(&b, "- 并发峰值与切号：并发峰值 %d；累计切号 %d 次（单分峰值 %d 次）\n",
+				*m.PeakConcUsed, m.TotalSwitches1m, m.PeakSwitches1m)
 		}
 	} else {
-		b.WriteString("- 昨日最高并发水位：无可用可信样本\n")
+		fmt.Fprintf(&b, "- 并发峰值与切号：暂无可信并发样本；累计切号 %d 次（单分峰值 %d 次）\n",
+			m.TotalSwitches1m, m.PeakSwitches1m)
 	}
 
-	fmt.Fprintf(&b, "- 昨日切号统计：累计 %d 次，单分钟峰值 %d 次\n", m.TotalSwitches1m, m.PeakSwitches1m)
-
 	if m.CurrentAccountsTotal != nil && m.CurrentAccountsError != nil {
-		fmt.Fprintf(&b, "- 当前账号异常数：%d / %d\n", *m.CurrentAccountsError, *m.CurrentAccountsTotal)
+		fmt.Fprintf(&b, "- 当前账号状态：异常 %d / 总计 %d\n", *m.CurrentAccountsError, *m.CurrentAccountsTotal)
 	} else if m.CurrentAccountsError != nil {
-		fmt.Fprintf(&b, "- 当前账号异常数：%d\n", *m.CurrentAccountsError)
+		fmt.Fprintf(&b, "- 当前账号状态：异常 %d\n", *m.CurrentAccountsError)
 	} else {
-		b.WriteString("- 当前账号异常数：无可用可信样本\n")
+		b.WriteString("- 当前账号状态：暂无可信样本\n")
 	}
 
 	fmt.Fprintf(&b, "- 当前未恢复告警：%d 条", m.ActiveFiringAlerts)
@@ -308,13 +305,10 @@ func formatDailyReportBody(instName, dateLabel string, m DailyReportMetrics, fir
 			evt := firing[i]
 			title := sanitizeReportText(evt.Title, 120)
 			if title == "" {
-				title = evt.RuleKey
+				title = ruleLabelZH(evt.RuleKey)
 			}
-			res := sanitizeReportText(evt.ResourceKey, 64)
-			if res == "" {
-				res = "site"
-			}
-			fmt.Fprintf(&b, "  • [%s] %s（%s）\n", evt.Severity, title, res)
+			res := formatResourceLabelZH(evt.ResourceKey)
+			fmt.Fprintf(&b, "  • [%s] %s（%s）\n", severityLabelZH(evt.Severity), title, res)
 		}
 		if len(firing) > limit {
 			fmt.Fprintf(&b, "  • 其余 %d 条未恢复告警已省略\n", len(firing)-limit)
@@ -332,22 +326,22 @@ func formatDailyReportBody(instName, dateLabel string, m DailyReportMetrics, fir
 			}
 			label := sanitizeReportText(g.GroupName, 64)
 			if label == "" {
-				label = fmt.Sprintf("group:%d", g.GroupID)
+				label = fmt.Sprintf("分组 #%d", g.GroupID)
 			}
 			riskGroups = append(riskGroups, label)
 		}
-		fmt.Fprintf(&b, "- 号池周期预测风险（被动证实 %d 号）：已耗尽 %d、高危提前耗尽(will_exhaust_high) %d、临界提前耗尽(will_exhaust) %d",
+		fmt.Fprintf(&b, "- 号池周期预测（被动证实 %d 号）：耗尽 %d · 高危 %d · 临界 %d",
 			pf.ProvenCount, pf.ExhaustedCount, pf.WillExhaustHighCount, pf.WillExhaustCount)
 		if len(riskGroups) > 0 {
 			display := riskGroups
 			suffix := ""
 			if len(display) > 8 {
 				display = display[:8]
-				suffix = fmt.Sprintf(" 等 %d 个高危分组", len(riskGroups))
+				suffix = fmt.Sprintf(" 等 %d 个分组", len(riskGroups))
 			}
-			fmt.Fprintf(&b, "；高危分组：%s%s", strings.Join(display, "、"), suffix)
+			fmt.Fprintf(&b, "；风险分组：%s%s", strings.Join(display, "、"), suffix)
 		} else {
-			b.WriteString("；高危分组：无")
+			b.WriteString("；风险分组：无")
 		}
 	}
 

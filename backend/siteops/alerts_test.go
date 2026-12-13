@@ -303,3 +303,31 @@ func TestAlertDispatcherDailyReportAndMaxAttempts(t *testing.T) {
 		t.Fatalf("delivery should stop retrying after MaxAttempts=3, got %+v", finalRec)
 	}
 }
+
+func TestFormatTransitionMessageHumanReadableLabels(t *testing.T) {
+	now := time.Date(2026, 12, 13, 10, 5, 12, 0, time.UTC)
+	inst := storage.SiteOpsInstance{ID: 1, Name: "主站"}
+	subj, body := FormatTransitionMessage(inst, EventTransition{
+		Kind: DeliveryKindAlert,
+		Event: storage.SiteOpsEvent{
+			Severity:        SeverityWarning,
+			RuleKey:         RuleConcurrencySaturated,
+			ResourceKey:     "group:4",
+			ConsecutiveHits: 3,
+			Title:           "分组并发接近饱和",
+			Summary:         "OpenAI(走余额) 分组并发占用 92.0%",
+			FiredAt:         now,
+		},
+	})
+	if !strings.Contains(subj, "警告") || strings.Contains(subj, "WARNING") {
+		t.Fatalf("expected Chinese severity in subject, got %q", subj)
+	}
+	for _, want := range []string{"分组 #4", "并发接近饱和", "建议：", "UTC+8"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected %q in formatted alert body:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "concurrency_saturated") || strings.Contains(body, "group:4") {
+		t.Fatalf("raw internal rule/resource key leaked into alert body:\n%s", body)
+	}
+}

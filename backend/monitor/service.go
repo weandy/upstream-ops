@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
+	"regexp"
 	"strings"
 	"time"
 
@@ -14,6 +16,38 @@ import (
 	"github.com/bejix/upstream-ops/backend/progress"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
+
+var (
+	monitorLocUTC8       = time.FixedZone("UTC+8", 8*3600)
+	monitorSecretPattern = regexp.MustCompile(`(?i)(bearer\s+[^\s,;]+|\bsk-[a-z0-9_\-]{8,})`)
+)
+
+func formatMonitorTimeUTC8(t time.Time) string {
+	return t.In(monitorLocUTC8).Format("2006-01-02 15:04:05 (UTC+8)")
+}
+
+func formatUSD(v float64) string {
+	if v != 0 && math.Abs(v) < 0.01 {
+		return fmt.Sprintf("$%.4f", v)
+	}
+	return fmt.Sprintf("$%.2f", v)
+}
+
+func sanitizeMonitorError(err error, maxRunes int) string {
+	if err == nil {
+		return ""
+	}
+	s := strings.Join(strings.Fields(err.Error()), " ")
+	s = monitorSecretPattern.ReplaceAllString(s, "[redacted]")
+	if maxRunes <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) > maxRunes {
+		return string(r[:maxRunes]) + "..."
+	}
+	return s
+}
 
 // Service 监控扫描服务。
 type Service struct {
@@ -146,11 +180,19 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 		map[string]any{"today_cost": costRes.TodayCost, "total_cost": costRes.TotalCost})
 
 	if c.BalanceThreshold > 0 && res.Balance < c.BalanceThreshold {
-		body := fmt.Sprintf("当前余额: %.4f，阈值: %.4f", res.Balance, c.BalanceThreshold)
+		body := fmt.Sprintf(
+			"渠道：%s\n当前余额：%s（低于告警阈值 %s）\n今日消费：%s · 累计消费：%s\n采样时间：%s\n建议：请及时充值或调整路由权重，避免上游余额耗尽。",
+			c.Name,
+			formatUSD(res.Balance),
+			formatUSD(c.BalanceThreshold),
+			formatUSD(costRes.TodayCost),
+			formatUSD(costRes.TotalCost),
+			formatMonitorTimeUTC8(sampledAt),
+		)
 		_ = s.dispatcher.Dispatch(ctx, notify.Message{
 			Event:     storage.EventBalanceLow,
 			ChannelID: c.ID,
-			Subject:   fmt.Sprintf("%s 余额低于阈值", c.Name),
+			Subject:   fmt.Sprintf("【余额预警】%s 剩余 %s", c.Name, formatUSD(res.Balance)),
 			Body:      body,
 		})
 	}
@@ -372,8 +414,8 @@ func (s *Service) dispatchSubscriptionWindowAlert(ctx context.Context, c *storag
 		if w.ResetsAt != nil && !w.ResetsAt.IsZero() {
 			reset = w.ResetsAt.Format("01-02 15:04")
 		}
-		lines = append(lines, fmt.Sprintf("· %s：已用 $%.4f / $%.4f，剩余 $%.4f（%.1f%%），重置 %s",
-			subscriptionGroupName(item), w.UsedUSD, w.LimitUSD, w.RemainingUSD, w.RemainingPercent, reset))
+		lines = append(lines, fmt.Sprintf("· %s：已用 %s / %s，剩余 %s（%.1f%%），重置 %s",
+			subscriptionGroupName(item), formatUSD(w.UsedUSD), formatUSD(w.LimitUSD), formatUSD(w.RemainingUSD), w.RemainingPercent, reset))
 	}
 	if len(lines) == 0 {
 		return
@@ -455,12 +497,16 @@ func (s *Service) prepare(ctx context.Context, c *storage.Channel) (*connector.C
 	return resolved, conn, session, nil
 }
 
-func (s *Service) notifyError(ctx context.Context, c *storage.Channel, event storage.NotificationEvent, subject string, err error) {
+func (s *Service) notifyError(ctx context.Context, c *storage.Channel, event storage.NotificationEvent, stage string, err error) {
+	body := fmt.Sprintf(
+		"渠道：%s\n阶段：%s\n原因：%s\n时间：%s",
+		c.Name, stage, sanitizeMonitorError(err, 220), formatMonitorTimeUTC8(time.Now()),
+	)
 	_ = s.dispatcher.Dispatch(ctx, notify.Message{
 		Event:     event,
 		ChannelID: c.ID,
-		Subject:   fmt.Sprintf("%s %s", c.Name, subject),
-		Body:      err.Error(),
+		Subject:   fmt.Sprintf("【渠道异常】%s · %s", c.Name, stage),
+		Body:      body,
 	})
 }
 

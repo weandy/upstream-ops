@@ -721,6 +721,120 @@ func TestSubscriptionUsageAlertsAndCooldown(t *testing.T) {
 	}
 }
 
+func TestRefreshBalanceLowAndErrorNotifyFormat(t *testing.T) {
+	db := openTestDB(t)
+	channels := storage.NewChannels(db)
+	authSessions := storage.NewAuthSessions(db)
+	captchas := storage.NewCaptchas(db)
+	announcements := storage.NewUpstreamAnnouncements(db)
+	rates := storage.NewRates(db)
+	monitorLogs := storage.NewMonitorLogs(db)
+	notifies := storage.NewNotifications(db)
+	cipher, err := crypto.NewCipher("secret")
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+
+	var payloads []struct {
+		Event   string `json:"event"`
+		Subject string `json:"subject"`
+		Body    string `json:"body"`
+	}
+	webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Event   string `json:"event"`
+			Subject string `json:"subject"`
+			Body    string `json:"body"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			t.Fatalf("decode webhook: %v", err)
+		}
+		payloads = append(payloads, p)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer webhookSrv.Close()
+
+	if err := notifies.CreateChannel(&storage.NotificationChannel{
+		Name:         "webhook",
+		Type:         storage.NotifyWebhook,
+		ConfigCipher: mustEncrypt(t, cipher, `{"url":"`+webhookSrv.URL+`"}`),
+	}); err != nil {
+		t.Fatalf("create notify channel: %v", err)
+	}
+
+	var failCost atomic.Bool
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/me":
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"balance":8.5}}`))
+		case "/api/v1/usage/dashboard/stats":
+			if failCost.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`upstream failed with Bearer secret-token-1234567890`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"today_actual_cost":3.25,"total_actual_cost":120.5}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	ch := &storage.Channel{
+		Name:             "上游主站",
+		Type:             storage.ChannelTypeSub2API,
+		SiteURL:          apiSrv.URL,
+		Username:         "u",
+		PasswordCipher:   mustEncrypt(t, cipher, `{"access_token":"token"}`),
+		CredentialMode:   storage.CredentialModeToken,
+		MonitorEnabled:   true,
+		BalanceThreshold: 10,
+	}
+	if err := channels.Create(ch); err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+
+	channelSvc := channel.NewService(channels, authSessions, captchas, rates, monitorLogs, cipher)
+	dispatcher := notify.NewDispatcher(notifies, cipher, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Policy{
+		SendMaxAttempts: 1,
+	})
+	svc := NewService(channels, announcements, rates, monitorLogs, channelSvc, dispatcher, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if err := svc.RefreshBalance(context.Background(), ch); err != nil {
+		t.Fatalf("refresh balance: %v", err)
+	}
+	failCost.Store(true)
+	if err := svc.RefreshBalance(context.Background(), ch); err == nil {
+		t.Fatalf("expected error on 502")
+	}
+
+	if len(payloads) != 2 {
+		t.Fatalf("expected 2 webhook notifications, got %#v", payloads)
+	}
+	low := payloads[0]
+	if low.Event != string(storage.EventBalanceLow) {
+		t.Fatalf("first event = %q, want balance_low", low.Event)
+	}
+	for _, want := range []string{"上游主站", "$8.50", "$10.00", "今日消费", "$3.25", "累计消费", "$120.50", "UTC+8"} {
+		if !strings.Contains(low.Body, want) {
+			t.Fatalf("expected %q in balance_low body:\n%s", want, low.Body)
+		}
+	}
+
+	fail := payloads[1]
+	if fail.Event != string(storage.EventMonitorFailed) {
+		t.Fatalf("second event = %q, want monitor_failed", fail.Event)
+	}
+	for _, want := range []string{"上游主站", "消费采集失败", "UTC+8"} {
+		if !strings.Contains(fail.Body, want) {
+			t.Fatalf("expected %q in monitor_failed body:\n%s", want, fail.Body)
+		}
+	}
+	if strings.Contains(fail.Body, "secret-token-1234567890") {
+		t.Fatalf("monitor_failed body leaked bearer token:\n%s", fail.Body)
+	}
+}
+
 func mustEncrypt(t *testing.T, cipher *crypto.Cipher, plain string) string {
 	t.Helper()
 	out, err := cipher.Encrypt(plain)

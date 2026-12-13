@@ -83,50 +83,168 @@ func matchesTransitionChannel(subJSON string, instanceID uint, tr EventTransitio
 	return notify.MatchesSiteOpsChannel(subJSON, instanceID, tr.Event.RuleKey)
 }
 
-// FormatTransitionMessage 生成脱敏、零 PII 的告警/恢复通知标题与正文。
+func severityLabelZH(severity string) string {
+	switch strings.ToLower(strings.TrimSpace(severity)) {
+	case SeverityCritical:
+		return "严重"
+	case SeverityWarning:
+		return "警告"
+	case SeverityInfo:
+		return "提示"
+	default:
+		return "警告"
+	}
+}
+
+func ruleLabelZH(ruleKey string) string {
+	switch strings.TrimSpace(ruleKey) {
+	case RuleSiteOffline:
+		return "站点探活不可达"
+	case RuleAuthInvalid:
+		return "管理员密钥失效"
+	case RuleInfraDown:
+		return "数据库或 Redis 异常"
+	case RuleGroupPoolExhausted:
+		return "分组可用号池耗尽"
+	case RuleSLADegraded:
+		return "站点 SLA 明显下降"
+	case RuleConcurrencySaturated:
+		return "并发接近饱和"
+	case RuleHighSwitchSpike:
+		return "账号切换频次异常升高"
+	case RuleResourcePressure:
+		return "宿主资源压力偏高"
+	case RuleJobOrCacheUnhealthy:
+		return "后台任务或缓存异常"
+	case RuleAccountErrorNew:
+		return "账号进入异常状态"
+	case RuleAccountRateLimitWave:
+		return "账号集中触发限流"
+	case RulePoolCannotSustainReset:
+		return "号池预计撑不到重置"
+	default:
+		clean := SanitizeErrorText(ruleKey, 64)
+		if clean == "" {
+			return "站点运维事件"
+		}
+		return clean
+	}
+}
+
+func ruleAdviceZH(ruleKey string) string {
+	switch strings.TrimSpace(ruleKey) {
+	case RuleSiteOffline:
+		return "检查站点服务进程、反向代理与网络连通性。"
+	case RuleAuthInvalid:
+		return "核对并轮换该实例的管理员 API Key 权限。"
+	case RuleInfraDown:
+		return "检查数据库与 Redis 连通性、连接池及宿主磁盘状态。"
+	case RuleGroupPoolExhausted:
+		return "尽快补充该分组可用账号或暂时分流该分组流量。"
+	case RuleSLADegraded:
+		return "排查上游 5xx/超时集中来源，必要时摘除异常账号或代理。"
+	case RuleConcurrencySaturated:
+		return "检查高并发分组负载与限流策略，必要时扩容号池或错峰调度。"
+	case RuleHighSwitchSpike:
+		return "排查是否出现频繁报错切号或集中触发上游限流。"
+	case RuleResourcePressure:
+		return "检查宿主 CPU、内存与队列积压情况，评估扩容或降载。"
+	case RuleJobOrCacheUnhealthy:
+		return "检查站点后台任务心跳与认证缓存同步队列日志。"
+	case RuleAccountErrorNew:
+		return "查看异常账号具体报错，及时修复凭据或临时隔离。"
+	case RuleAccountRateLimitWave:
+		return "检查大流量客户端或探测并发，适当分散出口代理与请求频率。"
+	case RulePoolCannotSustainReset:
+		return "提前补充号池额度或调低高耗分组的流量占比。"
+	default:
+		return "请前往站点运维面板查看最新快照与明细日志。"
+	}
+}
+
+func formatResourceLabelZH(resourceKey string) string {
+	clean := strings.TrimSpace(SanitizeErrorText(resourceKey, 80))
+	if clean == "" || clean == "site" {
+		return "整站"
+	}
+	if clean == "auth_cache" {
+		return "认证缓存"
+	}
+	if clean == "db" || clean == "database" {
+		return "数据库"
+	}
+	if clean == "redis" {
+		return "Redis"
+	}
+	if clean == "infra" {
+		return "基础设施（DB/Redis）"
+	}
+	if strings.HasPrefix(clean, "group:") {
+		id := strings.TrimSpace(strings.TrimPrefix(clean, "group:"))
+		if id != "" {
+			return "分组 #" + id
+		}
+		return "分组"
+	}
+	if strings.HasPrefix(clean, "account:") {
+		id := strings.TrimSpace(strings.TrimPrefix(clean, "account:"))
+		if id != "" {
+			return "账号 #" + id
+		}
+		return "账号"
+	}
+	if strings.HasPrefix(clean, "job:") {
+		name := strings.TrimSpace(strings.TrimPrefix(clean, "job:"))
+		if name != "" {
+			return "后台任务 " + name
+		}
+		return "后台任务"
+	}
+	return clean
+}
+
+// FormatTransitionMessage 生成告警/恢复通知标题与正文（保留业务信息，仅剥离密钥与凭据）。
 func FormatTransitionMessage(inst storage.SiteOpsInstance, tr EventTransition) (subject, body string) {
 	siteName := SanitizeErrorText(inst.Name, 80)
 	if siteName == "" {
-		siteName = fmt.Sprintf("instance#%d", inst.ID)
+		siteName = fmt.Sprintf("实例 #%d", inst.ID)
 	}
+	ruleLabel := ruleLabelZH(tr.Event.RuleKey)
 	title := SanitizeErrorText(tr.Event.Title, 160)
 	if title == "" {
-		title = tr.Event.RuleKey
+		title = ruleLabel
 	}
 	summary := SanitizeErrorText(tr.Event.Summary, 400)
-	resource := SanitizeErrorText(tr.Event.ResourceKey, 80)
-	if resource == "" {
-		resource = "site"
-	}
+	resourceLabel := formatResourceLabelZH(tr.Event.ResourceKey)
+	sevLabel := severityLabelZH(tr.Event.Severity)
 
 	if tr.Kind == DeliveryKindRecovery {
 		subject = fmt.Sprintf("[站点恢复] %s · %s", siteName, title)
 	} else {
-		sev := strings.ToUpper(strings.TrimSpace(tr.Event.Severity))
-		if sev == "" {
-			sev = "WARNING"
-		}
-		subject = fmt.Sprintf("[站点告警/%s] %s · %s", sev, siteName, title)
+		subject = fmt.Sprintf("[站点告警·%s] %s · %s", sevLabel, siteName, title)
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "站点：%s (ID=%d)\n", siteName, inst.ID)
-	fmt.Fprintf(&b, "规则：%s\n", tr.Event.RuleKey)
-	fmt.Fprintf(&b, "资源：%s\n", resource)
+	fmt.Fprintf(&b, "站点：%s（实例 #%d）\n", siteName, inst.ID)
+	fmt.Fprintf(&b, "类型：%s\n", ruleLabel)
+	fmt.Fprintf(&b, "对象：%s\n", resourceLabel)
 	if tr.Kind == DeliveryKindRecovery {
 		b.WriteString("状态：已恢复\n")
+		if summary != "" {
+			fmt.Fprintf(&b, "详情：%s\n", summary)
+		}
 		if tr.Event.ResolvedAt != nil {
-			fmt.Fprintf(&b, "恢复时间：%s\n", tr.Event.ResolvedAt.In(locUTC8).Format("2006-01-02 15:04:05 UTC+8"))
+			fmt.Fprintf(&b, "恢复时间：%s\n", tr.Event.ResolvedAt.In(locUTC8).Format("2006-01-02 15:04:05 (UTC+8)"))
 		}
 	} else {
-		fmt.Fprintf(&b, "级别：%s\n", tr.Event.Severity)
-		fmt.Fprintf(&b, "状态：告警中（连续命中 %d 次）\n", tr.Event.ConsecutiveHits)
-		if !tr.Event.FiredAt.IsZero() {
-			fmt.Fprintf(&b, "触发时间：%s\n", tr.Event.FiredAt.In(locUTC8).Format("2006-01-02 15:04:05 UTC+8"))
+		fmt.Fprintf(&b, "状态：告警中（级别：%s，连续命中 %d 次）\n", sevLabel, tr.Event.ConsecutiveHits)
+		if summary != "" {
+			fmt.Fprintf(&b, "详情：%s\n", summary)
 		}
-	}
-	if summary != "" {
-		fmt.Fprintf(&b, "摘要：%s\n", summary)
+		if !tr.Event.FiredAt.IsZero() {
+			fmt.Fprintf(&b, "触发时间：%s\n", tr.Event.FiredAt.In(locUTC8).Format("2006-01-02 15:04:05 (UTC+8)"))
+		}
+		fmt.Fprintf(&b, "建议：%s\n", ruleAdviceZH(tr.Event.RuleKey))
 	}
 	return subject, strings.TrimSpace(b.String())
 }
