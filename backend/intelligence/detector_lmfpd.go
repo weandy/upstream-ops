@@ -13,10 +13,18 @@ import (
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
+const (
+	defaultLMFPDConcurrency     = 1
+	defaultLMFPDRoundIntervalMS = 1500
+	minLMFPDRoundIntervalMS     = 500
+	maxLMFPDRoundIntervalMS     = 10000
+)
+
 type lmfpdParams struct {
-	ClaimedModel string `json:"claimed_model,omitempty"`
-	Concurrency  int    `json:"concurrency,omitempty"`
-	MaxTokens    int    `json:"max_tokens,omitempty"`
+	ClaimedModel    string `json:"claimed_model,omitempty"`
+	Concurrency     int    `json:"concurrency,omitempty"`
+	RoundIntervalMS *int   `json:"round_interval_ms,omitempty"`
+	MaxTokens       int    `json:"max_tokens,omitempty"`
 }
 
 // LMFPDDetector 基于 MIT 协议 Ikaleio/lm-detector 的纯 Go 数字指纹检测插件。
@@ -34,6 +42,8 @@ func NewLMFPDDetector(mgr *lmfpd.Manager) Detector {
 func (*LMFPDDetector) Key() string { return DetectorKeyLMFPD }
 
 func (*LMFPDDetector) Meta() DetectorMeta {
+	minConc, maxConc, stepOne := 1, lmfpd.ChallengeCount, 1
+	minInterval, maxInterval, stepInterval := minLMFPDRoundIntervalMS, maxLMFPDRoundIntervalMS, 100
 	return DetectorMeta{
 		Key:                DetectorKeyLMFPD,
 		Name:               "数字指纹（lmfpd）",
@@ -57,8 +67,22 @@ func (*LMFPDDetector) Meta() DetectorMeta {
 				Key:         "concurrency",
 				Label:       "3 轮采样并发数",
 				Type:        "number",
-				Default:     3,
-				Description: "取值 1-3，默认为 3 并发采样以缩短耗时。",
+				Default:     defaultLMFPDConcurrency,
+				Min:         &minConc,
+				Max:         &maxConc,
+				Step:        &stepOne,
+				Description: "取值 1-3，默认为 1（串行采样）以避免触发上游并发风控。",
+			},
+			{
+				Key:         "round_interval_ms",
+				Label:       "轮间间隔",
+				Type:        "number",
+				Default:     defaultLMFPDRoundIntervalMS,
+				Min:         &minInterval,
+				Max:         &maxInterval,
+				Step:        &stepInterval,
+				Unit:        "ms",
+				Description: "串行采样模式下相邻两轮之间的等待时间，默认 1500ms。",
 			},
 		},
 	}
@@ -71,6 +95,9 @@ func (*LMFPDDetector) ValidateParams(rawJSON string) error {
 	}
 	if p.Concurrency < 0 || p.Concurrency > lmfpd.ChallengeCount {
 		return fmt.Errorf("concurrency must be between 0 and %d", lmfpd.ChallengeCount)
+	}
+	if p.RoundIntervalMS != nil && (*p.RoundIntervalMS < 0 || *p.RoundIntervalMS > maxLMFPDRoundIntervalMS) {
+		return fmt.Errorf("round_interval_ms must be between 0 and %d", maxLMFPDRoundIntervalMS)
 	}
 	return nil
 }
@@ -104,8 +131,20 @@ func (d *LMFPDDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 		roundRequest.Timeout = directLMFPDTimeoutSec * time.Second
 	}
 	concurrency := p.Concurrency
-	if concurrency <= 0 || concurrency > lmfpd.ChallengeCount {
+	if concurrency <= 0 {
+		concurrency = defaultLMFPDConcurrency
+	} else if concurrency > lmfpd.ChallengeCount {
 		concurrency = lmfpd.ChallengeCount
+	}
+	roundInterval := time.Duration(defaultLMFPDRoundIntervalMS) * time.Millisecond
+	if p.RoundIntervalMS != nil {
+		ms := *p.RoundIntervalMS
+		if ms < 0 {
+			ms = 0
+		} else if ms > maxLMFPDRoundIntervalMS {
+			ms = maxLMFPDRoundIntervalMS
+		}
+		roundInterval = time.Duration(ms) * time.Millisecond
 	}
 	claimed := strings.TrimSpace(p.ClaimedModel)
 	if claimed == "" {
@@ -126,56 +165,78 @@ func (d *LMFPDDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 	}
 	rounds := make([]roundResult, lmfpd.ChallengeCount)
 
-	sem := make(chan struct{}, concurrency)
-	var wg sync.WaitGroup
-	for i := 0; i < lmfpd.ChallengeCount; i++ {
-		i := i
+	runSingleRound := func(i int) {
 		ch := challenges[i]
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				rounds[i].errMsg = ctx.Err().Error()
-				return
-			}
+		if err := ctx.Err(); err != nil {
+			rounds[i].errMsg = err.Error()
+			return
+		}
+		llmReq := roundRequest
+		llmReq.SystemPrompt = ch.Instructions
+		llmReq.Prompt = ch.Prompt
 
+		resp, callErr := client.Complete(ctx, llmReq)
+		if resp != nil {
+			rounds[i].firstToken = resp.FirstTokenMS
+			rounds[i].latency = resp.LatencyMS
+			rounds[i].outTokens = resp.OutputTokens
+			rounds[i].errClass = resp.ErrorClass
+			rounds[i].retryAfter = resp.RetryAfterSec
+		}
+		if callErr != nil {
+			rounds[i].errMsg = callErr.Error()
+			rounds[i].reply = lmfpd.Prepare("", ch.ExpectedCount)
+			return
+		}
+		if resp == nil {
+			rounds[i].errMsg = "empty response"
+			rounds[i].reply = lmfpd.Prepare("", ch.ExpectedCount)
+			return
+		}
+		rounds[i].reply = lmfpd.Prepare(resp.Content, ch.ExpectedCount)
+		if !rounds[i].reply.Valid() {
+			rounds[i].errMsg = fmt.Sprintf("有效数字不足（解析 %d 个）", rounds[i].reply.Count())
+		}
+	}
+
+	if concurrency == 1 {
+		for i := 0; i < lmfpd.ChallengeCount; i++ {
 			if err := ctx.Err(); err != nil {
 				rounds[i].errMsg = err.Error()
-				return
+				continue
 			}
-
-			llmReq := roundRequest
-			llmReq.SystemPrompt = ch.Instructions
-			llmReq.Prompt = ch.Prompt
-
-			resp, callErr := client.Complete(ctx, llmReq)
-			if resp != nil {
-				rounds[i].firstToken = resp.FirstTokenMS
-				rounds[i].latency = resp.LatencyMS
-				rounds[i].outTokens = resp.OutputTokens
-				rounds[i].errClass = resp.ErrorClass
-				rounds[i].retryAfter = resp.RetryAfterSec
+			if i > 0 && roundInterval > 0 {
+				timer := time.NewTimer(roundInterval)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					rounds[i].errMsg = ctx.Err().Error()
+					continue
+				}
 			}
-			if callErr != nil {
-				rounds[i].errMsg = callErr.Error()
-				rounds[i].reply = lmfpd.Prepare("", ch.ExpectedCount)
-				return
-			}
-			if resp == nil {
-				rounds[i].errMsg = "empty response"
-				rounds[i].reply = lmfpd.Prepare("", ch.ExpectedCount)
-				return
-			}
-			rounds[i].reply = lmfpd.Prepare(resp.Content, ch.ExpectedCount)
-			if !rounds[i].reply.Valid() {
-				rounds[i].errMsg = fmt.Sprintf("有效数字不足（解析 %d 个）", rounds[i].reply.Count())
-			}
-		}()
+			runSingleRound(i)
+		}
+	} else {
+		sem := make(chan struct{}, concurrency)
+		var wg sync.WaitGroup
+		for i := 0; i < lmfpd.ChallengeCount; i++ {
+			i := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					rounds[i].errMsg = ctx.Err().Error()
+					return
+				}
+				runSingleRound(i)
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	replies := make([]lmfpd.Reply, lmfpd.ChallengeCount)
 	var (

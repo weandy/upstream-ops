@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -556,5 +557,80 @@ func TestAutoMigrateRelaxesProbeTargetNameUniqueIndex(t *testing.T) {
 	}
 	if err := targets.Create(t2); err != nil {
 		t.Fatalf("create t2 with same name after migrate failed: %v", err)
+	}
+}
+
+func TestAutoMigrateSoftensLegacyLMFPDConfigs(t *testing.T) {
+	db := openTestDB(t)
+	targets := NewProbeTargets(db)
+	detectors := NewProbeDetectorConfigs(db)
+
+	t1 := &ProbeTarget{Name: "legacy-lmfpd-1", Slug: "legacy-lmfpd-1", SourceKind: ProbeSourceDirect, BaseURL: "https://a.example.com", Enabled: true}
+	t2 := &ProbeTarget{Name: "explicit-lmfpd-2", Slug: "explicit-lmfpd-2", SourceKind: ProbeSourceDirect, BaseURL: "https://b.example.com", Enabled: true}
+	if err := targets.Create(t1); err != nil {
+		t.Fatalf("create t1: %v", err)
+	}
+	if err := targets.Create(t2); err != nil {
+		t.Fatalf("create t2: %v", err)
+	}
+
+	// 1. 旧版自动保存的 lmfpd（concurrency=3 且无 round_interval_ms）-> 应被平滑降为 concurrency=1 + round_interval_ms=1500。
+	if err := detectors.Upsert(&ProbeDetectorConfig{
+		TargetID: t1.ID, DetectorKey: "lmfpd", Enabled: true, ModelName: "m1",
+		ParamsJSON: `{"max_tokens":2048,"concurrency":3,"claimed_model":"gpt-6.2-sol"}`,
+	}); err != nil {
+		t.Fatalf("upsert legacy lmfpd: %v", err)
+	}
+	// 2. 新版用户显式带 round_interval_ms 且将 concurrency 改为 2 -> 应保持用户选择不动。
+	if err := detectors.Upsert(&ProbeDetectorConfig{
+		TargetID: t2.ID, DetectorKey: "lmfpd", Enabled: true, ModelName: "m2",
+		ParamsJSON: `{"max_tokens":2048,"concurrency":2,"round_interval_ms":1500}`,
+	}); err != nil {
+		t.Fatalf("upsert explicit lmfpd: %v", err)
+	}
+	// 3. 非 lmfpd 插件 -> 不应被触碰。
+	if err := detectors.Upsert(&ProbeDetectorConfig{
+		TargetID: t1.ID, DetectorKey: "candy", Enabled: true, ModelName: "m1",
+		ParamsJSON: `{"max_tokens":4096}`,
+	}); err != nil {
+		t.Fatalf("upsert candy: %v", err)
+	}
+
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	got1, err := detectors.Find(t1.ID, "lmfpd")
+	if err != nil {
+		t.Fatalf("find t1 lmfpd: %v", err)
+	}
+	var p1 map[string]any
+	if err := json.Unmarshal([]byte(got1.ParamsJSON), &p1); err != nil {
+		t.Fatalf("unmarshal t1 params %q: %v", got1.ParamsJSON, err)
+	}
+	if p1["concurrency"] != float64(1) || p1["round_interval_ms"] != float64(1500) || p1["claimed_model"] != "gpt-6.2-sol" || p1["max_tokens"] != float64(2048) {
+		t.Fatalf("expected legacy lmfpd softened to concurrency=1 & round_interval_ms=1500, got %v", p1)
+	}
+
+	got2, err := detectors.Find(t2.ID, "lmfpd")
+	if err != nil {
+		t.Fatalf("find t2 lmfpd: %v", err)
+	}
+	var p2 map[string]any
+	if err := json.Unmarshal([]byte(got2.ParamsJSON), &p2); err != nil {
+		t.Fatalf("unmarshal t2 params %q: %v", got2.ParamsJSON, err)
+	}
+	if p2["concurrency"] != float64(2) || p2["round_interval_ms"] != float64(1500) {
+		t.Fatalf("expected explicit newer lmfpd config preserved, got %v", p2)
+	}
+
+	gotCandy, err := detectors.Find(t1.ID, "candy")
+	if err != nil || gotCandy.ParamsJSON != `{"max_tokens":4096}` {
+		t.Fatalf("expected candy untouched, got %+v err=%v", gotCandy, err)
+	}
+
+	// 二次执行幂等。
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("second AutoMigrate: %v", err)
 	}
 }

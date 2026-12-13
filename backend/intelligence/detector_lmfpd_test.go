@@ -240,3 +240,77 @@ func TestLMFPDQueuedRoundsStopAfterParentCancellation(t *testing.T) {
 		t.Fatalf("expected only the active round to reach the transport: calls=%d err=%v", calls.Load(), err)
 	}
 }
+
+func TestLMFPDDefaultsToSerialWithRoundInterval(t *testing.T) {
+	det := NewLMFPDDetector(nil)
+	meta := det.Meta()
+	var concDefault, intervalDefault any
+	for _, f := range meta.ParamsSchema {
+		switch f.Key {
+		case "concurrency":
+			concDefault = f.Default
+		case "round_interval_ms":
+			intervalDefault = f.Default
+		}
+	}
+	if concDefault != 1 {
+		t.Fatalf("expected lmfpd default concurrency=1 in schema, got %v", concDefault)
+	}
+	if intervalDefault != 1500 {
+		t.Fatalf("expected lmfpd default round_interval_ms=1500 in schema, got %v", intervalDefault)
+	}
+
+	// 不指定 concurrency 时，默认必须以单路串行执行（峰值=1），且遵守显式 round_interval_ms。
+	var active, peak atomic.Int32
+	stub := probeLLMFunc(func(ctx context.Context, _ llmclient.Request) (*llmclient.Response, error) {
+		cur := active.Add(1)
+		defer active.Add(-1)
+		for prev := peak.Load(); cur > prev && !peak.CompareAndSwap(prev, cur); prev = peak.Load() {
+		}
+		time.Sleep(15 * time.Millisecond)
+		return &llmclient.Response{Content: "1", Complete: true}, nil
+	})
+	start := time.Now()
+	if _, err := det.Run(context.Background(), stub, DetectorRunRequest{
+		ParamsJSON: `{"round_interval_ms":60}`,
+	}); err != nil {
+		t.Fatalf("lmfpd default serial run failed: %v", err)
+	}
+	elapsed := time.Since(start)
+	if peak.Load() != 1 {
+		t.Fatalf("expected default lmfpd peak concurrency=1, got %d", peak.Load())
+	}
+	// 3 轮之间有 2 次 60ms 间隔，总耗时至少 >= 120ms。
+	if elapsed < 120*time.Millisecond {
+		t.Fatalf("expected round_interval_ms pacing (>=120ms), got %v", elapsed)
+	}
+}
+
+func TestLMFPDRoundIntervalStopsOnCancel(t *testing.T) {
+	det := NewLMFPDDetector(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls atomic.Int32
+	stub := probeLLMFunc(func(ctx context.Context, _ llmclient.Request) (*llmclient.Response, error) {
+		if calls.Add(1) == 1 {
+			go func() {
+				time.Sleep(25 * time.Millisecond)
+				cancel()
+			}()
+		}
+		return &llmclient.Response{Content: "1", Complete: true}, nil
+	})
+	start := time.Now()
+	_, err := det.Run(ctx, stub, DetectorRunRequest{
+		ParamsJSON: `{"concurrency":1,"round_interval_ms":5000}`,
+	})
+	if err != nil {
+		t.Fatalf("unexpected run error: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected cancel during round interval to stop remaining rounds, calls=%d", calls.Load())
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("expected prompt exit on cancel during round interval, took %v", elapsed)
+	}
+}

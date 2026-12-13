@@ -2,6 +2,7 @@
 package storage
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -247,6 +248,9 @@ func AutoMigrate(db *gorm.DB) error {
 	if err := relaxProbeTargetNameUniqueIndex(db); err != nil {
 		return fmt.Errorf("relax probe_targets.name unique index: %w", err)
 	}
+	if err := softenLegacyLMFPDConfigs(db); err != nil {
+		return fmt.Errorf("soften legacy lmfpd configs: %w", err)
+	}
 	return backfillChannelTodayCostAt(db)
 }
 
@@ -281,6 +285,75 @@ func relaxProbeTargetNameUniqueIndex(db *gorm.DB) error {
 		}
 	}
 	return nil
+}
+
+// softenLegacyLMFPDConfigs 将旧版默认写入的 lmfpd 高并发配置（无 round_interval_ms 且 concurrency > 1）
+// 一次性平滑降为串行（concurrency=1, round_interval_ms=1500）；
+// 已包含 round_interval_ms 的新版配置视为用户显式选择，迁移时保持不动。
+func softenLegacyLMFPDConfigs(db *gorm.DB) error {
+	if !db.Migrator().HasTable(&ProbeDetectorConfig{}) {
+		return nil
+	}
+	var rows []ProbeDetectorConfig
+	if err := db.Where("detector_key = ? AND params_json <> ?", "lmfpd", "").Find(&rows).Error; err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for _, row := range rows {
+		raw := strings.TrimSpace(row.ParamsJSON)
+		if raw == "" {
+			continue
+		}
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.UseNumber()
+		var params map[string]any
+		if err := dec.Decode(&params); err != nil || params == nil {
+			continue
+		}
+		if _, hasInterval := params["round_interval_ms"]; hasInterval {
+			continue
+		}
+		concRaw, hasConc := params["concurrency"]
+		if !hasConc {
+			continue
+		}
+		concVal, ok := parseJSONInt(concRaw)
+		if !ok || concVal <= 1 {
+			continue
+		}
+		params["concurrency"] = 1
+		params["round_interval_ms"] = 1500
+		encoded, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		if err := db.Model(&ProbeDetectorConfig{}).Where("id = ?", row.ID).Updates(map[string]any{
+			"params_json": string(encoded),
+			"updated_at":  now,
+		}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func parseJSONInt(v any) (int64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return i, true
+		}
+		if f, err := n.Float64(); err == nil {
+			return int64(f), true
+		}
+	case float64:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	}
+	return 0, false
 }
 
 // backfillChannelTodayCostAt 给升级前写入的 today_cost 补上采集时间 today_cost_at。

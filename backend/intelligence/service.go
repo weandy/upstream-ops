@@ -90,6 +90,11 @@ type Service struct {
 	backoffPolicy       BackoffPolicy
 	keyLocks            sync.Map
 	targetDetectorLocks sync.Map
+	siteScheduleLocks   sync.Map
+	siteHeavyLocks      sync.Map
+	siteLivenessLocks   sync.Map
+	siteHeavyLastFinish sync.Map
+	heavySiteCooldown   time.Duration
 	inflight            inflightGroup
 	resultHook          ResultHook
 	onPublicDataChanged func()
@@ -246,7 +251,7 @@ func (s *Service) UpdateTarget(id uint, in TargetInput) (*storage.ProbeTarget, e
 		return nil, friendlyTargetSaveError(err, updated.Slug)
 	}
 	if updated.Enabled {
-		_ = s.Configs.ResetTargetBackoff(updated.ID, time.Now().UTC())
+		_ = s.resetTargetBackoffStaggered(updated.ID, time.Now().UTC())
 	}
 	s.notifyPublicDataChanged()
 	return updated, nil
@@ -264,7 +269,7 @@ func (s *Service) SetTargetEnabled(id uint, enabled bool) (*storage.ProbeTarget,
 			return nil, err
 		}
 		if enabled {
-			_ = s.Configs.ResetTargetBackoff(id, time.Now().UTC())
+			_ = s.resetTargetBackoffStaggered(id, time.Now().UTC())
 		}
 		s.notifyPublicDataChanged()
 	}
@@ -456,7 +461,7 @@ func (s *Service) EnsureChannelKey(ctx context.Context, targetID uint) (*storage
 	if err := s.Targets.UpdateKey(target.ID, finalKey.ID, keyName, cipherText, hint); err != nil {
 		return nil, err
 	}
-	_ = s.Configs.ResetTargetBackoff(target.ID, time.Now().UTC())
+	_ = s.resetTargetBackoffStaggered(target.ID, time.Now().UTC())
 	return s.Targets.FindByID(target.ID)
 }
 

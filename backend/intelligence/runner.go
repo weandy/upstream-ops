@@ -80,9 +80,15 @@ func (s *Service) GetTargetDetectors(targetID uint) ([]storage.ProbeDetectorConf
 
 // SaveTargetDetectors 校验并批量保存某目标的插拔式插件配置。
 func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput) ([]storage.ProbeDetectorConfig, error) {
-	if _, err := s.Targets.FindByID(targetID); err != nil {
+	target, err := s.Targets.FindByID(targetID)
+	if err != nil {
 		return nil, err
 	}
+	siteKey := s.siteKeyForTarget(target, nil)
+	siteMu := s.siteScheduleMutex(siteKey)
+	siteMu.Lock()
+	defer siteMu.Unlock()
+
 	// An empty key is reserved for serializing saves of the target's whole configuration.
 	unlock := s.lockTargetDetector(targetID, "")
 	defer unlock()
@@ -97,6 +103,23 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 	}
 
 	now := time.Now().UTC()
+	touchedKeys := make(map[string]bool, len(items))
+	for _, in := range items {
+		touchedKeys[strings.TrimSpace(in.DetectorKey)] = true
+	}
+	occupiedHeavy, err := s.collectSameSiteOccupiedHeavyTimes(siteKey, targetID, touchedKeys, now)
+	if err != nil {
+		return nil, err
+	}
+
+	type pendingHeavySchedule struct {
+		cfg      *storage.ProbeDetectorConfig
+		base     time.Time
+		step     time.Duration
+		forceNew bool
+	}
+	var pendingHeavy []pendingHeavySchedule
+
 	configs := make([]*storage.ProbeDetectorConfig, 0, len(items))
 	for _, in := range items {
 		key := strings.TrimSpace(in.DetectorKey)
@@ -105,6 +128,7 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 			return nil, fmt.Errorf("unknown detector_key %q", key)
 		}
 		meta := det.Meta()
+		isHeavy := meta.Category != DetectorCategoryLiveness
 
 		modelName := strings.TrimSpace(in.ModelName)
 		if in.Enabled && modelName == "" {
@@ -157,12 +181,22 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 		}
 
 		var nextRunAt *time.Time
+		needHeavySlot := false
+		var heavyBase time.Time
+		heavyStep := heavyStaggerStepForInterval(interval)
+
 		if hasPrev {
 			nextRunAt = prev.NextRunAt
-			// 从禁用切换为启用、或缺少计划时间时，立即安排下一轮执行。
+			// 从禁用切换为启用、或缺少计划时间时，安排下一轮执行：
+			// liveness 立即执行；重型插件按同站 5 分钟步长错峰排期。
 			if in.Enabled && (!prev.Enabled || nextRunAt == nil) {
-				t := now
-				nextRunAt = &t
+				if isHeavy {
+					needHeavySlot = true
+					heavyBase = now.Add(heavyStep)
+				} else {
+					t := now
+					nextRunAt = &t
+				}
 			} else if in.Enabled && interval != prev.IntervalSeconds && nextRunAt != nil {
 				newDur := time.Duration(interval) * time.Second
 				if prev.LastRunAt != nil {
@@ -177,19 +211,37 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 							candidate = capNext
 						}
 					}
-					nextRunAt = &candidate
+					if isHeavy {
+						needHeavySlot = true
+						heavyBase = candidate
+					} else {
+						nextRunAt = &candidate
+					}
 				} else if interval < prev.IntervalSeconds {
-					if capNext := now.Add(newDur); nextRunAt.After(capNext) {
-						nextRunAt = &capNext
+					candidate := *nextRunAt
+					if capNext := now.Add(newDur); candidate.After(capNext) {
+						candidate = capNext
+					}
+					if isHeavy {
+						needHeavySlot = true
+						heavyBase = candidate
+					} else {
+						nextRunAt = &candidate
 					}
 				}
 			}
 		} else if in.Enabled {
-			t := now
-			nextRunAt = &t
+			if isHeavy {
+				needHeavySlot = true
+				heavyBase = now.Add(heavyStep)
+			} else {
+				t := now
+				nextRunAt = &t
+			}
 		}
 		if !in.Enabled {
 			nextRunAt = nil
+			needHeavySlot = false
 		}
 
 		cfg := &storage.ProbeDetectorConfig{
@@ -209,7 +261,26 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 			BackoffUntil:      nil,
 			NextRunAt:         nextRunAt,
 		}
+		if in.Enabled && isHeavy {
+			if needHeavySlot {
+				pendingHeavy = append(pendingHeavy, pendingHeavySchedule{
+					cfg:      cfg,
+					base:     heavyBase,
+					step:     heavyStep,
+					forceNew: true,
+				})
+			} else if cfg.NextRunAt != nil {
+				occupiedHeavy = append(occupiedHeavy, cfg.NextRunAt.UTC())
+			}
+		}
 		configs = append(configs, cfg)
+	}
+
+	for _, p := range pendingHeavy {
+		slot := allocateHeavySlot(p.base, occupiedHeavy, p.step)
+		occupiedHeavy = append(occupiedHeavy, slot)
+		ts := slot
+		p.cfg.NextRunAt = &ts
 	}
 
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
@@ -535,6 +606,10 @@ func (s *Service) Start(tickInterval time.Duration, concurrency int) {
 		return
 	}
 
+	if _, err := s.RebalanceHeavySchedules(time.Now().UTC()); err != nil && s.Log != nil {
+		s.Log.Warn("rebalance heavy probe schedules on start failed", "err", err)
+	}
+
 	s.shutdownCtx, s.shutdownCancel = context.WithCancel(context.Background())
 	s.runnerRunning = true
 	s.startTickerLocked(tickInterval, concurrency)
@@ -645,11 +720,57 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, sem chan stru
 		}
 		return
 	}
+	if len(dueList) == 0 {
+		return
+	}
+
+	// liveness 优先于重型插件，保证 60s 测活不因重型插件积压而饿死。
+	sort.SliceStable(dueList, func(i, j int) bool {
+		hi := s.isHeavyDetector(dueList[i].DetectorKey)
+		hj := s.isHeavyDetector(dueList[j].DetectorKey)
+		if hi != hj {
+			return !hi
+		}
+		ai, aj := dueList[i].NextRunAt, dueList[j].NextRunAt
+		if ai == nil && aj != nil {
+			return true
+		}
+		if ai != nil && aj == nil {
+			return false
+		}
+		if ai != nil && aj != nil && !ai.UTC().Equal(aj.UTC()) {
+			return ai.UTC().Before(aj.UTC())
+		}
+		return dueList[i].ID < dueList[j].ID
+	})
+
+	siteKeys := make(map[uint]string, len(dueList))
+	resolveSiteKey := func(targetID uint) string {
+		if sk, ok := siteKeys[targetID]; ok {
+			return sk
+		}
+		t, findErr := s.Targets.FindByID(targetID)
+		if findErr != nil {
+			sk := fmt.Sprintf("target:%d", targetID)
+			siteKeys[targetID] = sk
+			return sk
+		}
+		sk := s.siteKeyForTarget(t, nil)
+		siteKeys[targetID] = sk
+		return sk
+	}
+
 	for _, cfg := range dueList {
 		if tickCtx.Err() != nil {
 			return
 		}
 		cfg := cfg
+		isHeavy := s.isHeavyDetector(cfg.DetectorKey)
+		siteKey := resolveSiteKey(cfg.TargetID)
+		if isHeavy && s.isHeavySiteCoolingDown(siteKey, now) {
+			continue
+		}
+
 		interval := time.Duration(cfg.IntervalSeconds) * time.Second
 		if interval < MinDetectorIntervalSec*time.Second {
 			interval = MinDetectorIntervalSec * time.Second
@@ -666,13 +787,27 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, sem chan stru
 			<-sem
 			continue
 		}
+		// 同上游站点互斥：重型插件之间严格串行；liveness 走独立通道，绝不被重型插件阻塞，
+		// 同时避免同站多个 liveness 在同一毫秒齐发。
+		var siteLock *sync.Mutex
+		if isHeavy {
+			siteLock = s.siteHeavyMutex(siteKey)
+		} else {
+			siteLock = s.siteLivenessMutex(siteKey)
+		}
+		if !siteLock.TryLock() {
+			lock.Unlock()
+			<-sem
+			continue
+		}
 
 		// 拿到槽位后检查任务是否仍到期，再推进 next_run_at。
 		preAdvancedNext := now.Add(interval)
 		advanced, err := s.Configs.AdvanceDueSchedule(cfg.ID, now, preAdvancedNext)
 		if err != nil || !advanced {
-			<-sem
+			siteLock.Unlock()
 			lock.Unlock()
+			<-sem
 			if err != nil && s.Log != nil {
 				s.Log.Warn("advance probe schedule failed", "config_id", cfg.ID, "err", err)
 			}
@@ -684,6 +819,12 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, sem chan stru
 			defer s.jobWG.Done()
 			defer func() { <-sem }()
 			defer lock.Unlock()
+			defer func() {
+				if isHeavy {
+					s.markHeavySiteFinished(siteKey, time.Now().UTC())
+				}
+				siteLock.Unlock()
+			}()
 			res, execErr := s.executeDetector(jobCtx, cfg.TargetID, cfg.DetectorKey, RunOptions{}, true)
 			finished := time.Now().UTC()
 			if jobCtx.Err() != nil {
@@ -701,6 +842,15 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, sem chan stru
 				scheduleCfg.NextRunAt = cfg.NextRunAt
 			}
 			decision := ComputeNextSchedule(s.currentBackoffPolicy(), &scheduleCfg, res, execErr, finished, nil)
+			if isHeavy && decision.BackoffUntil == nil {
+				decision.NextRunAt = s.avoidHeavySiteCollision(
+					scheduleCfg.TargetID,
+					scheduleCfg.DetectorKey,
+					decision.NextRunAt,
+					scheduleCfg.IntervalSeconds,
+					finished,
+				)
+			}
 			_ = s.Configs.UpdateScheduleWithBackoff(
 				scheduleCfg.ID,
 				finished,
