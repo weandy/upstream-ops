@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import {
   AlertTriangle,
   CheckCircle2,
@@ -7,8 +7,10 @@ import {
   Eye,
   FileText,
   LayoutTemplate,
+  Monitor,
   Plus,
   Save,
+  Smartphone,
   Sparkles,
   Trash2,
 } from "lucide-react"
@@ -65,33 +67,109 @@ const empty: MailTemplateView = {
 const controlSelectClass =
   "h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm shadow-xs outline-none transition-colors focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
 
-export function MailPreview({ preview }: { preview: MailTemplatePreview }) {
+export function MailPreview({
+  preview,
+  badgeText = "沙箱安全渲染",
+  statusText,
+  statusTone = "default",
+  minHeightClass = "h-96",
+  headerActions,
+}: {
+  preview: MailTemplatePreview
+  badgeText?: string
+  statusText?: string
+  statusTone?: "default" | "success" | "warning" | "error"
+  minHeightClass?: string
+  headerActions?: ReactNode
+}) {
+  const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop")
+
+  const statusToneClass =
+    statusTone === "success"
+      ? "border-emerald-500/30 bg-emerald-500/[0.06] text-emerald-800 dark:text-emerald-200"
+      : statusTone === "warning"
+        ? "border-amber-500/35 bg-amber-500/[0.08] text-amber-800 dark:text-amber-200"
+        : statusTone === "error"
+          ? "border-destructive/35 bg-destructive/5 text-destructive"
+          : "border-border bg-muted/25 text-muted-foreground"
+
   return (
     <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/35 px-3.5 py-2.5">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <Eye className="size-3.5 shrink-0 text-muted-foreground" />
-          <h4 className="truncate text-xs font-semibold">{preview.subject}</h4>
+          <div className="min-w-0 flex-1">
+            <p className="text-[10px] leading-none text-muted-foreground">邮件主题预览</p>
+            <h4 className="mt-1 truncate text-xs font-semibold text-foreground">{preview.subject}</h4>
+          </div>
         </div>
-        <Badge variant="outline" className="text-[10px]">
-          沙箱隔离渲染
-        </Badge>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Badge variant="outline" className="h-6 px-2 text-[10px] font-normal">
+            {badgeText}
+          </Badge>
+          <div className="inline-flex rounded-md border bg-background p-0.5" role="group" aria-label="预览视口宽度">
+            <button
+              type="button"
+              title="桌面邮箱视图"
+              aria-pressed={viewport === "desktop"}
+              onClick={() => setViewport("desktop")}
+              className={`inline-flex size-6 items-center justify-center rounded-sm transition-colors ${
+                viewport === "desktop"
+                  ? "bg-muted text-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <Monitor className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              title="手机邮箱视图"
+              aria-pressed={viewport === "mobile"}
+              onClick={() => setViewport("mobile")}
+              className={`inline-flex size-6 items-center justify-center rounded-sm transition-colors ${
+                viewport === "mobile"
+                  ? "bg-muted text-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <Smartphone className="size-3.5" />
+            </button>
+          </div>
+          {headerActions}
+        </div>
       </div>
+
+      {statusText && (
+        <div className={`border-b px-3.5 py-1.5 text-[11px] ${statusToneClass}`}>
+          {statusText}
+        </div>
+      )}
+
       <div className="bg-muted/20 p-3">
-        <iframe
-          title="邮件 HTML 安全预览"
-          className="h-96 w-full rounded-lg border bg-white shadow-xs"
-          sandbox=""
-          referrerPolicy="no-referrer"
-          srcDoc={mailPreviewDocument(preview.preview_html)}
-        />
+        <div
+          className={`mx-auto transition-[max-width] duration-200 ${
+            viewport === "mobile" ? "max-w-[375px]" : "max-w-full"
+          }`}
+        >
+          <iframe
+            title="邮件效果安全预览"
+            className={`${minHeightClass} w-full rounded-lg border bg-white shadow-xs`}
+            sandbox=""
+            referrerPolicy="no-referrer"
+            srcDoc={mailPreviewDocument(preview.preview_html)}
+          />
+        </div>
       </div>
+
       <details className="border-t bg-muted/15 px-3.5 py-2 text-xs">
-        <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
-          查看纯文本回退正文（text/plain）
+        <summary className="cursor-pointer select-none font-medium text-muted-foreground hover:text-foreground">
+          纯文本兼容版（老旧邮箱自动显示，平时无需关注）
         </summary>
-        <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-background p-2.5 font-mono text-[11px] leading-relaxed">
-          {preview.text}
+        <p className="mt-1.5 text-[11px] text-muted-foreground">
+          当收件人的邮箱禁用了 HTML 图片/排版样式时，会自动展示以下纯文本内容（系统已自动生成，也有助于提升防垃圾信誉）。
+        </p>
+        <pre className="mt-2 max-h-44 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-background p-2.5 font-mono text-[11px] leading-relaxed">
+          {preview.text || "（暂无纯文本内容）"}
         </pre>
       </details>
     </section>
@@ -493,25 +571,30 @@ export function MailTemplates({
                 />
               </label>
 
-              <label className="grid gap-1.5">
-                <span className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
-                  <span>纯文本回退正文（可选）</span>
-                  <span className={`font-mono text-[11px] tabular-nums ${textBytes > textLimit ? "font-semibold text-destructive" : ""}`}>
-                    {textBytes.toLocaleString()} / {textLimit.toLocaleString()} B
+              <details className="rounded-lg border bg-muted/15 px-3 py-2" open={Boolean(form.text_body.trim())}>
+                <summary className="cursor-pointer select-none text-xs font-medium text-muted-foreground hover:text-foreground">
+                  高级：自定义纯文本兼容版（可选，留空发信时自动生成）
+                </summary>
+                <label className="mt-2.5 grid gap-1.5">
+                  <span className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                    <span>仅用于禁用 HTML 的老旧邮箱显示，普通通知保持留空即可。</span>
+                    <span className={`font-mono tabular-nums ${textBytes > textLimit ? "font-semibold text-destructive" : ""}`}>
+                      {textBytes.toLocaleString()} / {textLimit.toLocaleString()} B
+                    </span>
                   </span>
-                </span>
-                <Textarea
-                  className="min-h-24 font-mono text-xs leading-relaxed"
-                  value={form.text_body}
-                  ref={(el) => {
-                    fields.current.text_body = el
-                  }}
-                  onFocus={() => {
-                    focus.current = "text_body"
-                  }}
-                  onChange={(e) => update({ text_body: e.target.value })}
-                />
-              </label>
+                  <Textarea
+                    className="min-h-24 font-mono text-xs leading-relaxed"
+                    value={form.text_body}
+                    ref={(el) => {
+                      fields.current.text_body = el
+                    }}
+                    onFocus={() => {
+                      focus.current = "text_body"
+                    }}
+                    onChange={(e) => update({ text_body: e.target.value })}
+                  />
+                </label>
+              </details>
 
               {tooLong && (
                 <p role="alert" className="text-xs text-destructive">

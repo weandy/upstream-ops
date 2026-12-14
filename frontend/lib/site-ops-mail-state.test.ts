@@ -3,9 +3,9 @@ import test from "node:test"
 import type { MailBatchStatus, SiteOpsMailDraft } from "./site-ops-mail-types"
 
 const { mailRequestId, mailPreviewDocument, mailPollDelay, activeMailBatch, matchesMailDraft, clearMailDraft,
-  leaveMailDraft, audienceError, audienceEstimate, positiveIds, byteLength, toggleValue,
+  leaveMailDraft, audienceError, audienceEstimate, audienceAutoPreviewKey, positiveIds, byteLength, toggleValue,
   isEmptyCompletedMailBatch, canSubmitMailEstimate, mailGroupBadgeLabel,
-  MAIL_TEMPLATE_VARIABLES, defaultMailCardDraft, buildCustomMailCardHTML,
+  MAIL_TEMPLATE_VARIABLES, defaultMailCardDraft, buildCustomMailCardHTML, renderMailLivePreview,
   excludeAudienceUser, restoreAudienceUser, parseManualUserIds }: typeof import("./site-ops-mail-state") =
   await import(new URL("./site-ops-mail-state.ts", import.meta.url).href)
 
@@ -140,4 +140,67 @@ test("可视化卡片 HTML 生成器转义特殊字符、保留动态变量并�
   assert.ok(!html.includes("javascript:"))
   assert.ok(!html.includes("<script"))
   assert.ok(!html.includes("box-shadow"))
+})
+
+test("受众自动刷新键在条件无效时为空，规范化顺序并响应实质变更", () => {
+  assert.equal(audienceAutoPreviewKey({ mode: "selected", user_ids: [] }), "")
+  assert.equal(audienceAutoPreviewKey({ mode: "groups", group_ids: [] }), "")
+  assert.equal(audienceAutoPreviewKey({ mode: "segment" }), "")
+
+  const allKey = audienceAutoPreviewKey({ mode: "all" })
+  assert.ok(allKey.length > 0)
+  assert.notEqual(allKey, audienceAutoPreviewKey({ mode: "all", exclude_user_ids: [12] }))
+
+  // 分组与排除顺序不同应生成相同的稳定键，避免无效重拉
+  assert.equal(
+    audienceAutoPreviewKey({ mode: "groups", group_ids: [10, 4], exclude_user_ids: [9, 2] }),
+    audienceAutoPreviewKey({ mode: "groups", group_ids: [4, 10], exclude_user_ids: [2, 9] }),
+  )
+  assert.notEqual(
+    audienceAutoPreviewKey({ mode: "groups", group_ids: [4, 10] }),
+    audienceAutoPreviewKey({ mode: "groups", group_ids: [4] }),
+  )
+
+  assert.equal(
+    audienceAutoPreviewKey({ mode: "segment", tags: ["expiring_soon", "cache_anomaly"], activity_states: ["low", "drop"] }),
+    audienceAutoPreviewKey({ mode: "segment", tags: ["cache_anomaly", "expiring_soon"], activity_states: ["drop", "low"] }),
+  )
+})
+
+test("前端实时预览替换全部模板变量、转义 HTML 并自动提取纯文本兼容版", () => {
+  const draft = defaultMailCardDraft("renewal")
+  const htmlBody = buildCustomMailCardHTML(draft)
+  const preview = renderMailLivePreview({
+    subject: "{{.SiteName}} 续费提醒（{{.PlanName}} · {{.BalanceUSD}}）",
+    htmlBody,
+    siteName: "Alpha <Lab> & Co",
+    siteUrl: "https://panel.example.com",
+    todayDate: "2026-12-14",
+  })
+
+  // 主题保持纯文本显示，不二次转义实体
+  assert.equal(preview.subject, "Alpha <Lab> & Co 续费提醒（示例套餐 · $28.50）")
+  // HTML 内的站点名必须做实体转义
+  assert.ok(preview.preview_html.includes("Alpha &lt;Lab&gt; &amp; Co"))
+  assert.ok(preview.preview_html.includes("demo@example.com"))
+  assert.ok(preview.preview_html.includes("2026-12-14"))
+  assert.ok(preview.preview_html.includes("U#1042"))
+  assert.ok(!preview.preview_html.includes("{{."))
+  // 未手填纯文本时自动从 HTML 提取可读文本
+  assert.ok(preview.text.includes("Alpha <Lab> & Co"))
+  assert.ok(preview.text.includes("demo@example.com"))
+  assert.ok(!preview.text.includes("<table"))
+  assert.ok(preview.used_vars.includes("SiteName"))
+  assert.ok(preview.used_vars.includes("ExpiresDate"))
+  assert.ok(preview.used_vars.includes("ExpiresInDays"))
+
+  // 手填纯文本时应直接替换变量并保留自定义内容
+  const customTextPreview = renderMailLivePreview({
+    subject: "测试 {{.UserID}}",
+    htmlBody: "<p>你好 {{.EmailMasked}}</p>",
+    textBody: "纯文本通知：{{.UserID}} / {{.SiteURL}}",
+    siteUrl: "https://panel.example.com",
+    todayDate: "2026-12-14",
+  })
+  assert.equal(customTextPreview.text, "纯文本通知：U#1042 / https://panel.example.com")
 })

@@ -428,6 +428,8 @@ export function MailPanel({
           scope={scope}
           seed={seed}
           smtpReady={data.smtp_ready}
+          siteName={instance.name}
+          siteUrl={instance.base_url}
           onDirty={markDirty}
           onCreated={created}
           onOpenSMTP={() => setDialog("smtp")}

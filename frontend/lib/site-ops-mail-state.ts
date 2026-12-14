@@ -8,6 +8,7 @@ import type {
   MailGroupOption,
   MailScopeInput,
   MailTemplateCategory,
+  MailTemplatePreview,
   MailTemplateVar,
   SiteOpsMailDraft,
 } from "./site-ops-mail-types"
@@ -110,6 +111,21 @@ export function parseManualUserIds(raw: string): number[] {
 
 export function audienceEstimate(result: MailAudiencePreview) {
   return `${result.is_estimate ? "预计" : "干跑匹配"} ${result.recipient_count} 人，排除 ${result.excluded_count}，重复 ${result.duplicate_count}，退订 ${result.suppressed_count}。`
+}
+
+// 稳定序列化合法受众条件，供防抖自动筛选名单使用；条件不完整时返回空字符串。
+export function audienceAutoPreviewKey(audience: MailAudienceSpec): string {
+  if (audienceError(audience)) return ""
+  const sortedNumbers = (list?: number[]) => (list ? [...list].sort((a, b) => a - b) : [])
+  const sortedStrings = (list?: string[]) => (list ? [...new Set(list)].sort() : [])
+  return JSON.stringify({
+    mode: audience.mode,
+    user_ids: audience.mode === "selected" ? sortedNumbers(audience.user_ids) : [],
+    group_ids: audience.mode === "groups" ? sortedNumbers(audience.group_ids) : [],
+    tags: audience.mode === "segment" ? sortedStrings(audience.tags) : [],
+    activity_states: audience.mode === "segment" ? sortedStrings(audience.activity_states) : [],
+    exclude_user_ids: audience.mode === "selected" ? [] : sortedNumbers(audience.exclude_user_ids),
+  })
 }
 
 export function byteLength(value: string) {
@@ -370,4 +386,89 @@ export function buildCustomMailCardHTML(draft: MailCardDraft) {
     `<p style="margin: 0; padding-top: 14px; border-top: 1px solid #f1f5f9; font-size: 12px; line-height: 1.6; color: #64748b">${footerText}</p>` +
     `</td></tr></table></td></tr></table>`
   )
+}
+
+function formatUtc8Date(now = new Date()) {
+  const shifted = new Date(now.getTime() + 8 * 3600 * 1000)
+  return shifted.toISOString().slice(0, 10)
+}
+
+function decodePreviewEntities(text: string) {
+  return text
+    .replaceAll("&nbsp;", " ")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&")
+}
+
+function extractPlainTextFromHTML(html: string) {
+  const cleaned = html
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|h[1-6]|tr|li|blockquote)>/gi, "\n")
+    .replace(/<\/td>/gi, "  ")
+    .replace(/<[^>]+>/g, "")
+  return decodePreviewEntities(cleaned)
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/g, "").trimStart())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+}
+
+export interface MailLivePreviewInput {
+  subject: string
+  htmlBody: string
+  textBody?: string
+  siteName?: string
+  siteUrl?: string
+  todayDate?: string
+}
+
+// 与后端 MailSite.PreviewTemplate 保持一致的样例变量，实现 0 延迟客户端实时渲染预览。
+export function renderMailLivePreview(input: MailLivePreviewInput): MailTemplatePreview {
+  const today = input.todayDate?.trim() || formatUtc8Date()
+  const rawSiteUrl = input.siteUrl?.trim() || ""
+  const safeSiteUrl = /^https:\/\/[^\s<>"{}\\]+$/.test(rawSiteUrl) ? rawSiteUrl : "https://example.com"
+  const sampleValues: Record<MailTemplateVar, string> = {
+    SiteName: input.siteName?.trim() || "示例站点",
+    SiteURL: safeSiteUrl,
+    UserID: "U#1042",
+    EmailMasked: "demo@example.com",
+    BalanceUSD: "$28.50",
+    PlanName: "示例套餐",
+    ExpiresDate: today,
+    ExpiresInDays: "0",
+    TodayDate: today,
+  }
+
+  const usedSet = new Set<MailTemplateVar>()
+  const replaceVars = (source: string, escapeHtml: boolean) => {
+    let out = source
+    for (const meta of MAIL_TEMPLATE_VARIABLES) {
+      const token = `{{.${meta.key}}}`
+      if (out.includes(token)) {
+        usedSet.add(meta.key)
+        const replacement = escapeHtml ? escapeMailHTML(sampleValues[meta.key]) : sampleValues[meta.key]
+        out = out.replaceAll(token, replacement)
+      }
+    }
+    return out
+  }
+
+  const renderedSubject = replaceVars(input.subject.trim(), false) || "（未填写邮件主题）"
+  const renderedHtml = replaceVars(input.htmlBody, true)
+  const rawText = input.textBody?.trim()
+  const renderedText = rawText ? replaceVars(rawText, false) : extractPlainTextFromHTML(renderedHtml)
+  const usedVars = MAIL_TEMPLATE_VARIABLES.map((v) => v.key).filter((key) => usedSet.has(key))
+
+  return {
+    subject: renderedSubject,
+    preview_html: renderedHtml,
+    text: renderedText,
+    used_vars: usedVars,
+  }
 }
