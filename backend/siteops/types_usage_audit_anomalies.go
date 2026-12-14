@@ -165,6 +165,20 @@ type UsageAuditAnomalyHour struct {
 	ActiveDays int     `json:"active_days"`
 }
 
+type UsageAuditAnomalyDayHour struct {
+	Hour       int     `json:"hour"`
+	Requests   int     `json:"requests"`
+	ActualCost float64 `json:"actual_cost"`
+}
+
+type UsageAuditAnomalyDay struct {
+	Date        string                     `json:"date"`
+	Requests    int                        `json:"requests"`
+	ActualCost  float64                    `json:"actual_cost"`
+	ActiveHours int                        `json:"active_hours"`
+	Hours       []UsageAuditAnomalyDayHour `json:"hours"`
+}
+
 type UsageAuditAnomalyPeakWindow struct {
 	StartAt    time.Time `json:"start_at"`
 	EndAt      time.Time `json:"end_at"`
@@ -193,6 +207,7 @@ type UsageAuditAnomalyDetailResult struct {
 	CollisionWindows []UsageAuditAnomalyCollisionWindow `json:"collision_windows"`
 	SharedIPs        []UsageAuditAnomalySharedIP        `json:"shared_ips"`
 	HourlyActivity   []UsageAuditAnomalyHour            `json:"hourly_activity"`
+	DailyActivity    []UsageAuditAnomalyDay             `json:"daily_activity"`
 	Peak10mWindow    *UsageAuditAnomalyPeakWindow       `json:"peak_10m_window"`
 	KeyBreakdowns    []UsageAuditAnomalyKeyBreakdown    `json:"key_breakdowns"`
 	TopIPs           []UsageAuditIPBucket               `json:"top_ips"`

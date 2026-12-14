@@ -1428,6 +1428,20 @@ export interface SiteOpsUsageAuditAnomalyHour {
   active_days: number
 }
 
+export interface SiteOpsUsageAuditAnomalyDayHour {
+  hour: number
+  requests: number
+  actual_cost: number
+}
+
+export interface SiteOpsUsageAuditAnomalyDay {
+  date: string
+  requests: number
+  actual_cost: number
+  active_hours: number
+  hours: SiteOpsUsageAuditAnomalyDayHour[]
+}
+
 export interface SiteOpsUsageAuditAnomalyPeakWindow {
   start_at: string
   end_at: string
@@ -1455,6 +1469,7 @@ export interface SiteOpsUsageAuditAnomalyDetailResult
   collision_windows: SiteOpsUsageAuditAnomalyCollisionWindow[]
   shared_ips: SiteOpsUsageAuditAnomalySharedIP[]
   hourly_activity: SiteOpsUsageAuditAnomalyHour[]
+  daily_activity?: SiteOpsUsageAuditAnomalyDay[]
   peak_10m_window: SiteOpsUsageAuditAnomalyPeakWindow | null
   key_breakdowns: SiteOpsUsageAuditAnomalyKeyBreakdown[]
   top_ips: SiteOpsUsageAuditIPBucket[]

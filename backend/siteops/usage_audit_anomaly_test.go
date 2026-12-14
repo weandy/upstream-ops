@@ -2,11 +2,14 @@ package siteops
 
 import (
 	"errors"
+	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/ipgeo"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -189,7 +192,7 @@ func TestUsageAuditAnomalyFalsePositivesAndSubscription(t *testing.T) {
 			record.BillingType = billingType
 			row := usageAuditStorageLog(record)
 			ip, subnet := anomalyIP(row)
-			u.add(row, record.CreatedAt, ip, subnet, thresholds)
+			u.add(row, record.CreatedAt, ip, subnet, "", thresholds)
 			burst.add(u, row, record.CreatedAt, start.Add(72*time.Hour))
 		}
 		return u
@@ -225,13 +228,15 @@ func TestUsageAuditAnomalyFalsePositivesAndSubscription(t *testing.T) {
 		}
 	})
 	t.Run("half-open rolling peak and subscription boost", func(t *testing.T) {
+		boosted := thresholds
+		boosted.SubscriptionBoost = 12
 		rows := []UsageAuditRecord{
 			makeRow(8*time.Minute, 1, "", "curl/1"), makeRow(10*time.Minute, 1, "", "curl/1"),
 			makeRow(12*time.Minute, 1, "192.0.2.9, 192.0.2.5", "curl/1"), makeRow(18*time.Minute, 1, "", "codex/1"),
 		}
 		u := read(rows, 0)
-		payg := u.result(UsageAuditUser{}, thresholds)
-		onPlan := read(rows, 1).result(UsageAuditUser{}, thresholds)
+		payg := u.result(UsageAuditUser{}, boosted)
+		onPlan := read(rows, 1).result(UsageAuditUser{}, boosted)
 		if payg.RiskScore != 40 || onPlan.RiskScore != 52 || payg.Peak10mRequests != 3 || u.peak.ActualCost != .375 ||
 			!u.peak.StartAt.Equal(start.Add(8*time.Minute)) || !u.peak.EndAt.Equal(start.Add(18*time.Minute)) {
 			t.Fatalf("wrong peak or subscription score %+v %+v", payg, onPlan)
@@ -279,3 +284,185 @@ func TestUsageAuditAnomalySort(t *testing.T) {
 		}
 	}
 }
+
+type mapAuditLocator struct {
+	ipgeo.NopLocator
+	byIP map[string]ipgeo.Location
+}
+
+func (l *mapAuditLocator) LookupAddr(addr netip.Addr) (ipgeo.Location, bool) {
+	loc, ok := l.byIP[addr.String()]
+	return loc, ok
+}
+
+func TestUsageAuditAnomalyPresetsNoSubscriptionBoostByDefault(t *testing.T) {
+	for _, name := range []string{"relaxed", "standard", "strict"} {
+		preset, ok := usageAuditAnomalyPresets[name]
+		if !ok {
+			t.Fatalf("missing preset %s", name)
+		}
+		if preset.SubscriptionBoost != 0 {
+			t.Fatalf("preset %s subscription_boost = %d, want 0", name, preset.SubscriptionBoost)
+		}
+	}
+}
+
+func TestUsageAuditAnomalyDualStackDowngradesWeightKeepsEvidence(t *testing.T) {
+	f := newAuditFixture(t)
+	loc := &mapAuditLocator{byIP: map[string]ipgeo.Location{
+		"36.112.197.83":               {Country: "中国", Province: "北京市", City: "北京市", ISP: "电信", Label: "中国·北京市 电信"},
+		"240e:404:6e00:1bad::1":       {Country: "中国", Province: "北京市", City: "北京市", ISP: "电信", Label: "中国·北京市 电信"},
+		"124.64.243.93":               {Country: "中国", Province: "北京市", City: "北京市", ISP: "联通", Label: "中国·北京市 联通"},
+		"2408:8207:6c31:5e60::1":      {Country: "中国", Province: "北京市", City: "北京市", ISP: "联通", Label: "中国·北京市 联通"},
+		"36.112.185.10":               {Country: "中国", Province: "北京市", City: "北京市", ISP: "电信", Label: "中国·北京市 电信"},
+		"58.132.209.20":               {Country: "中国", Province: "北京市", City: "北京市", ISP: "电信", Label: "中国·北京市 电信"},
+	}}
+	f.svc.SetIPLocator(loc)
+
+	start := auditLocalDay(f.now).AddDate(0, 0, -1).Add(10 * time.Hour).UTC()
+	window := UsageAuditWindow{start, start.Add(2 * time.Hour)}
+	var logs []storage.SiteOpsUsageAuditLog
+	add := func(user int64, at time.Duration, ip string) {
+		logs = append(logs, usageAuditStorageLog(UsageAuditRecord{
+			ID: int64(len(logs)) + 1, UserID: user, APIKeyID: user + 100, AccountID: 1,
+			CreatedAt: start.Add(at), IPAddress: ip, UserAgent: "Codex Desktop/0.174.0", BillingType: 1,
+			InputTokens: 10, OutputTokens: 10, ActualCost: 0.1,
+		}))
+	}
+	// 用户 101：两个 10 分钟窗口内各有 4 个网段（北京电信 v4+v6 + 北京联通 v4+v6 = 等效 2 出口）。
+	for _, offset := range []time.Duration{0, 20 * time.Minute} {
+		for _, ip := range []string{"36.112.197.83", "240e:404:6e00:1bad::1", "124.64.243.93", "2408:8207:6c31:5e60::1"} {
+			for i := 0; i < 3; i++ {
+				add(101, offset+time.Duration(i)*time.Second, ip)
+			}
+		}
+	}
+	// 用户 102：同城同运营商 3 个不同 IPv4 /24（真正 3 出口并发），必须维持高危 +40。
+	for _, offset := range []time.Duration{0, 20 * time.Minute} {
+		for _, ip := range []string{"36.112.197.83", "36.112.185.10", "58.132.209.20"} {
+			for i := 0; i < 4; i++ {
+				add(102, offset+time.Duration(i)*time.Second, ip)
+			}
+		}
+	}
+	f.commit(t, storage.UsageAuditCommit{
+		Logs: logs,
+		Day: &storage.SiteOpsUsageAuditDay{
+			SourceDate: start.In(usageAuditLocation).Format(time.DateOnly), Phase: storage.AuditDayVerified,
+			VerifiedAt: &f.now, CoveredFromNS: window.From.UnixNano(), CoveredToNS: window.To.UnixNano(),
+		},
+	})
+
+	req := UsageAuditAnomalyAnalyzeRequest{
+		UsageAuditAnomalyRequest: UsageAuditAnomalyRequest{
+			UsageAuditStatusRequest: UsageAuditStatusRequest{
+				UsageAuditEpoch: UsageAuditEpoch{f.inst.Generation, f.inst.CredGen},
+				Window:          window,
+			},
+		},
+	}
+	list, err := f.svc.AnalyzeUsageAuditAnomalies(f.ctx, f.inst.ID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 2 {
+		t.Fatalf("expected 2 flagged users, got %+v", list.Items)
+	}
+
+	var uDual, uHard *UsageAuditAnomalyUser
+	for i := range list.Items {
+		switch list.Items[i].UserID {
+		case 101:
+			uDual = &list.Items[i]
+		case 102:
+			uHard = &list.Items[i]
+		}
+	}
+	if uDual == nil || uHard == nil {
+		t.Fatalf("missing expected users: %+v", list.Items)
+	}
+	// 双栈用户：降权为 medium +20（且无订阅加权），但依然标记并保留冲突窗口证据。
+	if len(uDual.Reasons) != 1 || uDual.Reasons[0].Kind != anomalyConcurrent ||
+		uDual.Reasons[0].Severity != "medium" || uDual.Reasons[0].Score != 20 || uDual.RiskScore != 20 ||
+		uDual.Reasons[0].Metrics["dual_stack_only"] != true || uDual.Reasons[0].Metrics["effective_max_subnets"] != 2 ||
+		!strings.Contains(uDual.Reasons[0].Summary, "双栈") {
+		t.Fatalf("unexpected dual-stack user scoring: %+v", uDual)
+	}
+	// 同城 3 个不同 IPv4：仍维持 high +40。
+	if len(uHard.Reasons) != 1 || uHard.Reasons[0].Kind != anomalyConcurrent ||
+		uHard.Reasons[0].Severity != "high" || uHard.Reasons[0].Score != 40 || uHard.RiskScore != 40 ||
+		uHard.Reasons[0].Metrics["dual_stack_only"] != false || uHard.Reasons[0].Metrics["effective_max_subnets"] != 3 {
+		t.Fatalf("unexpected hard multi-subnet scoring: %+v", uHard)
+	}
+
+	// 详情与列表结果必须一致，且保留全部 2 个 4-网段冲突时段。
+	detail, err := f.svc.UsageAuditAnomalyUserDetail(f.ctx, f.inst.ID, UsageAuditAnomalyDetailRequest{
+		UsageAuditAnomalyRequest: UsageAuditAnomalyRequest{
+			UsageAuditStatusRequest: req.UsageAuditStatusRequest,
+			Snapshot:                list.Snapshot,
+		},
+		UserID: 101,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(*uDual, detail.UsageAuditAnomalyUser) {
+		t.Fatalf("list and detail diverged: list=%+v detail=%+v", *uDual, detail.UsageAuditAnomalyUser)
+	}
+	if len(detail.CollisionWindows) != 2 || detail.CollisionWindows[0].SubnetCount != 4 {
+		t.Fatalf("dual-stack collision evidence should be preserved, got %+v", detail.CollisionWindows)
+	}
+}
+
+func TestUsageAuditAnomalyDetailDailyActivity(t *testing.T) {
+	f := newAuditFixture(t)
+	day1 := auditLocalDay(f.now).AddDate(0, 0, -2) // 本地 00:00 (UTC+8)
+	window := UsageAuditWindow{day1.UTC(), day1.AddDate(0, 0, 3).UTC()}
+	var logs []storage.SiteOpsUsageAuditLog
+	add := func(at time.Time) {
+		logs = append(logs, usageAuditStorageLog(UsageAuditRecord{
+			ID: int64(len(logs)) + 1, UserID: 201, APIKeyID: 301, AccountID: 1,
+			CreatedAt: at.UTC(), IPAddress: "192.0.2.10", UserAgent: "Codex/1.0", BillingType: 0,
+			InputTokens: 10, OutputTokens: 5, ActualCost: 0.5,
+		}))
+	}
+	// 第 1 天 09:15 2 次，第 2 天无调用（应补 0），第 3 天 22:30 1 次。
+	add(day1.Add(9*time.Hour + 15*time.Minute))
+	add(day1.Add(9*time.Hour + 20*time.Minute))
+	add(day1.AddDate(0, 0, 2).Add(22*time.Hour + 30*time.Minute))
+	f.commit(t, storage.UsageAuditCommit{
+		Logs: logs,
+		Day: &storage.SiteOpsUsageAuditDay{
+			SourceDate: day1.Format(time.DateOnly), Phase: storage.AuditDayVerified,
+			VerifiedAt: &f.now, CoveredFromNS: window.From.UnixNano(), CoveredToNS: window.To.UnixNano(),
+		},
+	})
+
+	detail, err := f.svc.UsageAuditAnomalyUserDetail(f.ctx, f.inst.ID, UsageAuditAnomalyDetailRequest{
+		UsageAuditAnomalyRequest: UsageAuditAnomalyRequest{
+			UsageAuditStatusRequest: UsageAuditStatusRequest{
+				UsageAuditEpoch: UsageAuditEpoch{f.inst.Generation, f.inst.CredGen},
+				Window:          window,
+			},
+		},
+		UserID: 201,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.DailyActivity) != 3 {
+		t.Fatalf("expected 3 daily buckets, got %d (%+v)", len(detail.DailyActivity), detail.DailyActivity)
+	}
+	if detail.DailyActivity[0].Date != day1.Format(time.DateOnly) || detail.DailyActivity[0].Requests != 2 ||
+		detail.DailyActivity[0].ActiveHours != 1 || len(detail.DailyActivity[0].Hours) != 24 || detail.DailyActivity[0].Hours[9].Requests != 2 {
+		t.Fatalf("unexpected day 0: %+v", detail.DailyActivity[0])
+	}
+	if detail.DailyActivity[1].Date != day1.AddDate(0, 0, 1).Format(time.DateOnly) || detail.DailyActivity[1].Requests != 0 {
+		t.Fatalf("expected zero-filled middle day, got %+v", detail.DailyActivity[1])
+	}
+	if detail.DailyActivity[2].Date != day1.AddDate(0, 0, 2).Format(time.DateOnly) || detail.DailyActivity[2].Requests != 1 ||
+		detail.DailyActivity[2].Hours[22].Requests != 1 {
+		t.Fatalf("unexpected day 2: %+v", detail.DailyActivity[2])
+	}
+}
+

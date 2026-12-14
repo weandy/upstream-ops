@@ -1,4 +1,5 @@
 import { formatIPGeoText, resolveIPMeta } from "@/components/site-ops/ip-geo-display"
+import { effectiveAnomalySubscriptionBoost } from "./site-ops-usage-audit-activity"
 import type {
   SiteOpsUsageAuditAnomalyBillingType,
   SiteOpsUsageAuditAnomalyConfigInput,
@@ -254,7 +255,7 @@ export const fallbackAnomalyPresets: Record<
     peak_10m_requests: 240,
     script_or_ambiguous_pct: 90,
     script_min_requests: 80,
-    subscription_boost: 8,
+    subscription_boost: 0,
   },
   standard: {
     min_user_requests: 20,
@@ -268,7 +269,7 @@ export const fallbackAnomalyPresets: Record<
     peak_10m_requests: 150,
     script_or_ambiguous_pct: 75,
     script_min_requests: 40,
-    subscription_boost: 10,
+    subscription_boost: 0,
   },
   strict: {
     min_user_requests: 10,
@@ -282,7 +283,7 @@ export const fallbackAnomalyPresets: Record<
     peak_10m_requests: 90,
     script_or_ambiguous_pct: 60,
     script_min_requests: 20,
-    subscription_boost: 12,
+    subscription_boost: 0,
   },
 }
 
@@ -375,6 +376,10 @@ export function buildAnomalyEvidenceReport(detail: SiteOpsUsageAuditAnomalyDetai
     for (const r of detail.reasons) {
       const ruleLabel = usageAuditAnomalyRuleMap[r.kind]?.label ?? r.title
       lines.push(`- [${ruleLabel} +${r.score}分] ${r.summary}`)
+    }
+    const subBoost = effectiveAnomalySubscriptionBoost(detail)
+    if (subBoost > 0) {
+      lines.push(`- [订阅套餐加权 +${subBoost}分] 订阅套餐用户命中异常规则触发自定义加权`)
     }
   }
 

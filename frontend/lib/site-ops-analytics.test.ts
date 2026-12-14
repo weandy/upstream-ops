@@ -25,8 +25,19 @@ const {
 }: typeof import("./site-ops-analytics") =
   await import(new URL("./site-ops-analytics.ts", import.meta.url).href)
 
-test("调用排查按滚动 24h/7d/30d 与上海自定义自然日生成完整时间窗", () => {
-  const now = new Date("2026-12-05T15:30:00Z")
+test("调用排查按今日、滚动 24h/7d/30d 与上海自定义自然日生成完整时间窗", () => {
+  const now = new Date("2026-12-05T15:30:00Z") // 上海 2026-12-05 23:30:00
+  const wToday = resolveUsageAuditWindow("today", "", "", now)
+  assert.ok("window" in wToday)
+  assert.equal(wToday.window.from, "2026-12-04T16:00:00.000Z")
+  assert.equal(wToday.window.to, "2026-12-05T15:30:00.000Z")
+
+  // 上海零点整不产生 from === to 的无效区间
+  const midnight = new Date("2026-12-04T16:00:00.000Z")
+  const wMidnight = resolveUsageAuditWindow("today", "", "", midnight)
+  assert.ok("window" in wMidnight)
+  assert.ok(Date.parse(wMidnight.window.to) > Date.parse(wMidnight.window.from))
+
   const w24 = resolveUsageAuditWindow("24h", "", "", now)
   assert.ok("window" in w24)
   assert.equal(w24.window.from, "2026-12-04T15:30:00.000Z")

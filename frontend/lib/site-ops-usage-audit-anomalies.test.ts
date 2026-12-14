@@ -12,6 +12,12 @@ const {
   validateAnomalyThresholds,
 } = await import(new URL("./site-ops-usage-audit-anomalies.ts", import.meta.url).href)
 
+test("内置三档默认关闭订阅套餐加权", () => {
+  assert.equal(fallbackAnomalyPresets.relaxed.subscription_boost, 0)
+  assert.equal(fallbackAnomalyPresets.standard.subscription_boost, 0)
+  assert.equal(fallbackAnomalyPresets.strict.subscription_boost, 0)
+})
+
 test("异常分析阈值校验拦截越界和非整数并接受内置三档", () => {
   assert.equal(validateAnomalyThresholds(fallbackAnomalyPresets.relaxed), null)
   assert.equal(validateAnomalyThresholds(fallbackAnomalyPresets.standard), null)

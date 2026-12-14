@@ -93,7 +93,7 @@ export const usageAuditClientLabels: Record<SiteOpsUsageAuditClientFamily, strin
   missing: "UA 缺失",
 }
 
-export type UsageAuditPreset = "24h" | "7d" | "30d" | "custom"
+export type UsageAuditPreset = "today" | "24h" | "7d" | "30d" | "custom"
 
 export interface UsageAuditDraft {
   nonce: string
@@ -168,6 +168,17 @@ export function resolveUsageAuditWindow(
   customEndDate: string,
   now = new Date(),
 ): { window: SiteOpsUsageAuditWindow } | { error: string } {
+  if (preset === "today") {
+    const today = shanghaiTodayDate(now)
+    const fromMs = Date.parse(`${today}T00:00:00+08:00`)
+    const toMs = Math.max(now.getTime(), fromMs + 1)
+    return {
+      window: {
+        from: new Date(fromMs).toISOString(),
+        to: new Date(toMs).toISOString(),
+      },
+    }
+  }
   if (preset !== "custom") {
     const hours = preset === "30d" ? 30 * 24 : preset === "7d" ? 7 * 24 : 24
     const to = now.toISOString()

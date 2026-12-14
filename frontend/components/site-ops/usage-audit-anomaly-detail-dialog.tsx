@@ -52,6 +52,11 @@ import type {
   SiteOpsUsageAuditWindow,
 } from "@/lib/site-ops-types"
 import {
+  buildAnomalyActivityView,
+  effectiveAnomalySubscriptionBoost,
+  type AnomalyActivityMultiDayMode,
+} from "@/lib/site-ops-usage-audit-activity"
+import {
   anomalyErrorMessage,
   buildAnomalyEvidenceReport,
   formatAnomalyBillingTypes,
@@ -165,6 +170,8 @@ export function UsageAuditAnomalyDetailDialog({
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [samplesExpanded, setSamplesExpanded] = useState(false)
   const [expandedSampleUAIds, setExpandedSampleUAIds] = useState<Set<string>>(() => new Set())
+  const [selectedActivityDate, setSelectedActivityDate] = useState<string | null>(null)
+  const [multiDayActivityMode, setMultiDayActivityMode] = useState<AnomalyActivityMultiDayMode>("daily")
 
   const copyTimerRef = useRef<number | null>(null)
   const authRef = useRef(onAuthRequired)
@@ -186,11 +193,15 @@ export function UsageAuditAnomalyDetailDialog({
       setHistory([initialUserId])
       setSamplesExpanded(false)
       setExpandedSampleUAIds(new Set())
+      setSelectedActivityDate(null)
+      setMultiDayActivityMode("daily")
     } else if (!open) {
       setHistory([])
       setDetail(null)
       setError("")
       setExpandedSampleUAIds(new Set())
+      setSelectedActivityDate(null)
+      setMultiDayActivityMode("daily")
     }
   }, [open, initialUserId])
 
@@ -268,12 +279,14 @@ export function UsageAuditAnomalyDetailDialog({
     setHistory((prev) => [...prev, userId])
     setSamplesExpanded(false)
     setExpandedSampleUAIds(new Set())
+    setSelectedActivityDate(null)
   }
 
   function stepBack() {
     setHistory((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev))
     setSamplesExpanded(false)
     setExpandedSampleUAIds(new Set())
+    setSelectedActivityDate(null)
   }
 
   function toggleSampleUA(id: string) {
@@ -296,9 +309,13 @@ export function UsageAuditAnomalyDetailDialog({
     onComposeMail && detail && Number.isSafeInteger(numericUserId) && numericUserId > 0,
   )
 
-  const maxHourReqs = detail
-    ? Math.max(...detail.hourly_activity.map((h) => h.requests), 1)
-    : 1
+  const subscriptionBoost = detail ? effectiveAnomalySubscriptionBoost(detail) : 0
+  const activityView = detail
+    ? buildAnomalyActivityView(detail, detail.window ?? windowRange, {
+        selectedDate: selectedActivityDate,
+        multiDayMode: multiDayActivityMode,
+      })
+    : null
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -548,76 +565,168 @@ export function UsageAuditAnomalyDetailDialog({
                         </div>
                       )
                     })}
+                    {subscriptionBoost > 0 && (
+                      <div className="rounded-lg border border-dashed bg-muted/15 p-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5">
+                            <Badge variant="outline" className="px-2 py-0.5 text-xs">
+                              加权
+                            </Badge>
+                            <span className="text-[13px] font-semibold text-foreground">订阅套餐加权</span>
+                          </div>
+                          <Badge variant="secondary" className="px-2 py-0.5 font-mono text-xs tabular-nums">
+                            +{subscriptionBoost} 分
+                          </Badge>
+                        </div>
+                        <p className="mt-1.5 leading-relaxed text-muted-foreground">
+                          自定义规则已开启订阅套餐加权，命中异常规则后额外叠加。
+                        </p>
+                      </div>
+                    )}
                   </div>
                 )}
               </section>
 
-              {/* 2. 24 小时活跃分布（北京时间） */}
-              <section className="space-y-2.5 rounded-xl border bg-card p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Clock3 className="size-4 text-muted-foreground" />
-                    <h3 className="text-sm font-semibold">24 小时活跃分布（北京时间）</h3>
+              {/* 2. 活跃分布（今日时段 / 近 24h 真实时序 / 多日按日下钻 & 作息汇总） */}
+              {activityView && (
+                <section className="space-y-2.5 rounded-xl border bg-card p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {activityView.canGoBack && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 gap-1 px-2 text-xs"
+                          onClick={() => setSelectedActivityDate(null)}
+                        >
+                          <ArrowLeft className="size-3.5" />
+                          返回每日分布
+                        </Button>
+                      )}
+                      <Clock3 className="size-4 text-muted-foreground" />
+                      <h3 className="text-sm font-semibold">{activityView.title}</h3>
+                      <span className="text-xs text-muted-foreground">{activityView.subtitle}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                      {activityView.canToggleMultiDayMode && (
+                        <div
+                          className="inline-flex items-center rounded-md bg-muted/70 p-0.5"
+                          role="group"
+                          aria-label="多日分布视图"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setMultiDayActivityMode("daily")}
+                            className={`rounded px-2 py-0.5 text-xs font-medium transition-colors ${
+                              multiDayActivityMode === "daily"
+                                ? "bg-background text-foreground shadow-xs"
+                                : "text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            按日
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setMultiDayActivityMode("profile")}
+                            className={`rounded px-2 py-0.5 text-xs font-medium transition-colors ${
+                              multiDayActivityMode === "profile"
+                                ? "bg-background text-foreground shadow-xs"
+                                : "text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            作息
+                          </button>
+                        </div>
+                      )}
+                      <span>24h 最大活跃 {detail.max_active_hours_24h} 小时</span>
+                      <span>·</span>
+                      <span>最长连续 {detail.max_consecutive_hours} 小时</span>
+                      {detail.peak_10m_window && (
+                        <>
+                          <span>·</span>
+                          <span>
+                            峰值 10 分钟：{analyticsTime(detail.peak_10m_window.start_at)} ~{" "}
+                            {analyticsTime(detail.peak_10m_window.end_at)}（{detail.peak_10m_window.requests} 次）
+                          </span>
+                        </>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
-                    <span>24h 最大活跃 {detail.max_active_hours_24h} 小时</span>
-                    <span>·</span>
-                    <span>最长连续 {detail.max_consecutive_hours} 小时</span>
-                    {detail.peak_10m_window && (
-                      <>
-                        <span>·</span>
-                        <span>
-                          峰值 10 分钟：{analyticsTime(detail.peak_10m_window.start_at)} ~{" "}
-                          {analyticsTime(detail.peak_10m_window.end_at)}（{detail.peak_10m_window.requests} 次）
-                        </span>
-                      </>
-                    )}
-                  </div>
-                </div>
 
-                <div className="rounded-lg border bg-muted/15 px-3 pt-4 pb-2">
-                  <div className="grid h-24 grid-cols-24 items-end gap-1">
-                    {detail.hourly_activity.map((slot) => {
-                      const pct = slot.requests > 0 ? Math.max(10, Math.round((slot.requests / maxHourReqs) * 100)) : 4
-                      const barCls =
-                        slot.requests === 0
-                          ? "bg-muted-foreground/15"
-                          : slot.requests >= maxHourReqs * 0.75
-                            ? "bg-amber-500"
-                            : "bg-primary/75"
-                      return (
-                        <Tooltip key={slot.hour}>
-                          <TooltipTrigger asChild>
-                            <div className="flex h-full flex-col items-center justify-end">
-                              <div
-                                className={`w-full rounded-t-xs transition-all hover:opacity-85 ${barCls}`}
-                                style={{ height: `${pct}%` }}
-                              />
-                            </div>
-                          </TooltipTrigger>
-                          <TooltipContent className="font-mono text-xs">
-                            <div className="space-y-0.5">
-                              <div className="font-semibold">
-                                {String(slot.hour).padStart(2, "0")}:00 – {String(slot.hour).padStart(2, "0")}:59
+                  <div className="rounded-lg border bg-muted/15 px-3 pt-4 pb-2">
+                    <div
+                      className="grid h-24 items-end gap-1"
+                      style={{ gridTemplateColumns: `repeat(${activityView.bars.length}, minmax(0, 1fr))` }}
+                    >
+                      {activityView.bars.map((slot) => {
+                        const pct =
+                          slot.requests > 0
+                            ? Math.max(12, Math.round((slot.requests / activityView.maxRequests) * 100))
+                            : slot.future
+                              ? 3
+                              : 4
+                        const barCls = slot.future
+                          ? "bg-muted-foreground/10 border border-dashed border-muted-foreground/25"
+                          : slot.requests === 0
+                            ? "bg-muted-foreground/15"
+                            : slot.requests >= activityView.maxRequests * 0.75
+                              ? "bg-amber-500"
+                              : "bg-primary/75"
+                        return (
+                          <Tooltip key={slot.key}>
+                            <TooltipTrigger asChild>
+                              <button
+                                type="button"
+                                disabled={!slot.clickable}
+                                onClick={() => {
+                                  if (slot.clickable && slot.date) {
+                                    setSelectedActivityDate(slot.date)
+                                  }
+                                }}
+                                aria-label={`${slot.tooltipTitle}：${slot.requests} 次`}
+                                className={`flex h-full w-full flex-col items-center justify-end focus:outline-none ${
+                                  slot.dayBoundary ? "border-l border-dashed border-muted-foreground/45 pl-0.5" : ""
+                                } ${slot.clickable ? "cursor-pointer group" : "cursor-default"}`}
+                              >
+                                <div
+                                  className={`w-full rounded-t-xs transition-all ${barCls} ${
+                                    slot.clickable
+                                      ? "group-hover:brightness-110 group-hover:ring-1 group-hover:ring-primary/60"
+                                      : "hover:opacity-85"
+                                  }`}
+                                  style={{ height: `${pct}%` }}
+                                />
+                              </button>
+                            </TooltipTrigger>
+                            <TooltipContent className="font-mono text-xs">
+                              <div className="space-y-0.5">
+                                <div className="font-semibold">{slot.tooltipTitle}</div>
+                                {slot.future ? (
+                                  <div className="text-muted-foreground">尚未到达该时段</div>
+                                ) : (
+                                  <>
+                                    <div>调用：{slot.requests.toLocaleString()} 次</div>
+                                    <div>消耗：{money(slot.actualCost, { precise: true })}</div>
+                                    {slot.activeHours !== undefined && <div>活跃小时：{slot.activeHours} / 24 小时</div>}
+                                    {slot.activeDays !== undefined && <div>活跃天数：{slot.activeDays} 天</div>}
+                                    {slot.clickable && <div className="text-primary">点击查看当日 24h 时段分布</div>}
+                                  </>
+                                )}
                               </div>
-                              <div>调用：{slot.requests.toLocaleString()} 次</div>
-                              <div>消耗：{money(slot.actual_cost, { precise: true })}</div>
-                              <div>活跃天数：{slot.active_days} 天</div>
-                            </div>
-                          </TooltipContent>
-                        </Tooltip>
-                      )
-                    })}
+                            </TooltipContent>
+                          </Tooltip>
+                        )
+                      })}
+                    </div>
+                    <div className="mt-1.5 flex justify-between font-mono text-xs text-muted-foreground tabular-nums">
+                      {activityView.axisLabels.map((lbl, idx) => (
+                        <span key={`${lbl}-${idx}`}>{lbl}</span>
+                      ))}
+                    </div>
                   </div>
-                  <div className="mt-1.5 flex justify-between font-mono text-xs text-muted-foreground tabular-nums">
-                    <span>00:00</span>
-                    <span>06:00</span>
-                    <span>12:00</span>
-                    <span>18:00</span>
-                    <span>23:59</span>
-                  </div>
-                </div>
-              </section>
+                </section>
+              )}
 
               {/* 3. 短时跨网段并发时段（Collision Windows） */}
               {detail.collision_windows.length > 0 && (

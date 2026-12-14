@@ -18,16 +18,13 @@ func (a *usageAuditCoordinator) ipMetadata() auditIPMetadata {
 	return auditIPMetadata{locator: a.locator}
 }
 
-func (m *auditIPMetadata) add(raw string) {
-	if m.locator == nil {
-		return
-	}
-	addr, ok := usageAuditIP(raw)
-	if !ok {
-		return
+func (m *auditIPMetadata) lookupAddr(addr netip.Addr) (ipgeo.Location, bool) {
+	if m == nil || m.locator == nil || !addr.IsValid() {
+		return ipgeo.Location{}, false
 	}
 	if _, exists := m.seen[addr]; exists {
-		return
+		loc, ok := m.locations[addr.String()]
+		return loc, ok
 	}
 	if m.seen == nil {
 		m.seen = make(map[netip.Addr]struct{})
@@ -38,7 +35,20 @@ func (m *auditIPMetadata) add(raw string) {
 			m.locations = make(map[string]ipgeo.Location)
 		}
 		m.locations[addr.String()] = loc
+		return loc, true
 	}
+	return ipgeo.Location{}, false
+}
+
+func (m *auditIPMetadata) add(raw string) {
+	if m.locator == nil {
+		return
+	}
+	addr, ok := usageAuditIP(raw)
+	if !ok {
+		return
+	}
+	m.lookupAddr(addr)
 }
 
 func (a *usageAuditCoordinator) ipMeta(items []UsageAuditItem, buckets []UsageAuditIPBucket, clues []UsageAuditClue) map[string]ipgeo.Location {
@@ -57,8 +67,12 @@ func (a *usageAuditCoordinator) ipMeta(items []UsageAuditItem, buckets []UsageAu
 	return meta.locations
 }
 
-func (a *usageAuditCoordinator) anomalyIPMeta(out UsageAuditAnomalyDetailResult) map[string]ipgeo.Location {
-	meta := a.ipMetadata()
+func (a *usageAuditCoordinator) anomalyIPMeta(out UsageAuditAnomalyDetailResult, existing *auditIPMetadata) map[string]ipgeo.Location {
+	meta := existing
+	if meta == nil {
+		fresh := a.ipMetadata()
+		meta = &fresh
+	}
 	for _, window := range out.CollisionWindows {
 		for _, ip := range window.IPs {
 			meta.add(ip.IP)

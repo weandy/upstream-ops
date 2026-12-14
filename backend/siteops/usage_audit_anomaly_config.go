@@ -17,17 +17,17 @@ var usageAuditAnomalyPresets = map[string]UsageAuditAnomalyThresholds{
 	"relaxed": {
 		MinUserRequests: 30, ConcurrentIPSubnets: 4, ConcurrentWindows: 3, WideIPSubnets: 12,
 		MultiClientFamilies: 5, MultiUACount: 15, SharedIPUsers: 6, ActiveHours24h: 24, Peak10mRequests: 240,
-		ScriptOrAmbiguousPct: 90, ScriptMinRequests: 80, SubscriptionBoost: 8,
+		ScriptOrAmbiguousPct: 90, ScriptMinRequests: 80, SubscriptionBoost: 0,
 	},
 	"standard": {
 		MinUserRequests: 20, ConcurrentIPSubnets: 3, ConcurrentWindows: 2, WideIPSubnets: 8,
 		MultiClientFamilies: 4, MultiUACount: 10, SharedIPUsers: 4, ActiveHours24h: 22, Peak10mRequests: 150,
-		ScriptOrAmbiguousPct: 75, ScriptMinRequests: 40, SubscriptionBoost: 10,
+		ScriptOrAmbiguousPct: 75, ScriptMinRequests: 40, SubscriptionBoost: 0,
 	},
 	"strict": {
 		MinUserRequests: 10, ConcurrentIPSubnets: 2, ConcurrentWindows: 2, WideIPSubnets: 5,
 		MultiClientFamilies: 3, MultiUACount: 6, SharedIPUsers: 3, ActiveHours24h: 20, Peak10mRequests: 90,
-		ScriptOrAmbiguousPct: 60, ScriptMinRequests: 20, SubscriptionBoost: 12,
+		ScriptOrAmbiguousPct: 60, ScriptMinRequests: 20, SubscriptionBoost: 0,
 	},
 }
 

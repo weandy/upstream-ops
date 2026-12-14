@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	anomalyMaxCollisions = 15
-	anomalyMaxSamples    = 50
-	anomalyMaxUASamples  = 5
+	anomalyMaxCollisions   = 15
+	anomalyMaxSamples      = 50
+	anomalyMaxUASamples    = 5
+	anomalyMaxFillDailySpan = 62
 )
 
 func (s *Service) fillAnomalyDetailKeyNames(ctx context.Context, filter storage.UsageAuditLogFilter, out *UsageAuditAnomalyDetailResult) error {
@@ -124,15 +125,25 @@ type anomalyDetailStats struct {
 	anomalyDetailBuckets
 	keys             map[int64]*anomalyDetailBuckets
 	hours            []UsageAuditAnomalyHour
+	days             map[string]*UsageAuditAnomalyDay
 	lastDays         [24]int
 	collisionStart   time.Time
 	collisionBuckets map[int64]*anomalyCollisionBucket
 	collisions       []UsageAuditAnomalyCollisionWindow
 }
 
+func newAnomalyDetailDay(date string) *UsageAuditAnomalyDay {
+	hours := make([]UsageAuditAnomalyDayHour, 24)
+	for i := range hours {
+		hours[i].Hour = i
+	}
+	return &UsageAuditAnomalyDay{Date: date, Hours: hours}
+}
+
 func newAnomalyDetailStats() anomalyDetailStats {
 	d := anomalyDetailStats{
 		keys: make(map[int64]*anomalyDetailBuckets), hours: make([]UsageAuditAnomalyHour, 24),
+		days: make(map[string]*UsageAuditAnomalyDay),
 		collisionBuckets: make(map[int64]*anomalyCollisionBucket), collisions: []UsageAuditAnomalyCollisionWindow{},
 	}
 	for i := range d.hours {
@@ -159,6 +170,19 @@ func (d *anomalyDetailStats) add(row storage.SiteOpsUsageAuditLog, at time.Time,
 		d.lastDays[hour] = dayKey
 		d.hours[hour].ActiveDays++
 	}
+	dateStr := local.Format(time.DateOnly)
+	dayEntry := d.days[dateStr]
+	if dayEntry == nil {
+		dayEntry = newAnomalyDetailDay(dateStr)
+		d.days[dateStr] = dayEntry
+	}
+	if dayEntry.Hours[hour].Requests == 0 {
+		dayEntry.ActiveHours++
+	}
+	dayEntry.Requests++
+	dayEntry.ActualCost += row.ActualCost
+	dayEntry.Hours[hour].Requests++
+	dayEntry.Hours[hour].ActualCost += row.ActualCost
 
 	start := at.Truncate(anomalyWindow)
 	if start != d.collisionStart {
@@ -171,6 +195,32 @@ func (d *anomalyDetailStats) add(row storage.SiteOpsUsageAuditLog, at time.Time,
 		d.collisionBuckets[row.APIKeyID] = bucket
 	}
 	bucket.add(row, ip, subnet)
+}
+
+func (d *anomalyDetailStats) dailyActivity(window UsageAuditWindow) []UsageAuditAnomalyDay {
+	if window.From.Before(window.To) {
+		firstDay := auditLocalDay(window.From)
+		lastDay := auditLocalDay(window.To.Add(-time.Nanosecond))
+		spanDays := int(lastDay.Sub(firstDay)/(24*time.Hour)) + 1
+		if spanDays >= 1 && spanDays <= anomalyMaxFillDailySpan {
+			out := make([]UsageAuditAnomalyDay, 0, spanDays)
+			for cur := firstDay; !cur.After(lastDay); cur = cur.AddDate(0, 0, 1) {
+				dateStr := cur.Format(time.DateOnly)
+				if existing := d.days[dateStr]; existing != nil {
+					out = append(out, *existing)
+				} else {
+					out = append(out, *newAnomalyDetailDay(dateStr))
+				}
+			}
+			return out
+		}
+	}
+	keys := slices.Sorted(maps.Keys(d.days))
+	out := make([]UsageAuditAnomalyDay, 0, len(keys))
+	for _, dateStr := range keys {
+		out = append(out, *d.days[dateStr])
+	}
+	return out
 }
 
 func compareAnomalyCollisions(a, b UsageAuditAnomalyCollisionWindow) int {

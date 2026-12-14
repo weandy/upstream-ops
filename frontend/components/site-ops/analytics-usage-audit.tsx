@@ -158,6 +158,7 @@ const selectClass =
   "h-8 w-full min-w-0 rounded-md border border-input bg-background px-2.5 text-xs shadow-xs outline-none transition-colors focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
 
 const presets: ReadonlyArray<{ key: UsageAuditPreset; label: string }> = [
+  { key: "today", label: "今日" },
   { key: "24h", label: "近 24 小时" },
   { key: "7d", label: "近 7 天" },
   { key: "30d", label: "近 30 天" },

@@ -221,6 +221,8 @@ func (s *Service) AnalyzeUsageAuditAnomalies(ctx context.Context, id uint, req U
 
 func (s *Service) populateAnomalySnapshot(ctx context.Context, snap *usageAuditAnomalySnapshot) error {
 	thresholds := snap.meta.EffectiveConfig.Thresholds
+	ipMeta := s.usageAudit.ipMetadata()
+	geo := newAnomalyDualStackResolver(&ipMeta)
 	users := make(map[int64]*anomalyUserStats)
 	var bursts anomalyBurstScan
 	snap.summary.RuleCounts = make(map[string]int, len(anomalyRuleKinds))
@@ -241,7 +243,7 @@ func (s *Service) populateAnomalySnapshot(ctx context.Context, snap *usageAuditA
 			}
 			at := time.Unix(0, row.CreatedAtNS).UTC()
 			ip, subnet := anomalyIP(row)
-			u.add(row, at, ip, subnet, thresholds)
+			u.add(row, at, ip, subnet, geo.group(ip, subnet), thresholds)
 			bursts.add(u, row, at, snap.meta.Window.To)
 		})
 		if err != nil {
@@ -305,6 +307,8 @@ func (s *Service) UsageAuditAnomalyUserDetail(ctx context.Context, id uint, req 
 		return out, ErrUsageAuditAnomalyUserNotFound
 	}
 	thresholds := snap.meta.EffectiveConfig.Thresholds
+	ipMeta := s.usageAudit.ipMetadata()
+	geo := newAnomalyDualStackResolver(&ipMeta)
 	u, evidence := newAnomalyUserStats(), newAnomalyDetailStats()
 	var bursts anomalyBurstScan
 	filter := snap.filter
@@ -312,7 +316,7 @@ func (s *Service) UsageAuditAnomalyUserDetail(ctx context.Context, id uint, req 
 	err = s.usageAudit.store.ReadUsageAuditLogs(ctx, filter, func(row storage.SiteOpsUsageAuditLog) {
 		at := time.Unix(0, row.CreatedAtNS).UTC()
 		ip, subnet := anomalyIP(row)
-		u.add(row, at, ip, subnet, thresholds)
+		u.add(row, at, ip, subnet, geo.group(ip, subnet), thresholds)
 		bursts.add(u, row, at, snap.meta.Window.To)
 		evidence.add(row, at, ip, subnet, thresholds.ConcurrentIPSubnets)
 	})
@@ -356,12 +360,12 @@ func (s *Service) UsageAuditAnomalyUserDetail(ctx context.Context, id uint, req 
 	}
 	out = UsageAuditAnomalyDetailResult{
 		UsageAuditAnomalyResultMeta: snap.meta, UsageAuditAnomalyUser: u.result(auditUserOrPending(directory, int64(req.UserID)), thresholds),
-		CollisionWindows: evidence.collisions, SharedIPs: shared, HourlyActivity: evidence.hours, Peak10mWindow: &u.peak,
+		CollisionWindows: evidence.collisions, SharedIPs: shared, HourlyActivity: evidence.hours, DailyActivity: evidence.dailyActivity(snap.meta.Window), Peak10mWindow: &u.peak,
 		KeyBreakdowns: evidence.keyBreakdowns(u, thresholds), TopIPs: evidence.topIPs(), TopUAs: evidence.topUAs(), EvidenceSamples: samples,
 	}
 	if err := s.fillAnomalyDetailKeyNames(ctx, filter, &out); err != nil {
 		return UsageAuditAnomalyDetailResult{}, err
 	}
-	out.IPMeta = s.usageAudit.anomalyIPMeta(out)
+	out.IPMeta = s.usageAudit.anomalyIPMeta(out, &ipMeta)
 	return out, s.checkAnomalySnapshot(ctx, snap)
 }

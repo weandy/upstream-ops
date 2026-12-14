@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -52,16 +53,80 @@ func anomalyIsScript(row storage.SiteOpsUsageAuditLog) bool {
 	}
 }
 
-type anomalyKeyStats struct {
-	families   map[string]struct{}
-	uas        map[string]struct{}
-	bucket     int64
-	subnets    map[netip.Prefix]struct{}
-	hitWindows int
-	maxSubnets int
+type anomalyDualStackResolver struct {
+	meta  *auditIPMetadata
+	cache map[netip.Prefix]string
 }
 
-func (key *anomalyKeyStats) add(row storage.SiteOpsUsageAuditLog, at time.Time, subnet netip.Prefix, minSubnets int) {
+func newAnomalyDualStackResolver(meta *auditIPMetadata) *anomalyDualStackResolver {
+	if meta == nil || meta.locator == nil {
+		return nil
+	}
+	return &anomalyDualStackResolver{meta: meta, cache: make(map[netip.Prefix]string)}
+}
+
+// group 返回同城同运营商的双栈归并键；解析不出明确城市与运营商时返回空串（不归并，防代理绕过）。
+func (r *anomalyDualStackResolver) group(addr netip.Addr, subnet netip.Prefix) string {
+	if r == nil || r.meta == nil || !addr.IsValid() || !subnet.IsValid() {
+		return ""
+	}
+	if cached, ok := r.cache[subnet]; ok {
+		return cached
+	}
+	group := ""
+	if loc, ok := r.meta.lookupAddr(addr); ok {
+		country := strings.TrimSpace(loc.Country)
+		province := strings.TrimSpace(loc.Province)
+		city := strings.TrimSpace(loc.City)
+		isp := strings.TrimSpace(loc.ISP)
+		if country != "" && city != "" && isp != "" {
+			group = country + "|" + province + "|" + city + "|" + isp
+		}
+	}
+	r.cache[subnet] = group
+	return group
+}
+
+// effectiveSubnetCount 对同一城市+运营商内的 IPv4 /24 与 IPv6 /48 取 max(v4数, v6数)，
+// 消除单户双栈网段翻倍，同时保留同城多户同协议拼车与跨城/跨运营商并发检测。
+func effectiveSubnetCount(subnets map[netip.Prefix]string) int {
+	if len(subnets) == 0 {
+		return 0
+	}
+	type pair struct{ v4, v6 int }
+	grouped := make(map[string]pair)
+	total := 0
+	for prefix, group := range subnets {
+		if group == "" {
+			total++
+			continue
+		}
+		p := grouped[group]
+		if prefix.Addr().Is4() {
+			p.v4++
+		} else {
+			p.v6++
+		}
+		grouped[group] = p
+	}
+	for _, p := range grouped {
+		total += max(p.v4, p.v6)
+	}
+	return total
+}
+
+type anomalyKeyStats struct {
+	families            map[string]struct{}
+	uas                 map[string]struct{}
+	bucket              int64
+	subnets             map[netip.Prefix]string
+	hitWindows          int
+	maxSubnets          int
+	hardHitWindows      int
+	effectiveMaxSubnets int
+}
+
+func (key *anomalyKeyStats) add(row storage.SiteOpsUsageAuditLog, at time.Time, subnet netip.Prefix, geoGroup string, minSubnets int) {
 	if len(row.UARaw) > 0 {
 		key.uas[string(row.UARaw)] = struct{}{}
 	}
@@ -76,12 +141,21 @@ func (key *anomalyKeyStats) add(row storage.SiteOpsUsageAuditLog, at time.Time, 
 		key.bucket = bucket
 		clear(key.subnets)
 	}
-	before := len(key.subnets)
-	key.subnets[subnet] = struct{}{}
-	if before < minSubnets && len(key.subnets) >= minSubnets {
+	beforeRaw := len(key.subnets)
+	beforeEff := effectiveSubnetCount(key.subnets)
+	if existing, ok := key.subnets[subnet]; !ok || (existing == "" && geoGroup != "") {
+		key.subnets[subnet] = geoGroup
+	}
+	afterRaw := len(key.subnets)
+	afterEff := effectiveSubnetCount(key.subnets)
+	if beforeRaw < minSubnets && afterRaw >= minSubnets {
 		key.hitWindows++
 	}
-	key.maxSubnets = max(key.maxSubnets, len(key.subnets))
+	if beforeEff < minSubnets && afterEff >= minSubnets {
+		key.hardHitWindows++
+	}
+	key.maxSubnets = max(key.maxSubnets, afterRaw)
+	key.effectiveMaxSubnets = max(key.effectiveMaxSubnets, afterEff)
 }
 
 type anomalySharedStats struct {
@@ -122,7 +196,7 @@ func newAnomalyUserStats() *anomalyUserStats {
 	}
 }
 
-func (u *anomalyUserStats) add(row storage.SiteOpsUsageAuditLog, at time.Time, ip netip.Addr, subnet netip.Prefix, t UsageAuditAnomalyThresholds) {
+func (u *anomalyUserStats) add(row storage.SiteOpsUsageAuditLog, at time.Time, ip netip.Addr, subnet netip.Prefix, geoGroup string, t UsageAuditAnomalyThresholds) {
 	u.UsageAuditCounts.add(row)
 	if u.Requests == 1 {
 		u.lastSeen = at
@@ -144,10 +218,10 @@ func (u *anomalyUserStats) add(row storage.SiteOpsUsageAuditLog, at time.Time, i
 
 	key := u.keys[row.APIKeyID]
 	if key == nil {
-		key = &anomalyKeyStats{families: make(map[string]struct{}), uas: make(map[string]struct{}), subnets: make(map[netip.Prefix]struct{})}
+		key = &anomalyKeyStats{families: make(map[string]struct{}), uas: make(map[string]struct{}), subnets: make(map[netip.Prefix]string)}
 		u.keys[row.APIKeyID] = key
 	}
-	key.add(row, at, subnet, t.ConcurrentIPSubnets)
+	key.add(row, at, subnet, geoGroup, t.ConcurrentIPSubnets)
 	u.addHour(at)
 	script := anomalyIsScript(row)
 	if script {
@@ -272,13 +346,17 @@ func (u *anomalyUserStats) reasons(t UsageAuditAnomalyThresholds) []UsageAuditAn
 		out = append(out, UsageAuditAnomalyReason{kind, severity, score, title, summary, metrics})
 	}
 	var concurrentKeys, clientKeys, uaKeys []UsageAuditID
-	var hitWindows, maxSubnets, maxFamilies, maxUAs int
+	var hitWindows, maxSubnets, hardHitWindows, maxEffectiveSubnets, maxFamilies, maxUAs int
 	for _, id := range slices.Sorted(maps.Keys(u.keys)) {
 		key := u.keys[id]
 		if key.hitWindows >= t.ConcurrentWindows {
 			concurrentKeys = append(concurrentKeys, UsageAuditID(id))
 			hitWindows += key.hitWindows
 			maxSubnets = max(maxSubnets, key.maxSubnets)
+			if key.hardHitWindows >= t.ConcurrentWindows {
+				hardHitWindows += key.hardHitWindows
+			}
+			maxEffectiveSubnets = max(maxEffectiveSubnets, key.effectiveMaxSubnets)
 		}
 		if id > 0 && len(key.families) >= t.MultiClientFamilies {
 			clientKeys = append(clientKeys, UsageAuditID(id))
@@ -290,8 +368,22 @@ func (u *anomalyUserStats) reasons(t UsageAuditAnomalyThresholds) []UsageAuditAn
 		}
 	}
 	if len(concurrentKeys) > 0 {
-		add(anomalyConcurrent, "high", 40, "短时跨网段并发", fmt.Sprintf("命中 %d 个多网段时段，单个时段最多 %d 个网段", hitWindows, maxSubnets),
-			map[string]any{"api_key_ids": concurrentKeys, "qualifying_windows": hitWindows, "max_subnets": maxSubnets, "window_minutes": 10})
+		dualStackOnly := hardHitWindows == 0
+		severity, score := "high", 40
+		summary := fmt.Sprintf("命中 %d 个多网段时段，单个时段最多 %d 个网段", hitWindows, maxSubnets)
+		if dualStackOnly {
+			severity, score = "medium", 20
+			summary = fmt.Sprintf("命中 %d 个多网段时段（含同城同运营商 IPv4/IPv6 双栈，最高 %d 网段 / 等效 %d 出口）", hitWindows, maxSubnets, maxEffectiveSubnets)
+		}
+		add(anomalyConcurrent, severity, score, "短时跨网段并发", summary,
+			map[string]any{
+				"api_key_ids":           concurrentKeys,
+				"qualifying_windows":    hitWindows,
+				"max_subnets":           maxSubnets,
+				"effective_max_subnets": maxEffectiveSubnets,
+				"dual_stack_only":       dualStackOnly,
+				"window_minutes":        10,
+			})
 	}
 	if len(u.subnets) >= t.WideIPSubnets {
 		add(anomalyWide, "medium", 15, "访问网段分散", fmt.Sprintf("分析时段内使用了 %d 个不同网段", len(u.subnets)),
