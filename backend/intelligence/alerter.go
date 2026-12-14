@@ -186,6 +186,7 @@ func (a *Alerter) handleLivenessAlert(
 	if errReason == "" && res.LivenessSample != nil {
 		errReason = res.LivenessSample.ErrorClass
 	}
+	modelDisplay := formatAlertModelDisplay(cfg.ModelName, cfg.ReasoningEffort)
 	msg := notify.Message{
 		Event:     storage.EventProbeDown,
 		ChannelID: target.ChannelID,
@@ -193,7 +194,7 @@ func (a *Alerter) handleLivenessAlert(
 		Subject:   fmt.Sprintf("【测活异常】%s 连续 %d 次失败", target.Name, threshold),
 		Body: fmt.Sprintf(
 			"主动测活连续失败\n目标：%s\n模型：%s\n状态：连续失败 %d 次\n原因：%s\n时间：%s",
-			target.Name, cfg.ModelName, threshold, errReason, formatAlertTimeUTC8(time.Now()),
+			target.Name, modelDisplay, threshold, errReason, formatAlertTimeUTC8(time.Now()),
 		),
 		Extra: map[string]any{"target_id": target.ID, "target_name": target.Name, "detector": DetectorKeyLiveness},
 	}
@@ -249,17 +250,21 @@ func (a *Alerter) handleIntelligenceAlert(
 		return
 	}
 	detail := strings.TrimSpace(res.Summary)
-	if res.ErrorMessage != "" {
-		if detail != "" {
-			detail = detail + "（" + strings.TrimSpace(res.ErrorMessage) + "）"
+	errMsg := strings.TrimSpace(res.ErrorMessage)
+	if errMsg != "" {
+		if detail == "" {
+			detail = errMsg
+		} else if strings.Contains(errMsg, detail) {
+			detail = errMsg
 		} else {
-			detail = strings.TrimSpace(res.ErrorMessage)
+			detail = detail + "：" + errMsg
 		}
 	}
 	if detail == "" {
 		detail = "未返回更多详情"
 	}
 	detectorName := detectorDisplayName(cfg.DetectorKey)
+	modelDisplay := formatAlertModelDisplay(cfg.ModelName, cfg.ReasoningEffort)
 	msg := notify.Message{
 		Event:     event,
 		ChannelID: target.ChannelID,
@@ -267,7 +272,7 @@ func (a *Alerter) handleIntelligenceAlert(
 		Subject:   fmt.Sprintf("【%s】%s · %s（连续 %d 次）", titlePrefix, target.Name, detectorName, threshold),
 		Body: fmt.Sprintf(
 			"%s\n目标：%s\n检测项：%s\n模型：%s\n状态：连续异常 %d 次\n摘要：%s\n时间：%s",
-			titlePrefix, target.Name, detectorName, cfg.ModelName, threshold, detail, formatAlertTimeUTC8(time.Now()),
+			titlePrefix, target.Name, detectorName, modelDisplay, threshold, detail, formatAlertTimeUTC8(time.Now()),
 		),
 		Extra: map[string]any{"target_id": target.ID, "target_name": target.Name, "detector": cfg.DetectorKey},
 	}
@@ -356,6 +361,14 @@ func (a *Alerter) dispatch(ctx context.Context, msg notify.Message) {
 	if err := a.dispatcher.Dispatch(ctx, msg); err != nil && a.log != nil {
 		a.log.Warn("dispatch intelligence alert failed", "event", msg.Event, "subject", msg.Subject, "err", err)
 	}
+}
+
+func formatAlertModelDisplay(modelName, reasoningEffort string) string {
+	effort := normalizeVisibleReasoningEffort(reasoningEffort)
+	if effort == "" {
+		return modelName
+	}
+	return fmt.Sprintf("%s（思考档位：%s）", modelName, effort)
 }
 
 func cooldownKey(targetID uint, detectorKey string, event storage.NotificationEvent) string {

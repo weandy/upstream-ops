@@ -184,18 +184,22 @@ func (d *LMFPDDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 			rounds[i].retryAfter = resp.RetryAfterSec
 		}
 		if callErr != nil {
-			rounds[i].errMsg = callErr.Error()
+			rounds[i].errMsg = formatLMFPDRoundFailure(resp, callErr, llmReq)
 			rounds[i].reply = lmfpd.Prepare("", ch.ExpectedCount)
 			return
 		}
 		if resp == nil {
-			rounds[i].errMsg = "empty response"
+			rounds[i].errMsg = formatLMFPDRoundFailure(nil, nil, llmReq)
 			rounds[i].reply = lmfpd.Prepare("", ch.ExpectedCount)
 			return
 		}
 		rounds[i].reply = lmfpd.Prepare(resp.Content, ch.ExpectedCount)
 		if !rounds[i].reply.Valid() {
-			rounds[i].errMsg = fmt.Sprintf("有效数字不足（解析 %d 个）", rounds[i].reply.Count())
+			if !resp.Complete {
+				rounds[i].errMsg = formatLMFPDRoundFailure(resp, nil, llmReq)
+			} else {
+				rounds[i].errMsg = fmt.Sprintf("有效数字不足（解析 %d 个）", rounds[i].reply.Count())
+			}
 		}
 	}
 

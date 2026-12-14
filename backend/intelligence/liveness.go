@@ -59,9 +59,7 @@ func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclie
 		if sample.ErrorClass == "" || sample.ErrorClass == llmclient.ErrorClassOK {
 			sample.ErrorClass = llmclient.ErrorClassNetwork
 		}
-		if sample.ErrorMessage == "" {
-			sample.ErrorMessage = err.Error()
-		}
+		sample.ErrorMessage = formatLivenessFailure(resp, err, req)
 		return sample, retryAfter
 	}
 	if resp == nil || !resp.Complete || strings.TrimSpace(resp.Content) == "" {
@@ -69,9 +67,7 @@ func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclie
 		if sample.ErrorClass == "" || sample.ErrorClass == llmclient.ErrorClassOK {
 			sample.ErrorClass = llmclient.ErrorClassTruncated
 		}
-		if sample.ErrorMessage == "" {
-			sample.ErrorMessage = "empty or incomplete liveness response"
-		}
+		sample.ErrorMessage = formatLivenessFailure(resp, nil, req)
 		return sample, retryAfter
 	}
 

@@ -126,20 +126,9 @@ func (CustomPromptDetector) Run(ctx context.Context, client LLMClient, req Detec
 		out.ErrorClass = resp.ErrorClass
 		out.RetryAfterSec = resp.RetryAfterSec
 	}
-	if err != nil {
+	if err != nil || resp == nil || !resp.Complete {
 		out.Status = storage.IntelligenceStatusError
-		out.ErrorMessage = err.Error()
-		out.Summary = "检测失败"
-		return out, nil
-	}
-	if resp == nil || !resp.Complete {
-		out.Status = storage.IntelligenceStatusError
-		if resp != nil && resp.ErrorMessage != "" {
-			out.ErrorMessage = resp.ErrorMessage
-		} else {
-			out.ErrorMessage = "incomplete response"
-		}
-		out.Summary = "响应未完整结束"
+		out.Summary, out.ErrorMessage = formatProbeFailure(resp, err, llmReq)
 		return out, nil
 	}
 

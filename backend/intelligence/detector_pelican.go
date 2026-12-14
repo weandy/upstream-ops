@@ -188,20 +188,9 @@ func (PelicanDetector) Run(ctx context.Context, client LLMClient, req DetectorRu
 		out.ErrorClass = resp.ErrorClass
 		out.RetryAfterSec = resp.RetryAfterSec
 	}
-	if err != nil {
+	if err != nil || resp == nil || !resp.Complete {
 		out.Status = storage.IntelligenceStatusError
-		out.ErrorMessage = err.Error()
-		out.Summary = "检测失败"
-		return out, nil
-	}
-	if resp == nil || !resp.Complete {
-		out.Status = storage.IntelligenceStatusError
-		if resp != nil && resp.ErrorMessage != "" {
-			out.ErrorMessage = resp.ErrorMessage
-		} else {
-			out.ErrorMessage = "incomplete pelican response"
-		}
-		out.Summary = "响应未完整结束"
+		out.Summary, out.ErrorMessage = formatProbeFailure(resp, err, llmReq)
 		return out, nil
 	}
 
@@ -231,12 +220,12 @@ func extractPelicanHTMLDocument(raw string) (string, error) {
 		candidate = strings.TrimSpace(m[1])
 	}
 	if len(candidate) > pelicanMaxArtifactBytes {
-		return "", errors.New("pelican artifact exceeds 256KiB limit")
+		return "", errors.New("生成画面体积超过 256KiB 限制")
 	}
 
 	lower := strings.ToLower(candidate)
 	if !strings.Contains(lower, "<svg") || !strings.Contains(lower, "</svg>") {
-		return "", errors.New("no valid <svg> block found in response")
+		return "", errors.New("模型返回内容中未包含完整 <svg>...</svg> 标签")
 	}
 
 	if strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") {
@@ -245,7 +234,7 @@ func extractPelicanHTMLDocument(raw string) (string, error) {
 
 	svgOnly := rawSVGBlockRe.FindString(candidate)
 	if svgOnly == "" {
-		return "", errors.New("failed to extract <svg> block")
+		return "", errors.New("未能从模型输出中提取有效 <svg> 片段")
 	}
 	return wrapSVGInHTMLDocument(svgOnly), nil
 }

@@ -228,3 +228,75 @@ func TestAlerterPersistentCooldownRecoveryAfterRestartAndUTC8Time(t *testing.T) 
 		t.Fatalf("expected probe_recovered after restart recovery, got %+v", msgs)
 	}
 }
+
+func TestAlerterPelicanTruncatedShowsPreciseDiagnosisAndReasoningEffort(t *testing.T) {
+	db := openIntelTestDB(t)
+	cipher, _ := crypto.NewCipher("alert-pelican-secret-32-bytes!!!!")
+	stub := &stubLLMClient{
+		resp: &llmclient.Response{
+			Content:      "",
+			Complete:     false,
+			FinishReason: "length",
+			HTTPStatus:   200,
+			LatencyMS:    102200,
+			OutputTokens: 12288,
+			ErrorClass:   llmclient.ErrorClassTruncated,
+			ErrorMessage: "response truncated: length",
+		},
+	}
+	svc := NewService(db, cipher, nil, stub, nil)
+
+	disp := &captureAlertDispatcher{
+		policy: notify.Policy{IntelligenceAlertCooldown: time.Hour},
+	}
+	alerter := NewAlerter(svc.Liveness, svc.Runs, disp, nil)
+	svc.SetResultHook(alerter.HandleResult)
+
+	target, _ := svc.CreateTarget(TargetInput{
+		Name: "v4flash", SourceKind: storage.ProbeSourceDirect,
+		BaseURL: "https://v4.test", APIKey: "sk-1234", Protocol: storage.ProbeProtocolOpenAIChat, Enabled: true,
+	})
+	_, _ = svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{
+		{
+			DetectorKey:     DetectorKeyPelican,
+			Enabled:         true,
+			ModelName:       "deepseek-v4.1-flash",
+			ReasoningEffort: "max",
+			TimeoutSeconds:  300,
+			IntervalSeconds: 3600,
+			AlertEnabled:    true,
+			AlertThreshold:  2,
+		},
+	})
+
+	for range 2 {
+		res, err := svc.ExecuteDetector(context.Background(), target.ID, DetectorKeyPelican, RunOptions{Manual: true})
+		if err != nil {
+			t.Fatalf("pelican exec failed: %v", err)
+		}
+		if res.ErrorClass != llmclient.ErrorClassTruncated {
+			t.Fatalf("ErrorClass = %q, want %q", res.ErrorClass, llmclient.ErrorClassTruncated)
+		}
+	}
+
+	msgs := disp.list()
+	if len(msgs) != 1 || msgs[0].Event != storage.EventIntelligenceError {
+		t.Fatalf("expected 1 intelligence_error alert, got %+v", msgs)
+	}
+	body := msgs[0].Body
+	for _, want := range []string{
+		"模型：deepseek-v4.1-flash（思考档位：max）",
+		"输出达上限被截断",
+		"12288 / 上限 12288 tokens",
+		"102.2s",
+		"降低思考档位",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("alert body missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "response truncated: length") {
+		t.Fatalf("alert body should replace raw truncated text:\n%s", body)
+	}
+}
+
