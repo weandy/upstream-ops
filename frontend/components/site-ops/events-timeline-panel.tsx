@@ -244,6 +244,11 @@ function EventCard({ event }: { event: SiteOpsEventItem }) {
         {event.summary ? (
           <p className="text-[13px] leading-relaxed text-muted-foreground">{event.summary}</p>
         ) : null}
+        {typeof event.detail?.attribution_summary === "string" && event.detail.attribution_summary.trim() ? (
+          <p className="rounded-md border border-amber-500/30 bg-amber-500/[0.06] px-2.5 py-1.5 font-mono text-xs leading-relaxed text-amber-900 dark:text-amber-200">
+            归因：{event.detail.attribution_summary}
+          </p>
+        ) : null}
       </div>
 
       {event.required_domains && event.required_domains.length > 0 ? (

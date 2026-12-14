@@ -1428,6 +1428,7 @@ func (w *instanceWorker) evaluateAfterCollect(
 	if len(transitions) == 0 {
 		return
 	}
+	w.enrichSLADegradedTransitions(evalCtx, transitions)
 	p.mu.Lock()
 	alerter := p.alerter
 	p.mu.Unlock()

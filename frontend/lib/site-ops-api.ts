@@ -35,6 +35,10 @@ import type {
   SiteOpsCreateInstanceInput,
   SiteOpsDailyReportPreview,
   SiteOpsDailyReportSendResult,
+  SiteOpsErrorDetail,
+  SiteOpsErrorScope,
+  SiteOpsErrorsPage,
+  SiteOpsErrorsQuery,
   SiteOpsEventsResponse,
   SiteOpsGroupsResponse,
   SiteOpsInstanceView,
@@ -267,6 +271,40 @@ export function fetchSiteOpsEvents(
   if (params?.limit && params.limit > 0) q.set("limit", String(params.limit))
   const suffix = q.toString() ? `?${q.toString()}` : ""
   return apiFetch<SiteOpsEventsResponse>(`/site-ops/instances/${id}/events${suffix}`)
+}
+
+export function fetchSiteOpsErrors(
+  id: number,
+  params: SiteOpsErrorsQuery = {},
+  signal?: AbortSignal,
+): Promise<SiteOpsErrorsPage> {
+  const q = new URLSearchParams()
+  if (params.scope) q.set("scope", params.scope)
+  if (params.time_range) q.set("time_range", params.time_range)
+  if (params.view) q.set("view", params.view)
+  if (params.platform?.trim()) q.set("platform", params.platform.trim())
+  if (params.group_id && params.group_id > 0) q.set("group_id", String(params.group_id))
+  if (params.account_id && params.account_id > 0) q.set("account_id", String(params.account_id))
+  if (params.status_codes?.trim()) q.set("status_codes", params.status_codes.trim())
+  if (params.resolved) q.set("resolved", params.resolved)
+  if (params.q?.trim()) q.set("q", params.q.trim())
+  if (params.page && params.page > 0) q.set("page", String(params.page))
+  if (params.page_size && params.page_size > 0) q.set("page_size", String(params.page_size))
+  const suffix = q.toString() ? `?${q.toString()}` : ""
+  return apiFetch<SiteOpsErrorsPage>(`/site-ops/instances/${id}/ops-errors${suffix}`, { signal })
+}
+
+export function fetchSiteOpsErrorDetail(
+  id: number,
+  errorId: number,
+  scope: SiteOpsErrorScope = "upstream",
+  signal?: AbortSignal,
+): Promise<SiteOpsErrorDetail> {
+  const q = new URLSearchParams({ scope })
+  return apiFetch<SiteOpsErrorDetail>(
+    `/site-ops/instances/${id}/ops-errors/${errorId}?${q.toString()}`,
+    { signal },
+  )
 }
 
 export function fetchSiteOpsAccountsStatus(

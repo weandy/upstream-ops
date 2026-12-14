@@ -75,7 +75,13 @@ function formatUptime(seconds: number) {
         : `${seconds}秒`
 }
 
-export function OverviewPanel({ overview }: { overview: SiteOpsOverviewResponse }) {
+export function OverviewPanel({
+  overview,
+  onOpenOpsErrors,
+}: {
+  overview: SiteOpsOverviewResponse
+  onOpenOpsErrors?: () => void
+}) {
   const snapshot = overview.latest
   if (!snapshot) {
     return (
@@ -207,12 +213,44 @@ export function OverviewPanel({ overview }: { overview: SiteOpsOverviewResponse 
           }
           sub={
             ops === "trusted" ? (
-              <span>
-                请求 <MetricValue value={snapshot.req_total_1h} quality={ops} /> · 错误{" "}
-                <MetricValue value={snapshot.err_total_1h} quality={ops} />
-                {(snapshot.upstream_429_1h ?? 0) > 0 ? ` · 429 ${snapshot.upstream_429_1h}` : ""}
-                {(snapshot.upstream_529_1h ?? 0) > 0 ? ` · 529 ${snapshot.upstream_529_1h}` : ""}
-              </span>
+              <div className="space-y-1">
+                <div>
+                  请求 <MetricValue value={snapshot.req_total_1h} quality={ops} /> · 错误{" "}
+                  <MetricValue value={snapshot.err_total_1h} quality={ops} />
+                  {(snapshot.upstream_429_1h ?? 0) > 0 ? ` · 429 ${snapshot.upstream_429_1h}` : ""}
+                  {(snapshot.upstream_529_1h ?? 0) > 0 ? ` · 529 ${snapshot.upstream_529_1h}` : ""}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span>
+                    上游错误率{" "}
+                    <span
+                      className={
+                        (snapshot.upstream_error_rate_percent_1h ?? 0) >= 5
+                          ? "font-semibold text-destructive"
+                          : (snapshot.upstream_error_rate_percent_1h ?? 0) > 0
+                            ? "font-semibold text-amber-600 dark:text-amber-400"
+                            : "font-medium text-foreground"
+                      }
+                    >
+                      {snapshot.upstream_error_rate_percent_1h != null
+                        ? `${snapshot.upstream_error_rate_percent_1h.toFixed(2)}%`
+                        : "—"}
+                    </span>
+                    {snapshot.upstream_err_excl_429_529_1h != null
+                      ? `（非限流 ${snapshot.upstream_err_excl_429_529_1h}）`
+                      : ""}
+                  </span>
+                  {onOpenOpsErrors && (
+                    <button
+                      type="button"
+                      onClick={onOpenOpsErrors}
+                      className="font-medium text-primary hover:underline"
+                    >
+                      明细
+                    </button>
+                  )}
+                </div>
+              </div>
             ) : (
               <span>等待可信请求统计</span>
             )

@@ -268,6 +268,7 @@ func registerSiteOps(g *gin.RouterGroup, d *Deps) {
 	})
 	registerSiteOpsAnalytics(sg, d)
 	registerSiteOpsRiskControl(sg, d)
+	registerSiteOpsErrors(sg, d)
 }
 
 func failSiteOps(c *gin.Context, err error) {

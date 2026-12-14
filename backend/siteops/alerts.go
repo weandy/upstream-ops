@@ -241,6 +241,9 @@ func FormatTransitionMessage(inst storage.SiteOpsInstance, tr EventTransition) (
 		if summary != "" {
 			fmt.Fprintf(&b, "详情：%s\n", summary)
 		}
+		if attrLine := extractAttributionSummary(tr.Event.DetailJSON); attrLine != "" {
+			fmt.Fprintf(&b, "归因：%s\n", attrLine)
+		}
 		if !tr.Event.FiredAt.IsZero() {
 			fmt.Fprintf(&b, "触发时间：%s\n", tr.Event.FiredAt.In(locUTC8).Format("2006-01-02 15:04:05 (UTC+8)"))
 		}

@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Bell,
   Coins,
+  FileWarning,
   Loader2,
   Mail,
   Plus,
@@ -32,6 +33,7 @@ import { GroupsMatrixPanel } from "@/components/site-ops/groups-matrix-panel"
 import { InstanceFormDialog } from "@/components/site-ops/instance-form-dialog"
 import { InstanceSwitcher } from "@/components/site-ops/instance-switcher"
 import { MailPanel } from "@/components/site-ops/mail-panel"
+import { OpsErrorsPanel } from "@/components/site-ops/ops-errors-panel"
 import { mailRequestId, clearMailDraft, confirmMailDiscard, leaveMailDraft } from "@/lib/site-ops-mail-state"
 import type { SiteOpsMailDraft } from "@/lib/site-ops-mail-types"
 import { OverviewPanel } from "@/components/site-ops/overview-panel"
@@ -117,6 +119,7 @@ type DetailSection =
   | "risk-control"
   | "mail"
   | "overview"
+  | "ops-errors"
   | "accounts"
   | "forecast"
   | "events"
@@ -127,6 +130,7 @@ const VALID_SECTIONS = new Set<DetailSection>([
   "risk-control",
   "mail",
   "overview",
+  "ops-errors",
   "accounts",
   "forecast",
   "events",
@@ -822,6 +826,13 @@ export default function SiteOpsPage() {
                       站点监控
                     </TabsTrigger>
                     <TabsTrigger
+                      value="ops-errors"
+                      className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
+                    >
+                      <FileWarning className="size-3.5" />
+                      错误明细
+                    </TabsTrigger>
+                    <TabsTrigger
                       value="accounts"
                       className="flex-none gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium data-[state=active]:bg-background data-[state=active]:shadow-xs"
                     >
@@ -875,7 +886,12 @@ export default function SiteOpsPage() {
                     }`}
                   >
                     {currentDetails?.overview
-                      ? <OverviewPanel overview={currentDetails.overview} />
+                      ? (
+                        <OverviewPanel
+                          overview={currentDetails.overview}
+                          onOpenOpsErrors={() => changeSection("ops-errors")}
+                        />
+                      )
                       : <ReadState error={currentDetails?.overviewError} loading={loadingDetails || !currentDetails} empty="暂无实时总览。" />}
                     <TrendsPanel
                       range={range}
@@ -887,6 +903,13 @@ export default function SiteOpsPage() {
                     {currentDetails?.groups
                       ? <GroupsMatrixPanel data={currentDetails.groups} />
                       : <ReadState error={currentDetails?.groupsError} loading={loadingDetails || !currentDetails} empty="暂无分组容量。" />}
+                  </TabsContent>
+
+                  <TabsContent value="ops-errors">
+                    <OpsErrorsPanel
+                      instanceId={selected.id}
+                      onAuthRequired={requireAuth}
+                    />
                   </TabsContent>
 
                   <TabsContent

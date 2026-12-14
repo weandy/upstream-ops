@@ -1729,6 +1729,87 @@ export interface SiteOpsRiskControlLogsResponse {
   pages: number
 }
 
+// ---------- 上游错误 / 请求错误明细（/api/site-ops/instances/:id/ops-errors） ----------
+
+export type SiteOpsErrorScope = "upstream" | "request"
+export type SiteOpsErrorTimeRange = "5m" | "30m" | "1h" | "today" | "6h" | "24h" | "7d" | "30d"
+export type SiteOpsErrorView = "errors" | "excluded" | "all"
+
+export interface SiteOpsErrorsQuery {
+  scope?: SiteOpsErrorScope
+  time_range?: SiteOpsErrorTimeRange
+  view?: SiteOpsErrorView
+  platform?: string
+  group_id?: number
+  account_id?: number
+  status_codes?: string
+  resolved?: "" | "true" | "false"
+  q?: string
+  page?: number
+  page_size?: number
+}
+
+export interface SiteOpsErrorItem {
+  id: number
+  created_at: string
+  phase: string
+  type: string
+  error_owner: string
+  error_source: string
+  severity: string
+  status_code: number
+  platform: string
+  model: string
+  requested_model?: string
+  upstream_model?: string
+  resolved: boolean
+  resolved_at?: string | null
+  resolved_by_user_name?: string
+  client_request_id?: string
+  request_id?: string
+  message: string
+  user_id?: number | null
+  user_email?: string
+  api_key_id?: number | null
+  api_key_name?: string
+  api_key_deleted?: boolean
+  account_id?: number | null
+  account_name?: string
+  group_id?: number | null
+  group_name?: string
+  client_ip?: string | null
+  request_path?: string
+  inbound_endpoint?: string
+  upstream_endpoint?: string
+  stream: boolean
+  user_agent?: string
+}
+
+export interface SiteOpsErrorsPage {
+  scope: SiteOpsErrorScope
+  items: SiteOpsErrorItem[]
+  total: number
+  page: number
+  page_size: number
+  pages: number
+  observed_at?: string
+}
+
+export interface SiteOpsErrorDetail extends SiteOpsErrorItem {
+  error_body?: string
+  upstream_status_code?: number | null
+  upstream_error_message?: string
+  upstream_error_detail?: string
+  upstream_errors?: string
+  auth_latency_ms?: number | null
+  routing_latency_ms?: number | null
+  upstream_latency_ms?: number | null
+  response_latency_ms?: number | null
+  time_to_first_token_ms?: number | null
+  is_business_limited?: boolean
+  api_key_prefix?: string
+}
+
 export interface SiteOpsRiskControlUnbanResponse {
   user_id: number
   status: string
