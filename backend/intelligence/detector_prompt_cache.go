@@ -45,9 +45,9 @@ const (
 	promptCacheDefaultIntervalMS = 1500
 	promptCacheMinIntervalMS     = 500
 	promptCacheMaxIntervalMS     = 10000
-	promptCacheDefaultMaxTokens  = 64
+	promptCacheDefaultMaxTokens  = 512
 	promptCacheMinMaxTokens      = 16
-	promptCacheMaxMaxTokens      = 256
+	promptCacheMaxMaxTokens      = 1024
 )
 
 type PromptCacheDetector struct{}

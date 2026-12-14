@@ -55,13 +55,13 @@ func decodePromptCacheDetail(t *testing.T, res *DetectorRunResult) PromptCacheRu
 func TestPromptCacheParametersAndThresholds(t *testing.T) {
 	p, err := parsePromptCacheParams("")
 	if err != nil || p != (promptCacheParams{WarmRounds: 3, ControlRound: "auto", PrefixTokensMode: "auto",
-		SessionMode: "sticky", RoundIntervalMS: 1500, MaxTokens: 64}) {
+		SessionMode: "sticky", RoundIntervalMS: 1500, MaxTokens: 512}) {
 		t.Fatalf("defaults: %+v, %v", p, err)
 	}
 	for _, invalid := range []string{
 		`{"warm_rounds":0}`, `{"warm_rounds":5}`, `{"control_round":"sometimes"}`, `{"prefix_tokens_mode":"6500"}`,
 		`{"prefix_tokens_mode":1500}`, `{"session_mode":"other"}`, `{"round_interval_ms":499}`, `{"round_interval_ms":10001}`,
-		`{"max_tokens":15}`, `{"max_tokens":-1}`, `{"max_tokens":257}`, `{"max_tokens":16.5}`, `{"expect_cache":"true"}`,
+		`{"max_tokens":15}`, `{"max_tokens":-1}`, `{"max_tokens":1025}`, `{"max_tokens":16.5}`, `{"expect_cache":"true"}`,
 	} {
 		if err := (PromptCacheDetector{}).ValidateParams(invalid); err == nil {
 			t.Errorf("accepted %s", invalid)
@@ -69,7 +69,7 @@ func TestPromptCacheParametersAndThresholds(t *testing.T) {
 	}
 	for _, valid := range []string{
 		`{"warm_rounds":1,"control_round":"off","prefix_tokens_mode":"1500","session_mode":"bare","round_interval_ms":500,"max_tokens":0}`,
-		`{"warm_rounds":4,"control_round":"always","prefix_tokens_mode":"4800","round_interval_ms":10000,"max_tokens":256,"expect_cache":true}`,
+		`{"warm_rounds":4,"control_round":"always","prefix_tokens_mode":"4800","round_interval_ms":10000,"max_tokens":1024,"expect_cache":true}`,
 		`{"max_tokens":16}`,
 	} {
 		if err := (PromptCacheDetector{}).ValidateParams(valid); err != nil {
@@ -632,13 +632,13 @@ func TestPromptCacheChatHTTPFieldValidation(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch calls.Add(1) {
 		case 1:
-			if string(body["max_tokens"]) != "64" || body["max_completion_tokens"] != nil {
+			if string(body["max_tokens"]) != "512" || body["max_completion_tokens"] != nil {
 				t.Error("cold request did not use the original output limit")
 			}
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			fmt.Fprint(w, `{"detail":[{"loc":["body","max_completion_tokens"],"type":"missing","msg":"Field required"}]}`)
 		case 2, 3:
-			if body["max_tokens"] != nil || string(body["max_completion_tokens"]) != "64" {
+			if body["max_tokens"] != nil || string(body["max_completion_tokens"]) != "512" {
 				t.Error("cold downgrade did not switch the wire field for subsequent requests")
 			}
 			echo, read := "OK_0", 0

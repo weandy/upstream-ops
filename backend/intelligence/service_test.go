@@ -414,7 +414,7 @@ func TestRunLivenessNowAppliesPersistedBudgetAndTimeout(t *testing.T) {
 			t.Fatalf("persisted samples=%d, want %d: %v", len(samples), wantCalls, err)
 		}
 	}
-	check("default-model", 64, 30*time.Second, 1)
+	check("default-model", 1024, 30*time.Second, 1)
 	if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{{
 		DetectorKey: DetectorKeyLiveness, ModelName: "saved-model", Enabled: true,
 		TimeoutSeconds: 210, ParamsJSON: `{"prompt":"saved custom prompt","max_tokens":12000}`,

@@ -801,12 +801,12 @@ func TestSaveAndRunBuiltInDetectorLimits(t *testing.T) {
 		defaultParams, overrideParams string
 		tokens, timeout, calls        int
 	}{
-		{DetectorKeyLiveness, "", `{"max_tokens":30000}`, 64, 30, 1},
-		{DetectorKeyCandy, "", `{"max_tokens":30000}`, 4096, 90, 1},
-		{DetectorKeyLMFPD, "", `{"max_tokens":30000,"concurrency":2}`, 2048, 120, 3},
-		{DetectorKeyPelican, "", `{"max_tokens":30000}`, 4096, 180, 1},
+		{DetectorKeyLiveness, "", `{"max_tokens":30000}`, 1024, 30, 1},
+		{DetectorKeyCandy, "", `{"max_tokens":30000}`, 16384, 180, 1},
+		{DetectorKeyLMFPD, "", `{"max_tokens":30000,"concurrency":2}`, 4096, 120, 3},
+		{DetectorKeyPelican, "", `{"max_tokens":30000}`, 16384, 240, 1},
 		{DetectorKeyCustomPrompt, `{"prompt":"test","match_mode":"contains","expected":"21"}`,
-			`{"prompt":"test","match_mode":"contains","expected":"21","max_tokens":30000}`, 1024, 90, 1},
+			`{"prompt":"test","match_mode":"contains","expected":"21","max_tokens":30000}`, 4096, 90, 1},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			in := DetectorConfigInput{DetectorKey: tc.key, Enabled: true, ModelName: "example-model"}
@@ -902,8 +902,8 @@ func TestDetectorLimitBatchValidationAndLegacyCompatibility(t *testing.T) {
 	if _, err := svc.ExecuteDetector(context.Background(), target.ID, candy.DetectorKey, RunOptions{Manual: true}); err != nil {
 		t.Fatal(err)
 	}
-	if got := stub.reqs[len(stub.reqs)-1].MaxTokens; got != 4096 {
-		t.Fatalf("legacy Candy budget = %d, want 4096", got)
+	if got := stub.reqs[len(stub.reqs)-1].MaxTokens; got != 16384 {
+		t.Fatalf("legacy Candy budget = %d, want 16384", got)
 	}
 
 	custom := DetectorConfigInput{
@@ -973,7 +973,7 @@ func TestDetectorLimitBatchValidationAndLegacyCompatibility(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := stub.reqs[len(stub.reqs)-1]
-		if got.MaxTokens != 1024 || got.Timeout != legacy.want {
+		if got.MaxTokens != 4096 || got.Timeout != legacy.want {
 			t.Fatalf("legacy fallback limits = (%d, %v)", got.MaxTokens, got.Timeout)
 		}
 	}
@@ -1013,7 +1013,7 @@ func TestSharedDetectorCacheSeparatesBudgetsAndTimeouts(t *testing.T) {
 	a := createLimitTestTarget(t, svc, "budget-a")
 	b := createLimitTestTarget(t, svc, "budget-b")
 	save(a, 0, "")
-	save(b, 90, "")
+	save(b, 180, "")
 	run(a, false, 1)
 	run(b, false, 1)
 	save(b, 150, "")

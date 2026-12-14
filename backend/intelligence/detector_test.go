@@ -100,7 +100,7 @@ func TestLivenessDetectorAdapter(t *testing.T) {
 	if res.LivenessSample == nil || !res.LivenessSample.Success || res.Status != "normal" {
 		t.Fatalf("unexpected liveness detector result: %+v", res)
 	}
-	if got := stub.reqs[0]; got.MaxTokens != 64 || got.Timeout != 30*time.Second {
+	if got := stub.reqs[0]; got.MaxTokens != 1024 || got.Timeout != 30*time.Second {
 		t.Fatalf("unexpected default liveness limits: tokens=%d timeout=%v", got.MaxTokens, got.Timeout)
 	}
 	_, err = d.Run(context.Background(), stub, DetectorRunRequest{

@@ -144,7 +144,7 @@ func TestPromptCacheRunnerUsesSameTargetBaselineAndIndependentProbe(t *testing.T
 	if _, err := svc.SaveTargetDetectors(a, []DetectorConfigInput{{DetectorKey: DetectorKeyPromptCache, ParamsJSON: `{"max_tokens":0}`}}); err != nil {
 		t.Fatalf("disabled config rejected the zero/default output limit: %v", err)
 	}
-	if _, err := svc.SaveTargetDetectors(a, []DetectorConfigInput{{DetectorKey: DetectorKeyPromptCache, ParamsJSON: `{"max_tokens":257}`}}); err == nil {
+	if _, err := svc.SaveTargetDetectors(a, []DetectorConfigInput{{DetectorKey: DetectorKeyPromptCache, ParamsJSON: `{"max_tokens":1025}`}}); err == nil {
 		t.Fatal("disabled config accepted an out-of-range output limit")
 	}
 }

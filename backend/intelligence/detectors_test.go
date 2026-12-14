@@ -152,8 +152,8 @@ func TestPelicanDetectorExtractionAndValidation(t *testing.T) {
 	if res.Status != storage.IntelligenceStatusNormal {
 		t.Fatalf("expected normal, got %+v", res)
 	}
-	if len(stubSVG.reqs) != 1 || stubSVG.reqs[0].MaxTokens != 4096 {
-		t.Fatalf("expected default pelican max_tokens=4096 for upstream compatibility, got %+v", stubSVG.reqs)
+	if len(stubSVG.reqs) != 1 || stubSVG.reqs[0].MaxTokens != 16384 {
+		t.Fatalf("expected default pelican max_tokens=16384 for reasoning compatibility, got %+v", stubSVG.reqs)
 	}
 	if !strings.Contains(stubSVG.reqs[0].Prompt, "```html") || strings.Contains(stubSVG.reqs[0].Prompt, "秦始皇") {
 		t.Fatalf("expected original html prompt, got %q", stubSVG.reqs[0].Prompt)
@@ -338,10 +338,10 @@ func TestSingleCallDetectorsApplyOutputBudgets(t *testing.T) {
 		defaultTokens        int
 		timeout              time.Duration
 	}{
-		{NewCandyDetector(), "", `{"max_tokens":8192}`, 4096, 90 * time.Second},
-		{NewPelicanDetector(), `{"variant":"all-in-one"}`, `{"variant":"original","max_tokens":8192}`, 4096, 180 * time.Second},
+		{NewCandyDetector(), "", `{"max_tokens":8192}`, 16384, 180 * time.Second},
+		{NewPelicanDetector(), `{"variant":"all-in-one"}`, `{"variant":"original","max_tokens":8192}`, 16384, 240 * time.Second},
 		{NewCustomPromptDetector(), `{"prompt":"test","match_mode":"contains","expected":"21"}`,
-			`{"prompt":"test","match_mode":"contains","expected":"21","max_tokens":8192}`, 1024, 90 * time.Second},
+			`{"prompt":"test","match_mode":"contains","expected":"21","max_tokens":8192}`, 4096, 90 * time.Second},
 	} {
 		t.Run(entry.detector.Key(), func(t *testing.T) {
 			stub := &stubLLMClient{resp: &llmclient.Response{Content: "21", Complete: true}}
