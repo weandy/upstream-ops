@@ -1308,6 +1308,22 @@ export interface DetectorRunResult {
   liveness_sample?: ProbeLivenessSample
 }
 
+export interface ManualRunJob {
+  job_id: string
+  target_id: number
+  detector_key?: string
+  status: "running" | "done" | "failed"
+  total: number
+  completed: number
+  current_detector?: string
+  result?: DetectorRunResult
+  results?: Record<string, DetectorRunResult>
+  error?: string
+  started_at: string
+  finished_at?: string
+  elapsed_ms: number
+}
+
 export interface EmbedSite {
   id: number
   slug: string

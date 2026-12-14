@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/intelligence"
@@ -279,5 +280,208 @@ func TestIntelligencePluginWorkflowAndArtifactSandboxAPI(t *testing.T) {
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intelligence/compare?ids=abc", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid compare ids, got %d", rec.Code)
+	}
+}
+
+type gatedIntelLLM struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedIntelLLM) Complete(ctx context.Context, _ llmclient.Request) (*llmclient.Response, error) {
+	select {
+	case g.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-g.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return &llmclient.Response{
+		Content:      "21",
+		Complete:     true,
+		HTTPStatus:   200,
+		FirstTokenMS: 80,
+		LatencyMS:    150,
+		OutputTokens: 12,
+		ErrorClass:   llmclient.ErrorClassOK,
+	}, nil
+}
+
+func (g *gatedIntelLLM) ListModels(_ context.Context, _ llmclient.Endpoint) ([]string, error) {
+	return []string{"gpt-6.2-sol"}, nil
+}
+
+func TestIntelligenceManualRunAsyncJobAndDetachedContext(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, err := storage.Open(storage.DBConfig{
+		Driver: storage.DBDriverSQLite,
+		Path:   filepath.Join(t.TempDir(), "api_intel_async.db"),
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if err := storage.AutoMigrate(db); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	defer sqlDB.Close()
+	cipher, err := crypto.NewCipher("intel-async-job-secret-32-bytes!")
+	if err != nil {
+		t.Fatalf("new cipher: %v", err)
+	}
+	gated := &gatedIntelLLM{
+		started: make(chan struct{}, 4),
+		release: make(chan struct{}),
+	}
+	intelSvc := intelligence.NewService(db, cipher, nil, gated, nil)
+	defer intelSvc.Stop()
+
+	r := gin.New()
+	Register(r, &Deps{
+		DB:           db,
+		Cipher:       cipher,
+		Intelligence: intelSvc,
+	})
+
+	target, err := intelSvc.CreateTarget(intelligence.TargetInput{
+		Name:       "async-target",
+		SourceKind: storage.ProbeSourceDirect,
+		BaseURL:    "https://async.example.com",
+		APIKey:     "sk-async-1234",
+		Protocol:   storage.ProbeProtocolOpenAIChat,
+		Enabled:    true,
+	})
+	if err != nil {
+		t.Fatalf("create target: %v", err)
+	}
+	if _, err := intelSvc.SaveTargetDetectors(target.ID, []intelligence.DetectorConfigInput{
+		{DetectorKey: intelligence.DetectorKeyCandy, Enabled: true, ModelName: "gpt-6.2-sol", IntervalSeconds: 3600},
+	}); err != nil {
+		t.Fatalf("save detectors: %v", err)
+	}
+
+	// 1. 异步单插件触发应立刻返回 202 Accepted（不阻塞等待上游）。
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intelligence/targets/%d/run", target.ID),
+		bytes.NewBufferString(`{"detector_key":"candy","async":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted for async run, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var startResp struct {
+		Data intelligence.ManualRunJob `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &startResp); err != nil || startResp.Data.JobID == "" {
+		t.Fatalf("decode async start resp: err=%v body=%s", err, rec.Body.String())
+	}
+	jobID := startResp.Data.JobID
+
+	// 等待后台探测真正进入上游调用。
+	select {
+	case <-gated.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("async manual run did not invoke upstream")
+	}
+
+	// 运行中查询任务应返回 running。
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intelligence/jobs/"+jobID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET running job status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var pollResp struct {
+		Data intelligence.ManualRunJob `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &pollResp); err != nil || pollResp.Data.Status != intelligence.ManualJobStatusRunning {
+		t.Fatalf("expected running status, got %+v err=%v", pollResp.Data, err)
+	}
+
+	// 放行上游，轮询应拿到 done + 完整结果。
+	close(gated.release)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rec = httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intelligence/jobs/"+jobID, nil))
+		if err := json.Unmarshal(rec.Body.Bytes(), &pollResp); err == nil && pollResp.Data.Status == intelligence.ManualJobStatusDone {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pollResp.Data.Status != intelligence.ManualJobStatusDone || pollResp.Data.Result == nil || pollResp.Data.Result.Status != storage.IntelligenceStatusNormal {
+		t.Fatalf("expected completed normal result, got %+v", pollResp.Data)
+	}
+
+	// 2. 不存在的 job_id 应返回 404。
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intelligence/jobs/nonexistent-job", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown job_id, got %d", rec.Code)
+	}
+
+	// 3. 同步路径即使前端/代理中途取消 HTTP 请求上下文，后端探测也不应被 context canceled 掐死。
+	gated.release = make(chan struct{})
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	syncDone := make(chan int, 1)
+	go func() {
+		recSync := httptest.NewRecorder()
+		syncReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intelligence/targets/%d/run", target.ID),
+			bytes.NewBufferString(`{"detector_key":"candy"}`)).WithContext(reqCtx)
+		syncReq.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(recSync, syncReq)
+		syncDone <- recSync.Code
+	}()
+	select {
+	case <-gated.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sync manual run did not invoke upstream")
+	}
+	cancelReq()
+	time.Sleep(40 * time.Millisecond)
+	close(gated.release)
+	select {
+	case code := <-syncDone:
+		if code != http.StatusOK {
+			t.Fatalf("expected detached sync run to complete cleanly (200), got %d", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sync manual run did not finish")
+	}
+	runs, err := intelSvc.ListTargetRuns(target.ID, intelligence.DetectorKeyCandy, 10)
+	if err != nil || len(runs) != 2 || runs[0].Status != storage.IntelligenceStatusNormal {
+		t.Fatalf("expected both async and detached-sync runs persisted as normal, got %+v err=%v", runs, err)
+	}
+
+	// 4. 异步运行目标下全部已启用插件（detector_key 为空）应返回 202 并返回完整 results 映射。
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intelligence/targets/%d/run", target.ID),
+		bytes.NewBufferString(`{"async":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for async run-all, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var allStart struct {
+		Data intelligence.ManualRunJob `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &allStart); err != nil || allStart.Data.JobID == "" {
+		t.Fatalf("decode async run-all start: err=%v body=%s", err, rec.Body.String())
+	}
+	var allPoll struct {
+		Data intelligence.ManualRunJob `json:"data"`
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rec = httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intelligence/jobs/"+allStart.Data.JobID, nil))
+		if err := json.Unmarshal(rec.Body.Bytes(), &allPoll); err == nil && allPoll.Data.Status == intelligence.ManualJobStatusDone {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if allPoll.Data.Status != intelligence.ManualJobStatusDone || allPoll.Data.Completed != 1 || allPoll.Data.Results[intelligence.DetectorKeyCandy] == nil {
+		t.Fatalf("expected async run-all completed with candy result, got %+v", allPoll.Data)
 	}
 }

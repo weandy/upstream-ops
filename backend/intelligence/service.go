@@ -95,6 +95,8 @@ type Service struct {
 	siteLivenessLocks   sync.Map
 	siteHeavyLastFinish sync.Map
 	heavySiteCooldown   time.Duration
+	manualJobsMu        sync.Mutex
+	manualJobs          map[string]*ManualRunJob
 	inflight            inflightGroup
 	resultHook          ResultHook
 	onPublicDataChanged func()

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 import {
   Activity,
@@ -25,6 +25,10 @@ import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { useConfirm } from "@/components/ui/confirm-dialog"
 import { apiFetch } from "@/lib/api"
+import {
+  formatRunElapsed,
+  runIntelligenceManualJob,
+} from "@/lib/intelligence-run"
 import { formatDurationMS, relativeTime } from "@/lib/format"
 import {
   useChannels,
@@ -32,7 +36,7 @@ import {
   useIntelligenceOverviews,
 } from "@/lib/queries"
 import type {
-  DetectorRunResult,
+  ManualRunJob,
   ProbeDetectorConfig,
   ProbeFamily,
   ProbeTarget,
@@ -76,13 +80,24 @@ export default function IntelligencePage() {
     target: ProbeTarget | null
     tab: string
   }>({ target: null, tab: "liveness" })
-  const [runningTargetIDs, setRunningTargetIDs] = useState<Set<number>>(
-    () => new Set(),
-  )
+  const [runningJobs, setRunningJobs] = useState<
+    Record<number, ManualRunJob | null>
+  >({})
+  const pollControllersRef = useRef<Map<number, AbortController>>(new Map())
   const [togglingTargetIDs, setTogglingTargetIDs] = useState<Set<number>>(
     () => new Set(),
   )
   const [nowMs, setNowMs] = useState<number>(() => Date.now())
+
+  useEffect(() => {
+    const controllers = pollControllersRef.current
+    return () => {
+      for (const ctrl of controllers.values()) {
+        ctrl.abort()
+      }
+      controllers.clear()
+    }
+  }, [])
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -213,17 +228,20 @@ export default function IntelligencePage() {
   }
 
   async function handleRunAllEnabled(target: ProbeTarget) {
-    setRunningTargetIDs((prev) => {
-      const next = new Set(prev)
-      next.add(target.id)
-      return next
-    })
+    const controller = new AbortController()
+    pollControllersRef.current.get(target.id)?.abort()
+    pollControllersRef.current.set(target.id, controller)
+    setRunningJobs((prev) => ({ ...prev, [target.id]: null }))
     try {
-      const results = await apiFetch<Record<string, DetectorRunResult>>(
-        `/intelligence/targets/${target.id}/run`,
-        { method: "POST", body: JSON.stringify({}) },
-      )
-      const keys = Object.keys(results ?? {})
+      const job = await runIntelligenceManualJob({
+        targetId: target.id,
+        signal: controller.signal,
+        onProgress: (nextJob) => {
+          setRunningJobs((prev) => ({ ...prev, [target.id]: nextJob }))
+        },
+      })
+      const results = job.results ?? {}
+      const keys = Object.keys(results)
       if (keys.length === 0) {
         toast.info(`${target.name} 尚未启用任何检测插件，请先点击「插件配置」`)
       } else {
@@ -249,11 +267,18 @@ export default function IntelligencePage() {
       }
       overviewsQuery.refetch()
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return
+      }
       toast.error(err instanceof Error ? err.message : "触发检测失败")
     } finally {
-      setRunningTargetIDs((prev) => {
-        const next = new Set(prev)
-        next.delete(target.id)
+      if (pollControllersRef.current.get(target.id) === controller) {
+        pollControllersRef.current.delete(target.id)
+      }
+      setRunningJobs((prev) => {
+        if (!(target.id in prev)) return prev
+        const next = { ...prev }
+        delete next[target.id]
         return next
       })
     }
@@ -689,7 +714,7 @@ export default function IntelligencePage() {
                         size="sm"
                         variant="outline"
                         className="h-8 gap-1 text-xs"
-                        disabled={runningTargetIDs.has(target.id)}
+                        disabled={target.id in runningJobs}
                         title={
                           !target.enabled
                             ? "目标已停用自动调度，仍可手动单次探测"
@@ -697,12 +722,20 @@ export default function IntelligencePage() {
                         }
                         onClick={() => handleRunAllEnabled(target)}
                       >
-                        {runningTargetIDs.has(target.id) ? (
+                        {target.id in runningJobs ? (
                           <Loader2 className="size-3.5 animate-spin" />
                         ) : (
                           <Play className="size-3.5" />
                         )}
-                        立即测
+                        {target.id in runningJobs
+                          ? (() => {
+                              const job = runningJobs[target.id]
+                              if (job && job.total > 0) {
+                                return `探测中 ${job.completed}/${job.total} · ${formatRunElapsed(job.elapsed_ms)}`
+                              }
+                              return "探测中..."
+                            })()
+                          : "立即测"}
                       </Button>
                       <Button
                         size="sm"

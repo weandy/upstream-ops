@@ -25,6 +25,10 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { apiFetch } from "@/lib/api"
 import {
+  formatRunElapsed,
+  runIntelligenceManualJob,
+} from "@/lib/intelligence-run"
+import {
   dateTime,
   formatDurationMS,
   formatTokens,
@@ -32,7 +36,7 @@ import {
   money,
 } from "@/lib/format"
 import type {
-  DetectorRunResult,
+  ManualRunJob,
   ProbeIntelligenceRun,
   ProbeProtocol,
   ProbeTarget,
@@ -120,8 +124,17 @@ export function HistoryDrawer({
   const [runs, setRuns] = useState<ProbeIntelligenceRun[]>([])
   const [runsFor, setRunsFor] = useState("")
   const [runningKey, setRunningKey] = useState<string | null>(null)
+  const [runningJob, setRunningJob] = useState<ManualRunJob | null>(null)
   const [trendRefreshKey, setTrendRefreshKey] = useState(0)
   const requestSeq = useRef(0)
+  const runPollCtrlRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    return () => {
+      runPollCtrlRef.current?.abort()
+      runPollCtrlRef.current = null
+    }
+  }, [])
 
   useEffect(() => {
     if (open) setTab(initialTab || "liveness")
@@ -182,17 +195,23 @@ export function HistoryDrawer({
 
   async function handleRunDetector(detectorKey: string) {
     if (!target) return
+    runPollCtrlRef.current?.abort()
+    const controller = new AbortController()
+    runPollCtrlRef.current = controller
     setRunningKey(detectorKey)
+    setRunningJob(null)
     const label = DETECTOR_NAMES[detectorKey] ?? detectorKey
     try {
-      const res = await apiFetch<DetectorRunResult>(
-        `/intelligence/targets/${target.id}/run`,
-        {
-          method: "POST",
-          body: JSON.stringify({ detector_key: detectorKey }),
-        },
-      )
-      if (res.status === "normal") {
+      const job = await runIntelligenceManualJob({
+        targetId: target.id,
+        detectorKey,
+        signal: controller.signal,
+        onProgress: (nextJob) => setRunningJob(nextJob),
+      })
+      const res = job.result
+      if (!res) {
+        toast.error(`${label} 检测失败：未返回检测结果`)
+      } else if (res.status === "normal") {
         toast.success(`${label} 检测通过：${res.summary}`)
       } else if (res.status === "suspected") {
         toast.warning(`${label}：${res.summary}`)
@@ -207,9 +226,16 @@ export function HistoryDrawer({
       setTrendRefreshKey((k) => k + 1)
       onChanged()
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return
+      }
       toast.error(err instanceof Error ? err.message : "执行检测失败")
     } finally {
+      if (runPollCtrlRef.current === controller) {
+        runPollCtrlRef.current = null
+      }
       setRunningKey(null)
+      setRunningJob(null)
     }
   }
 
@@ -340,7 +366,11 @@ export function HistoryDrawer({
                 ) : (
                   <Play className="size-3.5" />
                 )}
-                {runningKey === tab ? "探测中..." : "立即测本项"}
+                {runningKey === tab
+                  ? runningJob && runningJob.elapsed_ms >= 1000
+                    ? `探测中 ${formatRunElapsed(runningJob.elapsed_ms)}`
+                    : "探测中..."
+                  : "立即测本项"}
               </Button>
             </div>
 

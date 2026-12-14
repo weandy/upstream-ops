@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -258,14 +259,36 @@ func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 			ModelName       string `json:"model_name"`
 			ReasoningEffort string `json:"reasoning_effort"`
 			ParamsJSON      string `json:"params_json"`
+			Async           bool   `json:"async"`
 		}
 		if err := c.ShouldBindJSON(&body); err != nil && !errors.Is(err, io.EOF) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body: " + err.Error()})
 			return
 		}
 		key := strings.TrimSpace(body.DetectorKey)
+		asyncQuery := strings.ToLower(strings.TrimSpace(c.Query("async")))
+		isAsync := body.Async || asyncQuery == "1" || asyncQuery == "true"
+		opts := intelligence.RunOptions{
+			Manual:            true,
+			ModelOverride:     body.ModelName,
+			ReasoningOverride: body.ReasoningEffort,
+			ParamsOverride:    body.ParamsJSON,
+		}
+
+		if isAsync {
+			job, err := d.Intelligence.StartManualRunJob(id, key, opts)
+			if err != nil {
+				failLookupOrBadRequest(c, err)
+				return
+			}
+			c.JSON(http.StatusAccepted, gin.H{"data": job})
+			return
+		}
+
+		// 同步兼容路径：使用 WithoutCancel 防止前端或 CDN 超时断连中途掐死正在生成的上游探测。
+		runCtx := context.WithoutCancel(c.Request.Context())
 		if key == "" {
-			results, err := d.Intelligence.RunEnabledDetectors(c.Request.Context(), id)
+			results, err := d.Intelligence.RunEnabledDetectors(runCtx, id)
 			if err != nil {
 				failLookupOrBadRequest(c, err)
 				return
@@ -273,17 +296,26 @@ func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 			c.JSON(http.StatusOK, gin.H{"data": results})
 			return
 		}
-		res, err := d.Intelligence.ExecuteDetector(c.Request.Context(), id, key, intelligence.RunOptions{
-			Manual:            true,
-			ModelOverride:     body.ModelName,
-			ReasoningOverride: body.ReasoningEffort,
-			ParamsOverride:    body.ParamsJSON,
-		})
+		res, err := d.Intelligence.ExecuteDetector(runCtx, id, key, opts)
 		if err != nil {
 			failLookupOrBadRequest(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"data": res})
+	})
+
+	ig.GET("/jobs/:job_id", func(c *gin.Context) {
+		jobID := strings.TrimSpace(c.Param("job_id"))
+		if jobID == "" {
+			fail(c, http.StatusBadRequest, errors.New("job_id is required"))
+			return
+		}
+		job, ok := d.Intelligence.GetManualRunJob(jobID)
+		if !ok {
+			fail(c, http.StatusNotFound, errors.New("job not found"))
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": job})
 	})
 
 	ig.GET("/targets/:id/runs", func(c *gin.Context) {
