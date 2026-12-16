@@ -20,7 +20,7 @@ Intelligence probes for the same upstream, key, model, parameters, and effective
 
 The `liveness` plugin sends a short sentence every 60 seconds by default with a 30-second timeout and a 64-token output budget. It records success, time to first token, and TPS. The availability strip always has 60 cells, and each cell spans one configured liveness interval (e.g. 60 minutes at a 1-minute interval, or 300 minutes at a 5-minute interval). A cell is colored only when it has a sample. If the current cell has no sample yet, the right edge aligns to the previous cell instead of showing a fake gray cell. Both the admin page and the public page use equal-height capsules.
 
-In the target's plugin settings at `/intelligence`, each of the five plugins accepts an output budget of 1–32,768 tokens and a request timeout of 5–600 seconds. Leave either field blank or enter `0` to use its default. These settings apply to scheduled and manual runs. Responses models can count reasoning tokens toward the output budget. Each of the three `lmfpd` rounds gets its own budget and timeout.
+In the target's plugin settings at `/intelligence`, each of the five plugins accepts an output budget of 1–65,536 tokens and a request timeout of 5–600 seconds. Leave either field blank or enter `0` to use its default. These settings apply to scheduled and manual runs. The provider can count reasoning tokens toward the output budget and enforce a lower limit. Each of the three `lmfpd` rounds gets its own budget and timeout.
 
 ### Intelligence plugins
 

@@ -670,8 +670,8 @@ data: {"type":"message_stop"}
 				var payload map[string]json.RawMessage
 				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 					t.Errorf("decode request: %v", err)
-				} else if got := string(payload[tc.field]); got != "32768" {
-					t.Errorf("%s=%s, want 32768", tc.field, got)
+				} else if got := string(payload[tc.field]); got != "65536" {
+					t.Errorf("%s=%s, want 65536", tc.field, got)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = fmt.Fprint(w, tc.stream)
@@ -679,7 +679,7 @@ data: {"type":"message_stop"}
 			defer srv.Close()
 
 			resp, err := New().Complete(context.Background(), Request{
-				BaseURL: srv.URL, Model: "model", Protocol: tc.protocol, Prompt: "test", MaxTokens: 32768,
+				BaseURL: srv.URL, Model: "model", Protocol: tc.protocol, Prompt: "test", MaxTokens: 65536,
 			})
 			if err != nil || resp == nil || resp.Complete != tc.complete {
 				t.Fatalf("complete=%t, resp=%+v err=%v", tc.complete, resp, err)

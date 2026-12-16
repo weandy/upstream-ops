@@ -177,7 +177,7 @@ func TestIntelligencePluginWorkflowAndArtifactSandboxAPI(t *testing.T) {
 	}
 
 	// 3. 保存插件开关矩阵（勾选 candy 和 pelican）
-	cfgBody := `{"items":[{"detector_key":"candy","enabled":true,"model_name":"gpt-6.2-sol","interval_seconds":3600,"embed_visible":true},{"detector_key":"pelican","enabled":true,"model_name":"gpt-6.2-sol","interval_seconds":3600,"params_json":"{\"variant\":\"original\"}","embed_visible":true}]}`
+	cfgBody := `{"items":[{"detector_key":"candy","enabled":true,"model_name":"gpt-6.2-sol","interval_seconds":3600,"embed_visible":true},{"detector_key":"pelican","enabled":true,"model_name":"gpt-6.2-sol","interval_seconds":3600,"params_json":"{\"variant\":\"original\",\"max_tokens\":65536}","embed_visible":true}]}`
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPut, "/api/intelligence/targets/1/detectors", bytes.NewBufferString(cfgBody))
 	req.Header.Set("Content-Type", "application/json")
@@ -192,7 +192,7 @@ func TestIntelligencePluginWorkflowAndArtifactSandboxAPI(t *testing.T) {
 		{"oversized timeout", `"timeout_seconds":601`, "timeout_seconds"},
 		{"string budget", `"params_json":"{\"max_tokens\":\"2048\"}"`, "max_tokens"},
 		{"fractional budget", `"params_json":"{\"max_tokens\":1.5}"`, "max_tokens"},
-		{"oversized budget", `"params_json":"{\"max_tokens\":32769}"`, "max_tokens"},
+		{"oversized budget", `"params_json":"{\"max_tokens\":65537}"`, "max_tokens"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := fmt.Sprintf(`{"items":[{"detector_key":"candy","enabled":true,"model_name":"changed","timeout_seconds":250},{"detector_key":"pelican",%s}]}`, tc.params)

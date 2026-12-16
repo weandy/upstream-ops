@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	maxDetectorOutputTokens = 32768
+	maxDetectorOutputTokens = 65536
 	minDetectorTimeoutSec   = 5
 	maxDetectorTimeoutSec   = 600
 	maxDurationSeconds      = int64(1<<63-1) / int64(time.Second)

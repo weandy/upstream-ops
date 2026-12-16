@@ -1212,7 +1212,7 @@ function DynamicParamControl({
             ? ` ${field.description}`
             : null}
           {field.key === "max_tokens" && supportsReasoning
-            ? " Responses 的思考 Token 可能计入此预算。"
+            ? " 上游可能将思考 Token 计入输出总预算。"
             : null}
         </p>
       ) : null}

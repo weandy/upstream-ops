@@ -801,12 +801,12 @@ func TestSaveAndRunBuiltInDetectorLimits(t *testing.T) {
 		defaultParams, overrideParams string
 		tokens, timeout, calls        int
 	}{
-		{DetectorKeyLiveness, "", `{"max_tokens":30000}`, 1024, 30, 1},
-		{DetectorKeyCandy, "", `{"max_tokens":30000}`, 6144, 120, 1},
-		{DetectorKeyLMFPD, "", `{"max_tokens":30000,"concurrency":2}`, 4096, 120, 3},
-		{DetectorKeyPelican, "", `{"max_tokens":30000}`, 12288, 300, 1},
+		{DetectorKeyLiveness, "", `{"max_tokens":65536}`, 1024, 30, 1},
+		{DetectorKeyCandy, "", `{"max_tokens":65536}`, 6144, 120, 1},
+		{DetectorKeyLMFPD, "", `{"max_tokens":65536,"concurrency":2}`, 4096, 120, 3},
+		{DetectorKeyPelican, "", `{"max_tokens":65536}`, 12288, 300, 1},
 		{DetectorKeyCustomPrompt, `{"prompt":"test","match_mode":"contains","expected":"21"}`,
-			`{"prompt":"test","match_mode":"contains","expected":"21","max_tokens":30000}`, 4096, 90, 1},
+			`{"prompt":"test","match_mode":"contains","expected":"21","max_tokens":65536}`, 4096, 90, 1},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			in := DetectorConfigInput{DetectorKey: tc.key, Enabled: true, ModelName: "example-model"}
@@ -815,7 +815,7 @@ func TestSaveAndRunBuiltInDetectorLimits(t *testing.T) {
 				in.ParamsJSON = tc.defaultParams
 				if overridden {
 					in.ParamsJSON, in.TimeoutSeconds = tc.overrideParams, 600
-					wantTokens, wantTimeout = 30000, 600
+					wantTokens, wantTimeout = 65536, 600
 				}
 				if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{in}); err != nil {
 					t.Fatal(err)
@@ -868,7 +868,7 @@ func TestDetectorLimitBatchValidationAndLegacyCompatibility(t *testing.T) {
 		}
 	}
 	candy.TimeoutSeconds = 600
-	disabled := DetectorConfigInput{DetectorKey: DetectorKeyCustomPrompt, ParamsJSON: `{"max_tokens":32769}`}
+	disabled := DetectorConfigInput{DetectorKey: DetectorKeyCustomPrompt, ParamsJSON: `{"max_tokens":65537}`}
 	if err := save(candy, disabled); err == nil || !strings.Contains(err.Error(), "max_tokens") {
 		t.Fatalf("disabled invalid max_tokens: %v", err)
 	}
@@ -908,7 +908,7 @@ func TestDetectorLimitBatchValidationAndLegacyCompatibility(t *testing.T) {
 
 	custom := DetectorConfigInput{
 		DetectorKey: DetectorKeyCustomPrompt, Enabled: true, ModelName: "model", TimeoutSeconds: 601,
-		ParamsJSON: `{"prompt":"test","match_mode":"contains","expected":"21","max_tokens":40000}`,
+		ParamsJSON: `{"prompt":"test","match_mode":"contains","expected":"21","max_tokens":70000}`,
 	}
 	if err := svc.Configs.Upsert(&storage.ProbeDetectorConfig{
 		TargetID: target.ID, DetectorKey: custom.DetectorKey, Enabled: true, ModelName: "old-model",
@@ -923,7 +923,7 @@ func TestDetectorLimitBatchValidationAndLegacyCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	latest := stub.reqs[len(stub.reqs)-1]
-	if latest.MaxTokens != 40000 || latest.Timeout != 601*time.Second || latest.Model != "model" {
+	if latest.MaxTokens != 70000 || latest.Timeout != 601*time.Second || latest.Model != "model" {
 		t.Fatalf("legacy limits lost: tokens=%d timeout=%v model=%q", latest.MaxTokens, latest.Timeout, latest.Model)
 	}
 	if _, err := svc.ExecuteDetector(context.Background(), target.ID, custom.DetectorKey, RunOptions{
@@ -932,7 +932,7 @@ func TestDetectorLimitBatchValidationAndLegacyCompatibility(t *testing.T) {
 		t.Fatalf("expected a strict manual override, got %v", err)
 	}
 	changed := custom
-	changed.ParamsJSON = strings.Replace(custom.ParamsJSON, "40000", "40001", 1)
+	changed.ParamsJSON = strings.Replace(custom.ParamsJSON, "70000", "70001", 1)
 	if err := save(changed); err == nil || !strings.Contains(err.Error(), "max_tokens") {
 		t.Fatalf("changed out-of-range budget was allowed: %v", err)
 	}
@@ -956,12 +956,12 @@ func TestDetectorLimitBatchValidationAndLegacyCompatibility(t *testing.T) {
 	} {
 		if err := svc.Configs.Upsert(&storage.ProbeDetectorConfig{
 			TargetID: target.ID, DetectorKey: custom.DetectorKey, Enabled: true, ModelName: "model",
-			TimeoutSeconds: legacy.timeout, ParamsJSON: strings.Replace(custom.ParamsJSON, "40000", "-2", 1),
+			TimeoutSeconds: legacy.timeout, ParamsJSON: strings.Replace(custom.ParamsJSON, "70000", "-2", 1),
 		}); err != nil {
 			t.Fatal(err)
 		}
 		custom.TimeoutSeconds = legacy.timeout
-		custom.ParamsJSON = strings.Replace(custom.ParamsJSON, "40000", "-2", 1)
+		custom.ParamsJSON = strings.Replace(custom.ParamsJSON, "70000", "-2", 1)
 		if err := save(custom); err != nil {
 			t.Fatalf("legacy default override could not be retained: %v", err)
 		}

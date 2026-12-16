@@ -31,29 +31,31 @@ func TestFormatProbeFailure_TruncatedMaxTokens(t *testing.T) {
 	if summary != "输出达上限被截断" {
 		t.Fatalf("summary = %q, want %q", summary, "输出达上限被截断")
 	}
-	for _, want := range []string{"12288 / 上限 12288 tokens", "102.2s", "max", "降低思考档位"} {
+	for _, want := range []string{"总输出 12288 / 请求上限 12288 tokens", "102.2s", "max", "降低思考档位"} {
 		if !strings.Contains(detail, want) {
 			t.Fatalf("detail = %q, want substring %q", detail, want)
 		}
 	}
 
-	// Anthropic max_tokens 且返回了单独的思考 token 计数。
-	respAnthropic := &llmclient.Response{
+	// 上游返回总输出和其中的思考 token 计数。
+	respWithReasoning := &llmclient.Response{
 		Complete:        false,
 		FinishReason:    "max_tokens",
 		HTTPStatus:      200,
-		LatencyMS:       64500,
-		OutputTokens:    8192,
-		ReasoningTokens: 7800,
+		LatencyMS:       411900,
+		OutputTokens:    32768,
+		ReasoningTokens: 28894,
 		ErrorClass:      llmclient.ErrorClassTruncated,
 		ErrorMessage:    "response truncated: max_tokens",
 	}
-	summary2, detail2 := formatProbeFailure(respAnthropic, nil, llmclient.Request{MaxTokens: 8192})
+	summary2, detail2 := formatProbeFailure(respWithReasoning, nil, llmclient.Request{MaxTokens: 65536})
 	if summary2 != "输出达上限被截断" {
-		t.Fatalf("anthropic summary = %q", summary2)
+		t.Fatalf("summary with reasoning = %q", summary2)
 	}
-	if !strings.Contains(detail2, "含思考 7800 tokens") {
-		t.Fatalf("anthropic detail = %q, want reasoning token count", detail2)
+	for _, want := range []string{"总输出 32768 / 请求上限 65536 tokens", "思考 28894 tokens", "非思考 3874 tokens", "411.9s"} {
+		if !strings.Contains(detail2, want) {
+			t.Fatalf("detail = %q, want substring %q", detail2, want)
+		}
 	}
 }
 

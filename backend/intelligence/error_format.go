@@ -54,14 +54,17 @@ func formatProbeFailure(resp *llmclient.Response, execErr error, req llmclient.R
 		var parts []string
 		switch {
 		case outputTokens > 0 && req.MaxTokens > 0:
-			parts = append(parts, fmt.Sprintf("已输出 %d / 上限 %d tokens", outputTokens, req.MaxTokens))
+			parts = append(parts, fmt.Sprintf("总输出 %d / 请求上限 %d tokens", outputTokens, req.MaxTokens))
 		case req.MaxTokens > 0:
-			parts = append(parts, fmt.Sprintf("已达输出上限 %d tokens", req.MaxTokens))
+			parts = append(parts, fmt.Sprintf("请求上限 %d tokens", req.MaxTokens))
 		case outputTokens > 0:
-			parts = append(parts, fmt.Sprintf("已输出 %d tokens", outputTokens))
+			parts = append(parts, fmt.Sprintf("总输出 %d tokens", outputTokens))
 		}
 		if reasoningTokens > 0 {
-			parts = append(parts, fmt.Sprintf("含思考 %d tokens", reasoningTokens))
+			parts = append(parts, fmt.Sprintf("思考 %d tokens", reasoningTokens))
+			if outputTokens >= reasoningTokens {
+				parts = append(parts, fmt.Sprintf("非思考 %d tokens", outputTokens-reasoningTokens))
+			}
 		} else if hasReasoning {
 			parts = append(parts, "含思考链")
 		}
@@ -72,7 +75,7 @@ func formatProbeFailure(resp *llmclient.Response, execErr error, req llmclient.R
 			parts = append(parts, "思考档位 "+effort)
 		}
 		base := strings.Join(parts, "，")
-		hint := "思考链可能占满预算，建议降低思考档位或调大输出上限"
+		hint := "可提高输出总预算，或降低思考档位以留出正文空间"
 		if base == "" {
 			return "输出达上限被截断", hint
 		}
