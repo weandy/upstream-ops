@@ -342,10 +342,10 @@ func TestBuildPelicanGalleryGroupsByDayAndSkipsReusedOrFailed(t *testing.T) {
 	_ = appendRun(nowLocal.Add(-30*time.Minute), storage.IntelligenceStatusError, nil)
 	_ = appendRun(nowLocal.Add(-10*time.Minute), storage.IntelligenceStatusNormal, &todayLate.ID)
 	yesterdayRun := appendRun(nowLocal.AddDate(0, 0, -1).Add(-2*time.Hour), storage.IntelligenceStatusNormal, nil)
-	olderDay := nowLocal.AddDate(0, 0, -3)
+	olderDay := nowLocal.AddDate(0, 0, -2).Add(time.Hour)
 	olderRun := appendRun(olderDay, storage.IntelligenceStatusNormal, nil)
 
-	view, err := svc.BuildPelicanGallery(site, "codex-gallery", 0)
+	view, err := svc.BuildPelicanGallery(site, "codex-gallery", 48)
 	if err != nil {
 		t.Fatalf("BuildPelicanGallery: %v", err)
 	}

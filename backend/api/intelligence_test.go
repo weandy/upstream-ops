@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/embed"
 	"github.com/bejix/upstream-ops/backend/intelligence"
 	"github.com/bejix/upstream-ops/backend/intelligence/llmclient"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -484,4 +485,201 @@ func TestIntelligenceManualRunAsyncJobAndDetachedContext(t *testing.T) {
 	if allPoll.Data.Status != intelligence.ManualJobStatusDone || allPoll.Data.Completed != 1 || allPoll.Data.Results[intelligence.DetectorKeyCandy] == nil {
 		t.Fatalf("expected async run-all completed with candy result, got %+v", allPoll.Data)
 	}
+}
+
+type recordingRetestProbe struct {
+	apiStubLLM
+	requests chan llmclient.Request
+}
+
+func (p recordingRetestProbe) Complete(ctx context.Context, req llmclient.Request) (*llmclient.Response, error) {
+	p.requests <- req
+	return p.apiStubLLM.Complete(ctx, req)
+}
+
+func TestIntelligenceRetestKeepsOriginalAndPublishesOriginalTime(t *testing.T) {
+	db, err := storage.Open(storage.DBConfig{Driver: storage.DBDriverSQLite, Path: filepath.Join(t.TempDir(), "retest.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	if err := storage.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := crypto.NewCipher("retest-test-secret-32-bytes!!!!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := recordingRetestProbe{requests: make(chan llmclient.Request, 2)}
+	intel := intelligence.NewService(db, cipher, nil, probe, nil)
+	defer intel.Stop()
+	public := embed.NewService(db, intel)
+	intel.SetOnPublicDataChanged(public.InvalidateSnapshots)
+
+	target, err := intel.CreateTarget(intelligence.TargetInput{
+		Name: "Retest", Slug: "retest-target", SourceKind: storage.ProbeSourceDirect,
+		BaseURL: "https://retest.example.com", APIKey: "test-key", Protocol: storage.ProbeProtocolOpenAIChat,
+		Enabled: true, EmbedVisible: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candy, pelican := intelligence.DetectorKeyCandy, intelligence.DetectorKeyPelican
+	if _, err := intel.SaveTargetDetectors(target.ID, []intelligence.DetectorConfigInput{
+		{DetectorKey: candy, Enabled: true, ModelName: "current-model", EmbedVisible: true},
+		{DetectorKey: pelican, Enabled: true, ModelName: "current-model", EmbedVisible: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := public.CreateSite(embed.SiteInput{Slug: "retests", Title: "Retests", Enabled: true, ShowIdentityColumn: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	seedRun := func(key, status, summary string, ts time.Time) *storage.ProbeIntelligenceRun {
+		t.Helper()
+		run := &storage.ProbeIntelligenceRun{
+			TargetID: target.ID, DetectorKey: key, ModelName: "recorded-model", ReasoningEffort: "high",
+			Status: status, Summary: summary, ObservedAt: ts,
+		}
+		if err := intel.Runs.Append(run); err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	failedCandy := seedRun(candy, storage.IntelligenceStatusAbnormal, "private original failure", now.Add(-time.Hour))
+	seedRun(candy, storage.IntelligenceStatusError, "private unresolved error", now.Add(-2*time.Hour))
+	seedRun(candy, storage.IntelligenceStatusNormal, "older public result", now.Add(-36*time.Hour))
+	seedRun(candy, storage.IntelligenceStatusNormal, "outside public window", now.Add(-49*time.Hour))
+	failedPelican := seedRun(pelican, storage.IntelligenceStatusError, "private gallery failure", now.Add(-time.Hour))
+
+	router := gin.New()
+	Register(router, &Deps{DB: db, Cipher: cipher, Intelligence: intel, Embed: public})
+
+	request := func(method, path string, code int) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+		if rec.Code != code {
+			t.Fatalf("%s %s returned %d, want %d", method, path, rec.Code, code)
+		}
+		return rec.Body.String()
+	}
+	candyPage := "/embed/candy?site=retests&target=retest-target"
+	artifactPath := "/embed/pelican/" + failedPelican.RunUUID + "?site=retests"
+	before := request(http.MethodGet, candyPage, http.StatusOK)
+	if strings.Contains(before, "private original failure") || strings.Contains(before, "private unresolved error") ||
+		strings.Count(before, "暂无结果") != 2 || strings.Contains(before, "older public result") {
+		t.Fatal("default public history must leave failed observations blank and use 24h")
+	}
+	request(http.MethodGet, artifactPath, http.StatusNotFound)
+
+	retest := func(original *storage.ProbeIntelligenceRun) storage.ProbeIntelligenceRun {
+		t.Helper()
+		configBefore, err := intel.Configs.Find(target.ID, original.DetectorKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := request(http.MethodPost, "/api/intelligence/runs/"+original.RunUUID+"/retest", http.StatusAccepted)
+		var jobResponse struct {
+			Data intelligence.ManualRunJob `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(body), &jobResponse); err != nil || jobResponse.Data.RetestOf != original.RunUUID {
+			t.Fatalf("invalid retest job: %+v %v", jobResponse.Data, err)
+		}
+		jobID := jobResponse.Data.JobID
+		deadline := time.Now().Add(5 * time.Second)
+		for jobResponse.Data.Status == intelligence.ManualJobStatusRunning && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+			body = request(http.MethodGet, "/api/intelligence/jobs/"+jobID, http.StatusOK)
+			if err := json.Unmarshal([]byte(body), &jobResponse); err != nil {
+				t.Fatal(err)
+			}
+		}
+		result := jobResponse.Data.Result
+		if jobResponse.Data.Status != intelligence.ManualJobStatusDone || result == nil || result.Status != storage.IntelligenceStatusNormal {
+			t.Fatalf("unexpected retest result: %+v", jobResponse.Data)
+		}
+		select {
+		case sent := <-probe.requests:
+			if sent.Model != original.ModelName || sent.ReasoningEffort != original.ReasoningEffort {
+				t.Fatalf("retest changed model or effort: %s %s", sent.Model, sent.ReasoningEffort)
+			}
+		default:
+			t.Fatal("retest did not send a fresh upstream request")
+		}
+		configAfter, err := intel.Configs.Find(target.ID, original.DetectorKey)
+		if err != nil || configBefore.NextRunAt == nil || configAfter.NextRunAt == nil ||
+			!configBefore.NextRunAt.Equal(*configAfter.NextRunAt) {
+			t.Fatalf("retest changed automatic scheduling: %v", err)
+		}
+
+		historyPath := fmt.Sprintf("/api/intelligence/targets/%d/runs?detector=%s", target.ID, original.DetectorKey)
+		var history struct {
+			Data []intelligence.TargetRunHistory `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(request(http.MethodGet, historyPath, http.StatusOK)), &history); err != nil {
+			t.Fatal(err)
+		}
+		if len(history.Data) == 0 {
+			t.Fatal("empty admin history")
+		}
+		row := history.Data[0]
+		if row.RunUUID != original.RunUUID || row.Status != original.Status || row.Summary != original.Summary ||
+			!row.ObservedAt.Equal(original.ObservedAt) || len(row.Retests) != 1 {
+			t.Fatalf("original row and retest were not retained: %+v", row)
+		}
+		attempt := row.Retests[0]
+		if attempt.Status != storage.IntelligenceStatusNormal || !attempt.ObservedAt.After(original.ObservedAt) {
+			t.Fatalf("invalid stored retest: %+v", attempt)
+		}
+		return attempt
+	}
+	candyRetest := retest(failedCandy)
+	if err := intel.Runs.AppendRetest(failedCandy.RunUUID, &storage.ProbeIntelligenceRun{
+		TargetID: target.ID, ModelName: failedCandy.ModelName, Status: storage.IntelligenceStatusError,
+		Summary: "private later retest failure", ObservedAt: candyRetest.ObservedAt.Add(time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	after := request(http.MethodGet, candyPage, http.StatusOK)
+	if strings.Contains(after, "private ") || strings.Contains(after, "older public result") ||
+		strings.Count(after, "暂无结果") != 1 || strings.Count(after, `class="run-item"`) != 1 ||
+		!strings.Contains(after, `window=24h" aria-current="page"`) {
+		t.Fatal("24h public history should publish a single passing result and keep the unresolved slot blank")
+	}
+	wide := request(http.MethodGet, candyPage+"&window=48h", http.StatusOK)
+	if !strings.Contains(wide, "older public result") || strings.Contains(wide, "outside public window") ||
+		!strings.Contains(wide, `window=48h" aria-current="page"`) {
+		t.Fatal("the 48h page must use its own cache and show the selected window")
+	}
+
+	var status struct {
+		Data embed.SiteSnapshot `json:"data"`
+	}
+	body := request(http.MethodGet, "/api/public/status?site=retests", http.StatusOK)
+	if err := json.Unmarshal([]byte(body), &status); err != nil || len(status.Data.Targets) != 1 {
+		t.Fatalf("invalid status snapshot: %v", err)
+	}
+	summary := status.Data.Targets[0].Candy
+	if summary == nil || summary.LatestStatus != storage.IntelligenceStatusNormal ||
+		summary.LatestAt == nil || !summary.LatestAt.Equal(failedCandy.ObservedAt) || summary.Passed24h != 1 {
+		t.Fatalf("public summary did not use the original time: %+v", summary)
+	}
+
+	pelicanRetest := retest(failedPelican)
+	if doc := request(http.MethodGet, artifactPath, http.StatusOK); !strings.Contains(doc, "<svg") {
+		t.Fatal("original artwork URL did not publish the passing retest")
+	}
+	request(http.MethodGet, "/embed/pelican/"+pelicanRetest.RunUUID+"?site=retests", http.StatusNotFound)
+	gallery := request(http.MethodGet, "/embed/pelican?site=retests&target=retest-target", http.StatusOK)
+	if !strings.Contains(gallery, failedPelican.RunUUID) || strings.Contains(gallery, pelicanRetest.RunUUID) ||
+		strings.Count(gallery, `class="gallery-card"`) != 1 {
+		t.Fatal("gallery must use the original slot and only show one card")
+	}
+	request(http.MethodPost, "/api/intelligence/runs/"+candyRetest.RunUUID+"/retest", http.StatusBadRequest)
 }

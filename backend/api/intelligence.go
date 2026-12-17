@@ -336,6 +336,15 @@ func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": runs})
 	})
 
+	ig.POST("/runs/:run_uuid/retest", func(c *gin.Context) {
+		job, err := d.Intelligence.StartRetestJob(c.Param("run_uuid"))
+		if err != nil {
+			failLookupOrBadRequest(c, err)
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{"data": job})
+	})
+
 	ig.GET("/runs/:run_uuid/artifact", func(c *gin.Context) {
 		runUUID := strings.TrimSpace(c.Param("run_uuid"))
 		if runUUID == "" {

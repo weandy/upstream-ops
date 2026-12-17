@@ -99,8 +99,8 @@ type CandyHistoryView struct {
 	ModelName   string
 	GeneratedAt time.Time
 	PassedCount int
-	TotalCount  int
 	Runs        []CandyRunItem
+	WindowHours int
 }
 
 // CandyRunItem 单次 Candy 历史记录（仅脱敏展示项）。
@@ -114,7 +114,6 @@ type CandyRunItem struct {
 	LatencyMS       int64
 	FirstTokenMS    int64
 	OutputTokens    int
-	ErrorMessage    string
 	ObservedAt      time.Time
 }
 
@@ -143,7 +142,6 @@ type FingerprintRunItem struct {
 	Summary          string
 	LatencyMS        int64
 	OutputTokens     int
-	ErrorMessage     string
 	TopCandidates    []FingerprintCandidate
 	ObservedAt       time.Time
 }
@@ -157,6 +155,7 @@ type FingerprintHistoryView struct {
 	ModelName   string
 	GeneratedAt time.Time
 	Runs        []FingerprintRunItem
+	WindowHours int
 }
 
 // PelicanGalleryItem Pelican 画廊单张卡片。
@@ -190,6 +189,7 @@ type PelicanGalleryView struct {
 	GeneratedAt time.Time
 	Items       []PelicanGalleryItem
 	DayGroups   []PelicanDayGroup
+	WindowHours int
 }
 
 // BuildSiteSnapshot 为指定嵌入站点聚合只读公开快照（使用批量查询消除 N+1 读放大）。
@@ -264,6 +264,14 @@ func (s *Service) BuildSiteSnapshot(site *SiteDTO) (*SiteSnapshot, error) {
 		if err != nil {
 			return nil, err
 		}
+		var groups [][]storage.ProbeIntelligenceRun
+		for _, id := range targetIDs {
+			groups = append(groups, candy24hByTarget[id], latestCFByTarget[id][intelligence.DetectorKeyCandy],
+				latestCFByTarget[id][intelligence.DetectorKeyLMFPD], pelicansByTarget[id][intelligence.DetectorKeyPelican])
+		}
+		if err := s.projectPublicRuns(groups...); err != nil {
+			return nil, err
+		}
 	}
 
 	rows := make([]PublicTargetStatus, 0, len(targets))
@@ -300,28 +308,82 @@ func (s *Service) BuildSiteSnapshot(site *SiteDTO) (*SiteSnapshot, error) {
 	}, nil
 }
 
-// BuildCandyHistory 构建某公开目标的最近 Candy 钻取历史。
-func (s *Service) BuildCandyHistory(site *SiteDTO, targetSlug string, limit int) (*CandyHistoryView, error) {
-	if limit <= 0 {
-		limit = DefaultHistoryLimit
+func normalizeHistoryWindow(hours int) int {
+	if hours == 48 {
+		return 48
 	}
+	return 24
+}
+
+// projectPublicRuns keeps one slot per original observation. A passing retest
+// supplies its content, while the original UUID and timestamp identify the slot.
+func (s *Service) projectPublicRuns(groups ...[]storage.ProbeIntelligenceRun) error {
+	keys := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, runs := range groups {
+		for _, run := range runs {
+			if run.Status != storage.IntelligenceStatusNormal && !seen[run.RunUUID] {
+				keys = append(keys, run.RunUUID)
+				seen[run.RunUUID] = true
+			}
+		}
+	}
+	retests, err := s.Runs.ListRetests(keys, true)
+	if err != nil {
+		return err
+	}
+	for _, runs := range groups {
+		for i, original := range runs {
+			run := &runs[i]
+			if original.Status == storage.IntelligenceStatusNormal {
+				continue
+			}
+			*run = storage.ProbeIntelligenceRun{ObservedAt: original.ObservedAt}
+			for _, pass := range retests[original.RunUUID] {
+				if pass.TargetID != original.TargetID || pass.ModelName != original.ModelName {
+					continue
+				}
+				pass.RunUUID, pass.ObservedAt = original.RunUUID, original.ObservedAt
+				*run = pass
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) publicHistoryRuns(targetID uint, detectorKey string, now time.Time, windowHours int) ([]storage.ProbeIntelligenceRun, error) {
+	runs, err := s.Runs.ListByTargetAndDetectorSince(targetID, detectorKey, now.Add(-time.Duration(windowHours)*time.Hour))
+	if err != nil {
+		return nil, err
+	}
+	for len(runs) > 0 && runs[0].ObservedAt.After(now) {
+		runs = runs[1:]
+	}
+	if err := s.projectPublicRuns(runs); err != nil {
+		return nil, err
+	}
+	return runs, nil
+}
+
+// BuildCandyHistory 构建某公开目标的最近 Candy 钻取历史。
+func (s *Service) BuildCandyHistory(site *SiteDTO, targetSlug string, windowHours int) (*CandyHistoryView, error) {
+	windowHours = normalizeHistoryWindow(windowHours)
+	now := s.nowUTC()
 	target, cfg, err := s.resolveVisibleTargetDetector(site, targetSlug, intelligence.DetectorKeyCandy)
 	if err != nil {
 		return nil, err
 	}
-	runs, err := s.Runs.ListByTargetAndDetector(target.ID, intelligence.DetectorKeyCandy, limit)
+	runs, err := s.publicHistoryRuns(target.ID, intelligence.DetectorKeyCandy, now, windowHours)
 	if err != nil {
 		return nil, err
 	}
 
 	items := make([]CandyRunItem, 0, len(runs))
-	passed, total := 0, 0
+	passed := 0
 	for _, r := range runs {
-		if r.Status != storage.IntelligenceStatusError {
-			total++
-			if r.Status == storage.IntelligenceStatusNormal {
-				passed++
-			}
+		if r.Status == storage.IntelligenceStatusNormal {
+			passed++
 		}
 		var detail struct {
 			Answer string `json:"answer"`
@@ -339,7 +401,6 @@ func (s *Service) BuildCandyHistory(site *SiteDTO, targetSlug string, limit int)
 			LatencyMS:       r.LatencyMS,
 			FirstTokenMS:    r.FirstTokenMS,
 			OutputTokens:    r.OutputTokens,
-			ErrorMessage:    r.ErrorMessage,
 			ObservedAt:      r.ObservedAt.UTC(),
 		})
 	}
@@ -353,28 +414,27 @@ func (s *Service) BuildCandyHistory(site *SiteDTO, targetSlug string, limit int)
 	}
 
 	return &CandyHistoryView{
+		WindowHours: windowHours,
 		Site:        sitePublicMeta(site),
 		TargetName:  target.Name,
 		TargetSlug:  target.Slug,
 		Family:      target.Family,
 		ModelName:   modelName,
-		GeneratedAt: s.nowUTC(),
+		GeneratedAt: now,
 		PassedCount: passed,
-		TotalCount:  total,
 		Runs:        items,
 	}, nil
 }
 
 // BuildFingerprintHistory 构建某公开目标的最近 lmfpd 指纹排名历史。
-func (s *Service) BuildFingerprintHistory(site *SiteDTO, targetSlug string, limit int) (*FingerprintHistoryView, error) {
-	if limit <= 0 {
-		limit = DefaultHistoryLimit
-	}
+func (s *Service) BuildFingerprintHistory(site *SiteDTO, targetSlug string, windowHours int) (*FingerprintHistoryView, error) {
+	windowHours = normalizeHistoryWindow(windowHours)
+	now := s.nowUTC()
 	target, cfg, err := s.resolveVisibleTargetDetector(site, targetSlug, intelligence.DetectorKeyLMFPD)
 	if err != nil {
 		return nil, err
 	}
-	runs, err := s.Runs.ListByTargetAndDetector(target.ID, intelligence.DetectorKeyLMFPD, limit)
+	runs, err := s.publicHistoryRuns(target.ID, intelligence.DetectorKeyLMFPD, now, windowHours)
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +479,6 @@ func (s *Service) BuildFingerprintHistory(site *SiteDTO, targetSlug string, limi
 			Summary:          r.Summary,
 			LatencyMS:        r.LatencyMS,
 			OutputTokens:     r.OutputTokens,
-			ErrorMessage:     r.ErrorMessage,
 			TopCandidates:    detail.TopCandidates,
 			ObservedAt:       r.ObservedAt.UTC(),
 		})
@@ -434,36 +493,31 @@ func (s *Service) BuildFingerprintHistory(site *SiteDTO, targetSlug string, limi
 	}
 
 	return &FingerprintHistoryView{
+		WindowHours: windowHours,
 		Site:        sitePublicMeta(site),
 		TargetName:  target.Name,
 		TargetSlug:  target.Slug,
 		Family:      target.Family,
 		ModelName:   modelName,
-		GeneratedAt: s.nowUTC(),
+		GeneratedAt: now,
 		Runs:        items,
 	}, nil
 }
 
 // BuildPelicanGallery 构建某公开目标的最近 Pelican 沙箱画廊列表。
-func (s *Service) BuildPelicanGallery(site *SiteDTO, targetSlug string, limit int) (*PelicanGalleryView, error) {
-	if limit <= 0 {
-		limit = DefaultPelicanLimit
-	}
+func (s *Service) BuildPelicanGallery(site *SiteDTO, targetSlug string, windowHours int) (*PelicanGalleryView, error) {
+	windowHours = normalizeHistoryWindow(windowHours)
+	now := s.nowUTC()
 	target, cfg, err := s.resolveVisibleTargetDetector(site, targetSlug, intelligence.DetectorKeyPelican)
 	if err != nil {
 		return nil, err
 	}
-	// 多拉取一些记录以跳过失败运行，仅保留成功生成画面的 normal 记录。
-	fetchLimit := limit * 3
-	if fetchLimit < 36 {
-		fetchLimit = 36
-	}
-	runs, err := s.Runs.ListByTargetAndDetector(target.ID, intelligence.DetectorKeyPelican, fetchLimit)
+	runs, err := s.publicHistoryRuns(target.ID, intelligence.DetectorKeyPelican, now, windowHours)
 	if err != nil {
 		return nil, err
 	}
 
-	items := make([]PelicanGalleryItem, 0, limit)
+	items := make([]PelicanGalleryItem, 0, len(runs))
 	for _, r := range runs {
 		if r.Status != storage.IntelligenceStatusNormal {
 			continue
@@ -482,9 +536,6 @@ func (s *Service) BuildPelicanGallery(site *SiteDTO, targetSlug string, limit in
 			OutputTokens:    r.OutputTokens,
 			ObservedAt:      r.ObservedAt.UTC(),
 		})
-		if len(items) >= limit {
-			break
-		}
 	}
 
 	modelName := ""
@@ -495,8 +546,8 @@ func (s *Service) BuildPelicanGallery(site *SiteDTO, targetSlug string, limit in
 		modelName = items[0].ModelName
 	}
 
-	now := s.nowUTC()
 	return &PelicanGalleryView{
+		WindowHours: windowHours,
 		Site:        sitePublicMeta(site),
 		TargetName:  target.Name,
 		TargetSlug:  target.Slug,
@@ -562,7 +613,7 @@ func (s *Service) ResolvePelicanArtifact(site *SiteDTO, runUUID string) (string,
 		}
 		return "", err
 	}
-	if run.DetectorKey != intelligence.DetectorKeyPelican || strings.TrimSpace(run.ArtifactSVG) == "" {
+	if run.DetectorKey != intelligence.DetectorKeyPelican {
 		return "", ErrArtifactNotFound
 	}
 
@@ -589,6 +640,18 @@ func (s *Service) ResolvePelicanArtifact(site *SiteDTO, runUUID string) (string,
 		return "", err
 	}
 	if !isPublicDetector(cfg) {
+		return "", ErrArtifactNotFound
+	}
+	if run.Status != storage.IntelligenceStatusNormal {
+		run, err = s.Runs.FindPassingRetest(run)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", ErrArtifactNotFound
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	if strings.TrimSpace(run.ArtifactSVG) == "" {
 		return "", ErrArtifactNotFound
 	}
 	return run.ArtifactSVG, nil
@@ -722,15 +785,12 @@ func buildTargetRowFromBatch(
 	if cfg := cfgMap[intelligence.DetectorKeyCandy]; isPublicDetector(cfg) {
 		sum := &PublicCandySummary{Enabled: true, ModelName: cfg.ModelName}
 		for _, r := range candy24h {
-			if r.Status == storage.IntelligenceStatusError {
-				continue
-			}
-			sum.Checked24h++
 			if r.Status == storage.IntelligenceStatusNormal {
+				sum.Checked24h++
 				sum.Passed24h++
 			}
 		}
-		if runs := latestCF[intelligence.DetectorKeyCandy]; len(runs) > 0 {
+		if runs := latestCF[intelligence.DetectorKeyCandy]; len(runs) > 0 && runs[0].Status == storage.IntelligenceStatusNormal {
 			lr := runs[0]
 			sum.LatestStatus = lr.Status
 			sum.LatestSummary = lr.Summary
@@ -741,7 +801,7 @@ func buildTargetRowFromBatch(
 
 	if cfg := cfgMap[intelligence.DetectorKeyLMFPD]; isPublicDetector(cfg) {
 		sum := &PublicFingerprintSummary{Enabled: true, ModelName: cfg.ModelName}
-		if runs := latestCF[intelligence.DetectorKeyLMFPD]; len(runs) > 0 {
+		if runs := latestCF[intelligence.DetectorKeyLMFPD]; len(runs) > 0 && runs[0].Status == storage.IntelligenceStatusNormal {
 			lr := runs[0]
 			sum.ClaimedRank = lr.ClaimedRank
 			sum.TopCandidate = lr.TopCandidate
@@ -754,19 +814,13 @@ func buildTargetRowFromBatch(
 
 	if cfg := cfgMap[intelligence.DetectorKeyPelican]; isPublicDetector(cfg) {
 		sum := &PublicPelicanSummary{Enabled: true, ModelName: cfg.ModelName}
-		if len(recentPelicans) > 0 {
-			latest := recentPelicans[0]
-			for _, run := range recentPelicans {
-				if run.Status == storage.IntelligenceStatusNormal {
-					latest = run
-					sum.LatestRunUUID = run.RunUUID
-					break
-				}
-			}
-			sum.LatestStatus = latest.Status
-			sum.LatestAt = updateTime(latest.ObservedAt)
-			if latest.OutputTokens > 0 {
-				sum.LatestOutputTokens = latest.OutputTokens
+		for _, run := range recentPelicans {
+			if run.Status == storage.IntelligenceStatusNormal {
+				sum.LatestRunUUID = run.RunUUID
+				sum.LatestStatus = run.Status
+				sum.LatestAt = updateTime(run.ObservedAt)
+				sum.LatestOutputTokens = run.OutputTokens
+				break
 			}
 		}
 		row.Pelican = sum

@@ -23,6 +23,7 @@ type ManualRunJob struct {
 	JobID           string                        `json:"job_id"`
 	TargetID        uint                          `json:"target_id"`
 	DetectorKey     string                        `json:"detector_key,omitempty"`
+	RetestOf        string                        `json:"retest_of_run_uuid,omitempty"`
 	Status          string                        `json:"status"`
 	Total           int                           `json:"total"`
 	Completed       int                           `json:"completed"`
@@ -84,6 +85,24 @@ func (s *Service) pruneExpiredManualJobsLocked(now time.Time) {
 	}
 }
 
+// StartRetestJob runs the same recorded model and reasoning effort with the current probe configuration.
+func (s *Service) StartRetestJob(runUUID string) (*ManualRunJob, error) {
+	run, err := s.Runs.FindByUUID(runUUID)
+	if err != nil {
+		return nil, err
+	}
+	if !canRetestRun(run) {
+		return nil, fmt.Errorf("该检测记录不能复测")
+	}
+	effort := run.ReasoningEffort
+	if strings.TrimSpace(effort) == "" {
+		effort = "omit"
+	}
+	return s.StartManualRunJob(run.TargetID, run.DetectorKey, RunOptions{
+		ModelOverride: run.ModelName, ReasoningOverride: effort, retestOf: run.RunUUID,
+	})
+}
+
 // StartManualRunJob 异步启动一次手动探测任务（脱钩于前端 HTTP 连接，彻底规避 CDN/代理读超时导致的误取消）。
 func (s *Service) StartManualRunJob(targetID uint, detectorKey string, opts RunOptions) (*ManualRunJob, error) {
 	if _, err := s.Targets.FindByID(targetID); err != nil {
@@ -112,6 +131,7 @@ func (s *Service) StartManualRunJob(targetID uint, detectorKey string, opts RunO
 		JobID:       uuid.NewString(),
 		TargetID:    targetID,
 		DetectorKey: key,
+		RetestOf:    opts.retestOf,
 		Status:      ManualJobStatusRunning,
 		StartedAt:   now,
 	}
@@ -143,6 +163,15 @@ func (s *Service) StartManualRunJob(targetID uint, detectorKey string, opts RunO
 		s.manualJobs = make(map[string]*ManualRunJob)
 	}
 	s.pruneExpiredManualJobsLocked(now)
+	if opts.retestOf != "" {
+		for _, running := range s.manualJobs {
+			if running.RetestOf == opts.retestOf && running.Status == ManualJobStatusRunning {
+				snap := cloneManualRunJob(running, now)
+				s.manualJobsMu.Unlock()
+				return snap, nil
+			}
+		}
+	}
 	s.manualJobs[job.JobID] = job
 	snap := cloneManualRunJob(job, now)
 	s.manualJobsMu.Unlock()
@@ -157,6 +186,16 @@ func (s *Service) StartManualRunJob(targetID uint, detectorKey string, opts RunO
 
 		if key != "" {
 			res, execErr := s.ExecuteDetector(ctx, targetID, key, runOpts)
+			if runOpts.retestOf != "" {
+				if execErr != nil {
+					res = &DetectorRunResult{Status: storage.IntelligenceStatusError, Summary: "复测失败", ErrorMessage: execErr.Error()}
+				}
+				run := intelligenceRunFromResult(targetID, key, runOpts.ModelOverride, runOpts.ReasoningOverride, res)
+				execErr = s.Runs.AppendRetest(runOpts.retestOf, run)
+				if execErr == nil && res.Status == storage.IntelligenceStatusNormal {
+					s.notifyPublicDataChanged()
+				}
+			}
 			finished := time.Now().UTC()
 			s.manualJobsMu.Lock()
 			job.Completed = 1

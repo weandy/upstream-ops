@@ -44,6 +44,7 @@ type RunOptions struct {
 	ModelOverride     string
 	ReasoningOverride string
 	ParamsOverride    string
+	retestOf          string
 }
 
 // SetResultHook 注册检测完成后的回调钩子（如告警状态机）。
@@ -420,7 +421,7 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 
 	// 智力检测：支持同源 SHA-256 共享去重（数据库 TTL 复用 + singleflight 并发合并）。
 	var sharedKey string
-	if !meta.DisableSharedReuse {
+	if opts.retestOf == "" && !meta.DisableSharedReuse {
 		sharedKey = computeSharedCacheKey(ep, key, model, effort, params, timeout)
 	}
 	now := time.Now().UTC()
@@ -497,7 +498,7 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 		shared bool
 		runErr error
 	)
-	if meta.DisableSharedReuse {
+	if opts.retestOf != "" || meta.DisableSharedReuse {
 		res, runErr = runProbe()
 	} else {
 		res, shared, runErr = s.inflight.Do(sharedKey, runProbe)
@@ -509,24 +510,11 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 		return nil, errors.New("detector returned empty result")
 	}
 
-	run := &storage.ProbeIntelligenceRun{
-		TargetID:        target.ID,
-		DetectorKey:     key,
-		ModelName:       model,
-		ReasoningEffort: effort,
-		Status:          res.Status,
-		Summary:         res.Summary,
-		ClaimedRank:     res.ClaimedRank,
-		TopCandidate:    res.TopCandidate,
-		LatencyMS:       res.LatencyMS,
-		FirstTokenMS:    res.FirstTokenMS,
-		OutputTokens:    res.OutputTokens,
-		DetailJSON:      res.DetailJSON,
-		ArtifactSVG:     res.ArtifactSVG,
-		ErrorMessage:    res.ErrorMessage,
-		SharedCacheKey:  sharedKey,
-		ObservedAt:      time.Now().UTC(),
+	if opts.retestOf != "" {
+		return res, nil
 	}
+	run := intelligenceRunFromResult(target.ID, key, model, effort, res)
+	run.SharedCacheKey = sharedKey
 	if shared && s.Log != nil {
 		s.Log.Debug("intelligence detector coalesced via singleflight", "target_id", target.ID, "detector", key)
 	}
@@ -543,6 +531,25 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 		hook(ctx, target, cfg, res)
 	}
 	return res, nil
+}
+
+func intelligenceRunFromResult(targetID uint, key, model, effort string, res *DetectorRunResult) *storage.ProbeIntelligenceRun {
+	return &storage.ProbeIntelligenceRun{
+		TargetID:        targetID,
+		DetectorKey:     key,
+		ModelName:       model,
+		ReasoningEffort: effort,
+		Status:          res.Status,
+		Summary:         res.Summary,
+		ClaimedRank:     res.ClaimedRank,
+		TopCandidate:    res.TopCandidate,
+		LatencyMS:       res.LatencyMS,
+		FirstTokenMS:    res.FirstTokenMS,
+		OutputTokens:    res.OutputTokens,
+		DetailJSON:      res.DetailJSON,
+		ArtifactSVG:     res.ArtifactSVG,
+		ErrorMessage:    res.ErrorMessage,
+	}
 }
 
 // RunEnabledDetectors 手动依次触发某目标下所有已启用的检测插件。
@@ -570,12 +577,49 @@ func (s *Service) RunEnabledDetectors(ctx context.Context, targetID uint) (map[s
 	return results, nil
 }
 
+type TargetRunHistory struct {
+	storage.ProbeIntelligenceRun
+	CanRetest bool                           `json:"can_retest"`
+	Retests   []storage.ProbeIntelligenceRun `json:"retests,omitempty"`
+}
+
+func canRetestRun(run *storage.ProbeIntelligenceRun) bool {
+	switch run.DetectorKey {
+	case DetectorKeyCandy, DetectorKeyLMFPD, DetectorKeyPelican, DetectorKeyCustomPrompt:
+		return run.Status != storage.IntelligenceStatusNormal && strings.TrimSpace(run.ModelName) != ""
+	default:
+		return false
+	}
+}
+
 // ListTargetRuns 查询某目标某插件的历史检测记录（不含 artifact_svg）。
-func (s *Service) ListTargetRuns(targetID uint, detectorKey string, limit int) ([]storage.ProbeIntelligenceRun, error) {
+func (s *Service) ListTargetRuns(targetID uint, detectorKey string, limit int) ([]TargetRunHistory, error) {
 	if _, err := s.Targets.FindByID(targetID); err != nil {
 		return nil, err
 	}
-	return s.Runs.ListByTargetAndDetector(targetID, detectorKey, limit)
+	if detectorKey == storage.IntelligenceRetestKey {
+		return []TargetRunHistory{}, nil
+	}
+	runs, err := s.Runs.ListByTargetAndDetector(targetID, detectorKey, limit)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(runs))
+	for i := range runs {
+		if canRetestRun(&runs[i]) {
+			keys = append(keys, runs[i].RunUUID)
+		}
+	}
+	attempts, err := s.Runs.ListRetests(keys, false)
+	if err != nil {
+		return nil, err
+	}
+	history := make([]TargetRunHistory, 0, len(runs))
+	for i := range runs {
+		run := &runs[i]
+		history = append(history, TargetRunHistory{ProbeIntelligenceRun: *run, CanRetest: canRetestRun(run), Retests: attempts[run.RunUUID]})
+	}
+	return history, nil
 }
 
 // GetRunArtifact 按 UUID 获取单条检测记录的完整内容（含 Pelican SVG）。

@@ -756,6 +756,8 @@ body.theme-dark .tbar.down { background: #f43f5e; }
   gap: 8px;
   flex-wrap: wrap;
 }
+.history-window { padding: 12px 18px; border-bottom: 1px solid var(--border); }
+.history-window a[aria-current="page"] { color: var(--ink); border-color: var(--ink-muted); font-weight: 600; }
 .strip-48 {
   display: flex;
   flex-wrap: wrap;
@@ -1261,7 +1263,7 @@ const tplOverview = `<!doctype html>
                       <span class="check-text">
                         <span class="check-key">Candy </span>
                         <span class="check-state">{{ statusLabel .Candy.LatestStatus }}</span>
-                        {{- if gt .Candy.Checked24h 0 }} <span class="check-count">{{ .Candy.Passed24h }}/{{ .Candy.Checked24h }}</span>{{- end }}
+                        {{- if gt .Candy.Checked24h 0 }} <span class="check-count">近 24h {{ .Candy.Passed24h }} 条</span>{{- end }}
                       </span>
                     </a>
                     {{- end }}
@@ -1329,6 +1331,11 @@ const tplOverview = `<!doctype html>
 </body>
 </html>`
 
+const historyWindowLinks = `<nav class="day-nav history-window" aria-label="检测历史时间范围">
+      <a class="day-pill" href="?site={{ queryEscape .Site.Slug }}&amp;target={{ queryEscape .TargetSlug }}&amp;window=24h"{{ if eq .WindowHours 24 }} aria-current="page"{{ end }}>近 24 小时</a>
+      <a class="day-pill" href="?site={{ queryEscape .Site.Slug }}&amp;target={{ queryEscape .TargetSlug }}&amp;window=48h"{{ if eq .WindowHours 48 }} aria-current="page"{{ end }}>近 48 小时</a>
+    </nav>`
+
 const tplCandy = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1349,20 +1356,22 @@ const tplCandy = `<!doctype html>
       <div class="meta-bar">
         <span class="fam-tag {{ familyClass .Family }}">{{ familyLabel .Family }}</span>
         {{- if .ModelName }}<span class="pill num">{{ .ModelName }}</span>{{- end }}
-        <span class="pill num">有效通过 {{ .PassedCount }}/{{ .TotalCount }}</span>
+        <span class="pill num">已公开 {{ .PassedCount }} 条</span>
       </div>
     </header>
 
     <main>
+      ` + historyWindowLinks + `
       {{- if eq (len .Runs) 0 }}
       <div class="empty">暂无 Candy 检测历史记录。</div>
       {{- else }}
       <div class="strip-48" aria-label="最近检测状态条">
         {{- range .Runs }}
-        <span class="strip-cell {{ statusClass .Status }}" title="{{ fmtTimeShort .ObservedAt }} · {{ statusLabel .Status }} · {{ .Summary }}"></span>
+        <span class="strip-cell {{ statusClass .Status }}" title="{{ fmtTimeShort .ObservedAt }} · {{ if .Status }}{{ statusLabel .Status }} · {{ .Summary }}{{ else }}暂无结果{{ end }}"></span>
         {{- end }}
       </div>
       {{- range .Runs }}
+      {{- if .Status }}
       <details class="run-item">
         <summary>
           <div class="intel-cell">
@@ -1382,15 +1391,14 @@ const tplCandy = `<!doctype html>
             <span>输出 Tokens：{{ .OutputTokens }}</span>
             <span>时间：{{ fmtTimeFull .ObservedAt }}</span>
           </div>
-          {{- if .ErrorMessage }}
-          <pre class="answer-box">{{ .ErrorMessage }}</pre>
-          {{- else if .Answer }}
+          {{- if .Answer }}
           <pre class="answer-box">{{ .Answer }}</pre>
           {{- else }}
           <pre class="answer-box">（无返回文本）</pre>
           {{- end }}
         </div>
       </details>
+      {{- end }}
       {{- end }}
       {{- end }}
     </main>
@@ -1423,20 +1431,21 @@ const tplFingerprint = `<!doctype html>
       <div class="meta-bar">
         <span class="fam-tag {{ familyClass .Family }}">{{ familyLabel .Family }}</span>
         {{- if .ModelName }}<span class="pill num">{{ .ModelName }}</span>{{- end }}
-        <span class="pill num">记录 {{ len .Runs }} 条</span>
       </div>
     </header>
 
     <main>
+      ` + historyWindowLinks + `
       {{- if eq (len .Runs) 0 }}
       <div class="empty">暂无数字指纹检测历史记录。</div>
       {{- else }}
       <div class="strip-48" aria-label="最近指纹状态条">
         {{- range .Runs }}
-        <span class="strip-cell {{ statusClass .Status }}" title="{{ fmtTimeShort .ObservedAt }} · {{ statusLabel .Status }} · {{ .Summary }}"></span>
+        <span class="strip-cell {{ statusClass .Status }}" title="{{ fmtTimeShort .ObservedAt }} · {{ if .Status }}{{ statusLabel .Status }} · {{ .Summary }}{{ else }}暂无结果{{ end }}"></span>
         {{- end }}
       </div>
       {{- range .Runs }}
+      {{- if .Status }}
       <details class="run-item">
         <summary>
           <div class="intel-cell">
@@ -1457,9 +1466,6 @@ const tplFingerprint = `<!doctype html>
             {{- if .FamilyPrediction }}<span>预测家族：{{ .FamilyPrediction }}</span>{{- end }}
             <span>时间：{{ fmtTimeFull .ObservedAt }}</span>
           </div>
-          {{- if .ErrorMessage }}
-          <pre class="answer-box">{{ .ErrorMessage }}</pre>
-          {{- end }}
           {{- if gt (len .TopCandidates) 0 }}
           <div class="cand-list">
             {{- range .TopCandidates }}
@@ -1474,6 +1480,7 @@ const tplFingerprint = `<!doctype html>
           {{- end }}
         </div>
       </details>
+      {{- end }}
       {{- end }}
       {{- end }}
     </main>
@@ -1511,6 +1518,7 @@ const tplPelican = `<!doctype html>
     </header>
 
     <main>
+      ` + historyWindowLinks + `
       {{- if eq (len .DayGroups) 0 }}
       <div class="empty">暂无已生成的画鹈鹕 SVG 画面。</div>
       {{- else }}

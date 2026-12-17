@@ -20,13 +20,11 @@ const (
 	ThemeLight = "light"
 	ThemeDark  = "dark"
 
-	DefaultSiteSlug      = "default"
-	DefaultSiteTitle     = "渠道性能"
-	DefaultSiteEyebrow   = "CHANNEL PERFORMANCE"
-	DefaultRefreshSec    = 15
-	MaxRefreshSec        = 3600
-	DefaultHistoryLimit  = 48
-	DefaultPelicanLimit  = 48
+	DefaultSiteSlug    = "default"
+	DefaultSiteTitle   = "渠道性能"
+	DefaultSiteEyebrow = "CHANNEL PERFORMANCE"
+	DefaultRefreshSec  = 15
+	MaxRefreshSec      = 3600
 )
 
 var (

@@ -7,6 +7,7 @@ const MAX_CONSECUTIVE_POLL_ERRORS = 5
 export interface RunIntelligenceJobOptions {
   targetId: number
   detectorKey?: string
+  retestOf?: string
   onProgress?: (job: ManualRunJob) => void
   pollIntervalMs?: number
   signal?: AbortSignal
@@ -54,13 +55,13 @@ export async function runIntelligenceManualJob(
     payload.detector_key = opts.detectorKey
   }
 
-  let job = await apiFetch<ManualRunJob>(
-    `/intelligence/targets/${opts.targetId}/run`,
-    {
-      method: "POST",
-      body: JSON.stringify(payload),
-    },
-  )
+  const path = opts.retestOf
+    ? `/intelligence/runs/${encodeURIComponent(opts.retestOf)}/retest`
+    : `/intelligence/targets/${opts.targetId}/run`
+  let job = await apiFetch<ManualRunJob>(path, {
+    method: "POST",
+    body: opts.retestOf ? undefined : JSON.stringify(payload),
+  })
   opts.onProgress?.(job)
 
   const interval = Math.max(300, opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS)

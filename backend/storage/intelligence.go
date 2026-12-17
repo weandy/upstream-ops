@@ -288,6 +288,10 @@ func (r *ProbeLivenessSamples) DeleteBefore(cutoff time.Time) (int64, error) {
 // ProbeIntelligenceRuns 智力检测记录仓储。
 type ProbeIntelligenceRuns struct{ db *gorm.DB }
 
+// Retests use a private detector key and the original run UUID as their link.
+// Normal probe, schedule and cross-target cache queries keep using real detector keys.
+const IntelligenceRetestKey = "retest"
+
 func NewProbeIntelligenceRuns(db *gorm.DB) *ProbeIntelligenceRuns {
 	return &ProbeIntelligenceRuns{db: db}
 }
@@ -302,6 +306,40 @@ func (r *ProbeIntelligenceRuns) Append(run *ProbeIntelligenceRun) error {
 	return r.db.Create(run).Error
 }
 
+func (r *ProbeIntelligenceRuns) AppendRetest(originalUUID string, run *ProbeIntelligenceRun) error {
+	run.DetectorKey = IntelligenceRetestKey
+	run.SharedCacheKey = originalUUID
+	return r.Append(run)
+}
+
+// ListRetests groups attempts by original run UUID, latest first, without loading artifacts.
+func (r *ProbeIntelligenceRuns) ListRetests(originalUUIDs []string, onlyPassed bool) (map[string][]ProbeIntelligenceRun, error) {
+	result := make(map[string][]ProbeIntelligenceRun)
+	for start := 0; start < len(originalUUIDs); start += 500 {
+		keys := originalUUIDs[start:min(start+500, len(originalUUIDs))]
+		q := r.db.Omit("artifact_svg").Where("detector_key = ? AND shared_cache_key IN ?", IntelligenceRetestKey, keys)
+		if onlyPassed {
+			q = q.Where("status = ?", IntelligenceStatusNormal)
+		}
+		var rows []ProbeIntelligenceRun
+		if err := q.Order("observed_at DESC").Order("id DESC").Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, run := range rows {
+			result[run.SharedCacheKey] = append(result[run.SharedCacheKey], run)
+		}
+	}
+	return result, nil
+}
+
+func (r *ProbeIntelligenceRuns) FindPassingRetest(original *ProbeIntelligenceRun) (*ProbeIntelligenceRun, error) {
+	var run ProbeIntelligenceRun
+	err := r.db.Where("detector_key = ? AND shared_cache_key = ? AND target_id = ? AND model_name = ? AND status = ?",
+		IntelligenceRetestKey, original.RunUUID, original.TargetID, original.ModelName, IntelligenceStatusNormal).
+		Order("observed_at DESC").Order("id DESC").First(&run).Error
+	return &run, err
+}
+
 // ListByTargetAndDetector 列出某目标某检测器的历史记录（倒序），跳过大字段 artifact_svg。
 func (r *ProbeIntelligenceRuns) ListByTargetAndDetector(targetID uint, detectorKey string, limit int) ([]ProbeIntelligenceRun, error) {
 	if limit <= 0 {
@@ -311,6 +349,8 @@ func (r *ProbeIntelligenceRuns) ListByTargetAndDetector(targetID uint, detectorK
 	q := r.db.Omit("artifact_svg").Where("target_id = ?", targetID)
 	if strings.TrimSpace(detectorKey) != "" {
 		q = q.Where("detector_key = ?", detectorKey)
+	} else {
+		q = q.Where("detector_key <> ?", IntelligenceRetestKey)
 	}
 	if err := q.Order("observed_at DESC").Order("id DESC").Limit(limit).Find(&list).Error; err != nil {
 		return nil, err
@@ -434,6 +474,8 @@ func (r *ProbeIntelligenceRuns) ListByTargetsSince(targetIDs []uint, detectorKey
 	q := r.db.Omit("artifact_svg").Where("target_id IN ? AND observed_at >= ?", targetIDs, since)
 	if strings.TrimSpace(detectorKey) != "" {
 		q = q.Where("detector_key = ?", detectorKey)
+	} else {
+		q = q.Where("detector_key <> ?", IntelligenceRetestKey)
 	}
 	if err := q.Order("target_id ASC").Order("observed_at DESC").Order("id DESC").Find(&list).Error; err != nil {
 		return nil, err

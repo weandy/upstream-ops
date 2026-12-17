@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { toast } from "sonner"
 import {
   Activity,
@@ -124,6 +124,7 @@ export function HistoryDrawer({
   const [runs, setRuns] = useState<ProbeIntelligenceRun[]>([])
   const [runsFor, setRunsFor] = useState("")
   const [runningKey, setRunningKey] = useState<string | null>(null)
+  const [runningRetest, setRunningRetest] = useState<string | null>(null)
   const [runningJob, setRunningJob] = useState<ManualRunJob | null>(null)
   const [trendRefreshKey, setTrendRefreshKey] = useState(0)
   const requestSeq = useRef(0)
@@ -193,26 +194,28 @@ export function HistoryDrawer({
     prompt_cache: "提示词缓存",
   }
 
-  async function handleRunDetector(detectorKey: string) {
+  async function handleRunDetector(detectorKey: string, retestOf?: string) {
     if (!target) return
     runPollCtrlRef.current?.abort()
     const controller = new AbortController()
     runPollCtrlRef.current = controller
     setRunningKey(detectorKey)
+    setRunningRetest(retestOf ?? null)
     setRunningJob(null)
-    const label = DETECTOR_NAMES[detectorKey] ?? detectorKey
+    const label = (DETECTOR_NAMES[detectorKey] ?? detectorKey) + (retestOf ? "复测" : "检测")
     try {
       const job = await runIntelligenceManualJob({
         targetId: target.id,
         detectorKey,
+        retestOf,
         signal: controller.signal,
         onProgress: (nextJob) => setRunningJob(nextJob),
       })
       const res = job.result
       if (!res) {
-        toast.error(`${label} 检测失败：未返回检测结果`)
+        toast.error(`${label}失败：未返回检测结果`)
       } else if (res.status === "normal") {
-        toast.success(`${label} 检测通过：${res.summary}`)
+        toast.success(`${label}通过：${res.summary}`)
       } else if (res.status === "suspected") {
         toast.warning(`${label}：${res.summary}`)
       } else if (res.status === "abnormal") {
@@ -220,10 +223,10 @@ export function HistoryDrawer({
       } else if (res.status === "unobservable" || res.status === "unsupported") {
         toast.info(`${label}：${res.summary || statusBadgeProps(res.status).label}`)
       } else {
-        toast.error(`${label} 检测失败：${res.error_message || res.summary}`)
+        toast.error(`${label}失败：${res.error_message || res.summary}`)
       }
       await loadData()
-      setTrendRefreshKey((k) => k + 1)
+      if (!retestOf) setTrendRefreshKey((k) => k + 1)
       onChanged()
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
@@ -233,10 +236,23 @@ export function HistoryDrawer({
     } finally {
       if (runPollCtrlRef.current === controller) {
         runPollCtrlRef.current = null
+        setRunningKey(null)
+        setRunningRetest(null)
+        setRunningJob(null)
       }
-      setRunningKey(null)
-      setRunningJob(null)
     }
+  }
+
+  function renderRetest(run: ProbeIntelligenceRun) {
+    return (
+      <RunRetestControls
+        run={run}
+        disabled={runningKey !== null}
+        running={runningRetest === run.run_uuid}
+        elapsedMs={runningJob?.elapsed_ms ?? 0}
+        onRetest={() => void handleRunDetector(run.detector_key, run.run_uuid)}
+      />
+    )
   }
 
   const family = target ? FAMILY_META[target.family] ?? FAMILY_META.other : FAMILY_META.other
@@ -493,6 +509,7 @@ export function HistoryDrawer({
                             {detail.answer}
                           </pre>
                         ) : null}
+                        {renderRetest(r)}
                       </div>
                     )
                   })
@@ -580,6 +597,7 @@ export function HistoryDrawer({
                             })}
                           </div>
                         ) : null}
+                        {renderRetest(r)}
                       </div>
                     )
                   })
@@ -590,6 +608,7 @@ export function HistoryDrawer({
                 <PelicanDayGroupedGallery
                   runs={visibleRuns}
                   runsReady={runsReady}
+                  renderRetest={renderRetest}
                 />
               </TabsContent>
 
@@ -634,6 +653,7 @@ export function HistoryDrawer({
                             {detail.answer}
                           </pre>
                         ) : null}
+                        {renderRetest(r)}
                       </div>
                     )
                   })
@@ -668,6 +688,51 @@ function MetricTile({
       <p className={cn("mt-0.5 font-mono text-sm font-semibold", valueClass)}>
         {value}
       </p>
+    </div>
+  )
+}
+
+function RunRetestControls({
+  run,
+  disabled,
+  running,
+  elapsedMs,
+  onRetest,
+}: {
+  run: ProbeIntelligenceRun
+  disabled: boolean
+  running: boolean
+  elapsedMs: number
+  onRetest: () => void
+}) {
+  if (!run.can_retest && !run.retests?.length) return null
+  return (
+    <div className="mt-2 space-y-2 border-t border-border/70 pt-2">
+      {run.can_retest && (
+        <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={onRetest}>
+          {running && <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />}
+          {running ? "复测中 " + formatRunElapsed(elapsedMs) : "复测"}
+        </Button>
+      )}
+      {(run.retests ?? []).map((attempt) => {
+        const status = statusBadgeProps(attempt.status)
+        return (
+          <details key={attempt.id} className="rounded-md bg-muted/30 px-2 py-1.5">
+            <summary className="cursor-pointer">
+              复测 · {fullDateTime(attempt.observed_at)} ·{" "}
+              <Badge variant="outline" className={status.className}>{status.label}</Badge>
+              {" "}{attempt.summary}
+            </summary>
+            <p className="mt-1 font-mono text-[11px] text-muted-foreground">
+              {attempt.model_name} · {formatDurationMS(attempt.latency_ms)} · {attempt.output_tokens} tokens
+            </p>
+            {attempt.error_message && <p className="mt-1 whitespace-pre-wrap">{attempt.error_message}</p>}
+            {run.detector_key === "pelican" && attempt.status === "normal" && (
+              <PelicanSandboxFrame runUUID={attempt.run_uuid} className="mt-2" />
+            )}
+          </details>
+        )
+      })}
     </div>
   )
 }
@@ -748,9 +813,11 @@ interface PelicanDayGroup {
 function PelicanDayGroupedGallery({
   runs,
   runsReady,
+  renderRetest,
 }: {
   runs: ProbeIntelligenceRun[]
   runsReady: boolean
+  renderRetest: (run: ProbeIntelligenceRun) => ReactNode
 }) {
   const [selectedDay, setSelectedDay] = useState<string>("all")
   const [onlyNormal, setOnlyNormal] = useState(false)
@@ -964,6 +1031,7 @@ function PelicanDayGroupedGallery({
                               <p className="truncate font-mono text-[11px] text-muted-foreground">
                                 {r.model_name} · {r.output_tokens} tokens
                               </p>
+                              {renderRetest(r)}
                             </div>
                           </div>
                         )

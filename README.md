@@ -35,7 +35,7 @@ In the target's plugin settings at `/intelligence`, each of the five plugins acc
 Intelligence plugins accept `reasoning_effort`. For Anthropic `/v1/messages`, older Claude models use `thinking.budget_tokens`, while 4.6+ and 5.x use adaptive effort. `none` disables thinking, and `omit` sends no thinking field.
 For models that use a manual thinking budget, an explicit output budget must exceed 1024 tokens when thinking is enabled.
 
-A pelican timeout or a canceled connection does not keep a partial image; it stores a failed run. The public gallery shows at most 12 original drawings and skips cache copies. Candy and fingerprint history pages show at most 48 runs.
+The admin history keeps the original detection and its retest attempts. Public Candy, fingerprint and Pelican histories default to the last 24 hours and offer a 48-hour view. A passing retest appears at the original detection time. Unresolved failures leave an empty slot. The Pelican gallery skips cache copies and displays completed drawings.
 
 ### Public embed pages
 

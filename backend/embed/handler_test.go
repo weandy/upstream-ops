@@ -410,7 +410,7 @@ func TestPublicLatestLivenessAndPelicanTokens(t *testing.T) {
 		latest := &storage.ProbeIntelligenceRun{
 			TargetID: target.ID, DetectorKey: intelligence.DetectorKeyPelican,
 			ModelName: pelican.ModelName, Status: storage.IntelligenceStatusNormal,
-			LatencyMS: 986, OutputTokens: tokens, ObservedAt: now.Add(time.Duration(i) * time.Second),
+			LatencyMS: 986, OutputTokens: tokens, ObservedAt: now.Add(time.Duration(i-1) * time.Second),
 			ArtifactSVG: "<svg></svg>",
 		}
 		if err := intel.Runs.Append(latest); err != nil {

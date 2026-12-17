@@ -1281,6 +1281,8 @@ export interface ProbeIntelligenceRun {
   shared_cache_key?: string
   reused_from_run_id?: number | null
   observed_at: string
+  can_retest?: boolean
+  retests?: ProbeIntelligenceRun[]
 }
 
 export interface TargetOverview {

@@ -3,6 +3,7 @@ package embed
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"html/template"
 	"net/http"
 	"strings"
@@ -184,7 +185,7 @@ func (s *Service) handleSubpage(
 	c *gin.Context,
 	pageKind string,
 	tpl *template.Template,
-	build func(site *SiteDTO, targetSlug string) (any, error),
+	build func(site *SiteDTO, targetSlug string, windowHours int) (any, error),
 ) {
 	version := s.cache.contentVersion()
 	site, err := s.resolveSiteCached(c.Query("site"))
@@ -193,10 +194,14 @@ func (s *Service) handleSubpage(
 		return
 	}
 	targetSlug := c.Query("target")
+	windowHours := 24
+	if c.Query("window") == "48h" {
+		windowHours = 48
+	}
 	ApplyEmbedHeaders(c, site.AllowedOrigins)
 
 	if s.cache == nil {
-		data, err := build(site, targetSlug)
+		data, err := build(site, targetSlug, windowHours)
 		if err != nil {
 			s.renderEmbedError(c, err)
 			return
@@ -207,7 +212,7 @@ func (s *Service) handleSubpage(
 	}
 	ttl, _ := s.cache.currentTTLs()
 	if ttl <= 0 {
-		data, err := build(site, targetSlug)
+		data, err := build(site, targetSlug, windowHours)
 		if err != nil {
 			s.renderEmbedError(c, err)
 			return
@@ -217,7 +222,7 @@ func (s *Service) handleSubpage(
 		return
 	}
 
-	key := versionedCacheKey(version, "sub:"+pageKind+":"+site.Slug+":"+normalizeSlug(targetSlug))
+	key := versionedCacheKey(version, fmt.Sprintf("sub:%s:%s:%s:%d", pageKind, site.Slug, normalizeSlug(targetSlug), windowHours))
 	now := s.nowUTC()
 	if negErr, ok := s.cache.negatives.Get(key, now); ok {
 		c.Header("X-Embed-Cache", cacheStatusHit)
@@ -238,7 +243,7 @@ func (s *Service) handleSubpage(
 		if cached, ok := s.cache.subpageHTML.Get(key, nowInner); ok {
 			return cached, nil
 		}
-		data, err := build(site, targetSlug)
+		data, err := build(site, targetSlug, windowHours)
 		if err != nil {
 			if isNegativeCacheableErr(err) {
 				s.cache.negatives.Set(key, err, defaultNegativeTTL, nowInner)
@@ -265,20 +270,20 @@ func (s *Service) handleSubpage(
 }
 
 func (s *Service) handleCandy(c *gin.Context) {
-	s.handleSubpage(c, "candy", ssrTemplates.candy, func(site *SiteDTO, targetSlug string) (any, error) {
-		return s.BuildCandyHistory(site, targetSlug, DefaultHistoryLimit)
+	s.handleSubpage(c, "candy", ssrTemplates.candy, func(site *SiteDTO, targetSlug string, windowHours int) (any, error) {
+		return s.BuildCandyHistory(site, targetSlug, windowHours)
 	})
 }
 
 func (s *Service) handleFingerprint(c *gin.Context) {
-	s.handleSubpage(c, "fingerprint", ssrTemplates.fingerprint, func(site *SiteDTO, targetSlug string) (any, error) {
-		return s.BuildFingerprintHistory(site, targetSlug, DefaultHistoryLimit)
+	s.handleSubpage(c, "fingerprint", ssrTemplates.fingerprint, func(site *SiteDTO, targetSlug string, windowHours int) (any, error) {
+		return s.BuildFingerprintHistory(site, targetSlug, windowHours)
 	})
 }
 
 func (s *Service) handlePelicanGallery(c *gin.Context) {
-	s.handleSubpage(c, "pelican", ssrTemplates.pelican, func(site *SiteDTO, targetSlug string) (any, error) {
-		return s.BuildPelicanGallery(site, targetSlug, DefaultPelicanLimit)
+	s.handleSubpage(c, "pelican", ssrTemplates.pelican, func(site *SiteDTO, targetSlug string, windowHours int) (any, error) {
+		return s.BuildPelicanGallery(site, targetSlug, windowHours)
 	})
 }
 
