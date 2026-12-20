@@ -62,7 +62,7 @@ export function TPSDetails({ stats }: { stats: TPSStats }) {
       <p>{stats.tps_source ? source : "正文生成速率"} · {rate > 0 ? `P50 ${rate.toFixed(1)} tok/s` : tpsReason(stats.tps_invalid_reason)}</p>
       <p>时长加权均值 {stats.tps_weighted ? `${stats.tps_weighted.toFixed(1)} tok/s` : "—"}</p>
       <p>有效测速覆盖率 {total ? `${valid}/${total}（${Math.round(100 * valid / total)}%）` : "—"}</p>
-      <p>测活与测速合计疑似假流式 {stats.suspect_buffered_count ?? 0} 次</p>
+      <p>该来源缓冲或疑似缓冲 {stats.suspect_buffered_count ?? 0} 次</p>
     </div>
   )
 }

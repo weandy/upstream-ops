@@ -13,7 +13,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { apiFetch } from "@/lib/api"
-import { formatDurationMS } from "@/lib/format"
+import { formatBeijingTime, formatDurationMS } from "@/lib/format"
 import type {
   PerformanceTrendWindow,
   ProbeFamily,
@@ -38,6 +38,7 @@ const SERIES_COLORS = [
 ]
 
 type CompareMetric = "avg_first_token_ms" | "p95_first_token_ms" | "tps" | "success_rate"
+  | "speed_genuine_rate" | "speed_buffered_rate" | "speed_e2e_tps_p50"
 
 const METRIC_META: Record<
   CompareMetric,
@@ -57,6 +58,9 @@ const METRIC_META: Record<
     label: "生成速率 TPS P50",
     format: (v) => `${v.toFixed(1)} tok/s`,
   },
+  speed_genuine_rate: { label: "真流式率", format: (v) => `${v.toFixed(1)}%` },
+  speed_buffered_rate: { label: "假流式率", format: (v) => `${v.toFixed(1)}%`, lowerBetter: true },
+  speed_e2e_tps_p50: { label: "端到端 TPS", format: (v) => `${v.toFixed(1)} tok/s` },
   success_rate: {
     label: "可用率",
     format: (v) => `${v.toFixed(1)}%`,
@@ -64,12 +68,7 @@ const METRIC_META: Record<
 }
 
 function formatXLabel(iso: string, windowVal: PerformanceTrendWindow): string {
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return ""
-  if (windowVal === "7d") {
-    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:00`
-  }
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`
+  return formatBeijingTime(iso, { withSeconds: false }).slice(windowVal === "7d" ? 5 : 11)
 }
 
 export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
@@ -151,14 +150,18 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
       for (const item of items) {
         const p = item.trend?.[idx]
         const key = `t_${item.target.id}`
-        if (!p || (metric !== "tps" && p.sample_count === 0)) {
+        if (!p) {
           row[key] = null
           continue
         }
         if (metric === "tps") {
           row[key] = typicalTPS(p) || null
+        } else if (metric === "speed_genuine_rate" || metric === "speed_buffered_rate") {
+          row[key] = p.speed_success > 0 ? p[metric] : null
+        } else if (metric === "speed_e2e_tps_p50") {
+          row[key] = p.speed_e2e_tps_p50 || null
         } else if (metric === "success_rate") {
-          row[key] = p.success_rate
+          row[key] = p.sample_count > 0 ? p.success_rate : null
         } else {
           const val = p[metric]
           row[key] = p.success_count > 0 && val > 0 ? val : null
@@ -320,7 +323,7 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
               </div>
             ) : !hasChartSeries ? (
               <div className="flex h-full items-center justify-center rounded-lg border border-dashed border-border text-xs text-muted-foreground">
-                所选目标在当前时间窗口内暂无主动测活性能样本
+                所选目标在当前时间窗口内暂无该指标样本
               </div>
             ) : (
               <ResponsiveContainer width="100%" height="100%">
@@ -346,7 +349,7 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
                     width={56}
                     tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
                     tickFormatter={(v: number) => METRIC_META[metric].format(v)}
-                    domain={metric === "success_rate" ? [0, 100] : ["auto", "auto"]}
+                    domain={metric.endsWith("_rate") ? [0, 100] : ["auto", "auto"]}
                   />
                   <Tooltip
                     formatter={(value: unknown, name: string) => {
@@ -368,12 +371,12 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
                   {items.map((item, idx) => (
                     <Line
                       key={item.target.id}
-                      type="monotone"
+                      type="linear"
                       dataKey={`t_${item.target.id}`}
                       name={item.target.name}
                       stroke={SERIES_COLORS[idx % SERIES_COLORS.length]}
                       strokeWidth={2}
-                      dot={false}
+                      dot={metric.startsWith("speed_") ? { r: 2 } : false}
                       activeDot={{ r: 4 }}
                       connectNulls={false}
                     />
@@ -386,11 +389,14 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
           {/* 决策对比明细表 */}
           {items.length > 0 ? (
             <div className="overflow-x-auto rounded-lg border border-border">
-              <table className="w-full text-left text-xs">
+              <table className="w-full whitespace-nowrap text-left text-xs">
                 <thead className="border-b border-border bg-muted/40 text-muted-foreground">
                   <tr>
                     <th className="px-3 py-2 font-medium">渠道目标</th>
                     <th className="px-3 py-2 font-medium">24h TPS P50</th>
+                    <th className="px-3 py-2 font-medium">24h 测速真流式率</th>
+                    <th className="px-3 py-2 font-medium">24h 测速假流式率</th>
+                    <th className="px-3 py-2 font-medium">24h 端到端 TPS P50</th>
                     <th className="px-3 py-2 font-medium">平均首字</th>
                     <th className="px-3 py-2 font-medium">平均延迟</th>
                     <th className="px-3 py-2 font-medium">24h 成功率</th>
@@ -439,6 +445,15 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
                           {typicalTPS(item.performance) > 0
                             ? `${typicalTPS(item.performance).toFixed(1)}`
                             : "—"}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono">
+                          {item.performance.speed_success > 0 ? `${item.performance.speed_genuine_rate}%` : "—"}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono">
+                          {item.performance.speed_success > 0 ? `${item.performance.speed_buffered_rate}%` : "—"}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono">
+                          {item.performance.speed_e2e_tps_p50 > 0 ? item.performance.speed_e2e_tps_p50.toFixed(1) : "—"}
                         </td>
                         <td
                           className={cn(

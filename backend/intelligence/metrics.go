@@ -52,6 +52,7 @@ func alignBucket(ts time.Time, bucket time.Duration) time.Time {
 
 // PerformanceSummary 24 小时主动测活性能汇总。
 type PerformanceSummary struct {
+	SpeedSummary
 	Window          string  `json:"window"`
 	SampleCount     int     `json:"sample_count"`
 	SuccessCount    int     `json:"success_count"`
@@ -70,7 +71,79 @@ type AvailabilityBucket struct {
 	Tone         string    `json:"tone"` // ok | warn | down | none
 }
 
-// TPSStats 的覆盖率按选用的测速来源计算，攒包次数包含两种探测。
+// SpeedSummary 仅统计标准测速。两种流式占比的分母均为测速成功次数。
+type SpeedSummary struct {
+	SpeedTotal                   int     `json:"speed_total"`
+	SpeedSuccess                 int     `json:"speed_success"`
+	SpeedGenuineCount            int     `json:"speed_genuine_count"`
+	SpeedSuspectBufferedCount    int     `json:"speed_suspect_buffered_count"`
+	SpeedBufferedCount           int     `json:"speed_buffered_count"`
+	SpeedInsufficientSteadyCount int     `json:"speed_insufficient_steady_count"`
+	SpeedGenuineRate             float64 `json:"speed_genuine_rate"`
+	SpeedBufferedRate            float64 `json:"speed_buffered_rate"`
+	SpeedSteadyTPSP50            float64 `json:"speed_steady_tps_p50"`
+	SpeedE2ETPSP50               float64 `json:"speed_e2e_tps_p50"`
+	SpeedTTFTP50MS               int64   `json:"speed_ttft_p50_ms"`
+	SpeedTTFTP95MS               int64   `json:"speed_ttft_p95_ms"`
+}
+
+type speedAccumulator struct {
+	SpeedSummary
+	steady, e2e []float64
+	ttft        []int64
+}
+
+func (a *speedAccumulator) add(s storage.ProbeLivenessSample) {
+	a.SpeedTotal++
+	if !s.Success {
+		return
+	}
+	a.SpeedSuccess++
+	if s.StreamVerdict == "genuine_sse" {
+		a.SpeedGenuineCount++
+		if s.TPSQuality == "high" && s.TPS > 0 && !math.IsInf(s.TPS, 0) {
+			a.steady = append(a.steady, s.TPS)
+		}
+	}
+	switch {
+	case s.StreamVerdict == "buffered":
+		a.SpeedBufferedCount++
+	case s.StreamVerdict == "suspect_buffered" || s.TPSInvalidReason == "suspect_buffered":
+		a.SpeedSuspectBufferedCount++
+	case s.TPSInvalidReason == "insufficient_steady_window":
+		a.SpeedInsufficientSteadyCount++
+	}
+	if s.VisibleTokens > 0 && s.LatencyMS > 0 {
+		a.e2e = append(a.e2e, float64(s.VisibleTokens)*1000/float64(s.LatencyMS))
+	}
+	if s.FirstTokenMS > 0 {
+		a.ttft = append(a.ttft, s.FirstTokenMS)
+	}
+}
+
+func medianTPS(rates []float64) float64 {
+	n := len(rates)
+	if n == 0 {
+		return 0
+	}
+	sort.Float64s(rates)
+	return round2((rates[(n-1)/2] + rates[n/2]) / 2)
+}
+
+func (a *speedAccumulator) summary() SpeedSummary {
+	out := a.SpeedSummary
+	if out.SpeedSuccess > 0 {
+		out.SpeedGenuineRate = round2(float64(out.SpeedGenuineCount) * 100 / float64(out.SpeedSuccess))
+		out.SpeedBufferedRate = round2(float64(out.SpeedSuspectBufferedCount+out.SpeedBufferedCount) * 100 / float64(out.SpeedSuccess))
+	}
+	out.SpeedSteadyTPSP50 = medianTPS(a.steady)
+	out.SpeedE2ETPSP50 = medianTPS(a.e2e)
+	out.SpeedTTFTP50MS = percentileInt64(a.ttft, 0.5)
+	out.SpeedTTFTP95MS = percentileInt64(a.ttft, 0.95)
+	return out
+}
+
+// TPSStats 的覆盖率与攒包次数均按选用的测速来源计算。
 type TPSStats struct {
 	TPS                  float64 `json:"tps"`
 	TPSP50               float64 `json:"tps_p50"`
@@ -83,6 +156,7 @@ type TPSStats struct {
 }
 
 type throughputGroup struct {
+	buffered                int
 	total                   int
 	rates                   []float64
 	weightedSum, durationUS float64
@@ -92,23 +166,26 @@ type throughputGroup struct {
 
 type livenessThroughput struct {
 	speed, live, legacy throughputGroup
-	suspect             int
+	standard            speedAccumulator
 }
 
 func (t *livenessThroughput) add(s storage.ProbeLivenessSample) {
 	group := &t.live
-	if s.MetricsVersion < 2 {
-		group = &t.legacy
-	} else if s.ProbeKind == storage.ProbeKindSpeed {
+	if s.ProbeKind == storage.ProbeKindSpeed {
 		group = &t.speed
+		t.standard.add(s)
+	} else if s.MetricsVersion < 2 {
+		group = &t.legacy
 	}
 	group.total++
 	reason := s.TPSInvalidReason
 	if s.StreamVerdict == "suspect_buffered" || reason == "suspect_buffered" {
-		t.suspect++
 		reason = "suspect_buffered"
 	} else if s.StreamVerdict == "buffered" {
 		reason = "buffered"
+	}
+	if reason == "suspect_buffered" || reason == "buffered" {
+		group.buffered++
 	}
 	if s.LegacyShortSpan() && reason == "" {
 		reason = "span_too_short"
@@ -146,7 +223,7 @@ func (t *livenessThroughput) add(s storage.ProbeLivenessSample) {
 func (t *livenessThroughput) stats() TPSStats {
 	group, source := &t.live, storage.ProbeKindLiveness
 	switch {
-	case len(t.speed.rates) > 0 || (t.speed.total > 0 && len(t.live.rates) == 0):
+	case t.speed.total > 0:
 		group, source = &t.speed, storage.ProbeKindSpeed
 	case t.live.total == 0 && t.legacy.total > 0:
 		group, source = &t.legacy, "legacy"
@@ -154,13 +231,12 @@ func (t *livenessThroughput) stats() TPSStats {
 		return TPSStats{}
 	}
 	n := len(group.rates)
-	stats := TPSStats{TPSSource: source, TPSValidSamples: n, TPSTotalSamples: group.total, SuspectBufferedCount: t.suspect}
+	stats := TPSStats{TPSSource: source, TPSValidSamples: n, TPSTotalSamples: group.total, SuspectBufferedCount: group.buffered}
 	if n == 0 {
 		stats.TPSInvalidReason = group.reason
 		return stats
 	}
-	sort.Float64s(group.rates)
-	stats.TPSP50 = round2((group.rates[(n-1)/2] + group.rates[n/2]) / 2)
+	stats.TPSP50 = medianTPS(group.rates)
 	stats.TPSWeighted = round2(group.weightedSum / group.durationUS)
 	stats.TPS = stats.TPSP50
 	// 仅有历史样本时保留旧接口的加权值。
@@ -274,6 +350,7 @@ func AggregateLiveness(samples []storage.ProbeLivenessSample, now time.Time, int
 		perf.AvgLatencyMS = latencySum / latencyCount
 	}
 	perf.TPSStats = throughput.stats()
+	perf.SpeedSummary = throughput.standard.summary()
 
 	for i := range buckets {
 		if buckets[i].SampleCount == 0 {
@@ -301,6 +378,7 @@ func round2(v float64) float64 {
 
 // PerformanceTrendPoint 分桶性能趋势单点（用于 6h / 24h / 7d 折线图与多目标对比）。
 type PerformanceTrendPoint struct {
+	SpeedSummary
 	Timestamp       time.Time `json:"timestamp"`
 	SampleCount     int       `json:"sample_count"`
 	SuccessCount    int       `json:"success_count"`
@@ -323,7 +401,7 @@ type PerformanceTrendSeries struct {
 func NormalizeTrendWindow(raw string) (window string, span time.Duration, bucket time.Duration, count int) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "6h":
-		return "6h", 6 * time.Hour, 10 * time.Minute, 36
+		return "6h", 6 * time.Hour, 15 * time.Minute, 24
 	case "7d":
 		return "7d", 7 * 24 * time.Hour, 3 * time.Hour, 56
 	default:
@@ -397,6 +475,7 @@ func AggregatePerformanceTrend(samples []storage.ProbeLivenessSample, windowRaw 
 			pt.AvgLatencyMS = b.latencySum / b.latencyCount
 		}
 		pt.TPSStats = b.throughput.stats()
+		pt.SpeedSummary = b.throughput.standard.summary()
 		points[i] = pt
 	}
 	return window, int(bucketDur / time.Minute), points

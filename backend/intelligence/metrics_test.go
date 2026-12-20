@@ -226,7 +226,7 @@ func TestAggregatePerformanceTrendWindowsAndP95(t *testing.T) {
 
 	// 校验 6h 与 7d 窗口以及非法窗口回退。
 	w6, m6, p6 := AggregatePerformanceTrend(samples, "6h", now)
-	if w6 != "6h" || m6 != 10 || len(p6) != 36 {
+	if w6 != "6h" || m6 != 15 || len(p6) != 24 {
 		t.Fatalf("unexpected 6h window: %s / %d / %d", w6, m6, len(p6))
 	}
 	w7, m7, p7 := AggregatePerformanceTrend(samples, "7d", now)
@@ -292,11 +292,13 @@ func TestSpeedSummaryAndTrendIsolation(t *testing.T) {
 		{ObservedAt: now, Success: true, MetricsVersion: 2, ProbeKind: "speed", VisibleSpanUS: 4_500_000, SteadySpanUS: 3_000_000, TPSQuality: "high", TPS: 200},
 		{ObservedAt: now, MetricsVersion: 2, ProbeKind: "speed"},
 	}
-	for _, n := range []int{2, 3} {
-		perf, _ := AggregateLiveness(samples[:n], now, time.Minute)
-		if perf.TPS != 458.33 || perf.TPSSource != "liveness" || perf.TPSTotalSamples != 1 || perf.SuspectBufferedCount != n-2 {
-			t.Fatalf("fallback %+v", perf)
-		}
+	liveOnly, _ := AggregateLiveness(samples[:2], now, time.Minute)
+	if liveOnly.TPS != 458.33 || liveOnly.TPSSource != "liveness" || liveOnly.SpeedTotal != 0 {
+		t.Fatalf("fallback %+v", liveOnly)
+	}
+	buffered, _ := AggregateLiveness(samples[:3], now, time.Minute)
+	if buffered.TPS != 0 || buffered.TPSSource != "speed" || buffered.TPSTotalSamples != 1 || buffered.SuspectBufferedCount != 1 || buffered.SpeedBufferedRate != 100 {
+		t.Fatalf("buffered %+v", buffered)
 	}
 	perf, strip := AggregateLiveness(samples, now, time.Minute)
 	if perf.TPS != 300 || perf.TPSP50 != 300 || perf.TPSWeighted != 266.67 || perf.TPSSource != "speed" || perf.TPSTotalSamples != 4 || perf.TPSValidSamples != 2 || perf.SuspectBufferedCount != 1 {
@@ -313,5 +315,38 @@ func TestSpeedSummaryAndTrendIsolation(t *testing.T) {
 	_, _, trend = AggregatePerformanceTrend(samples[2:], "6h", now)
 	if last := trend[len(trend)-1]; last.SampleCount != 0 || last.TPS != 300 {
 		t.Fatalf("speed-only %+v", last)
+	}
+}
+
+func TestSpeedQualityIndependentOfLiveness(t *testing.T) {
+	now := time.Now().UTC()
+	samples := []storage.ProbeLivenessSample{
+		{Success: true, StreamVerdict: "genuine_sse", TPSQuality: "high", TPS: 60, FirstTokenMS: 100, VisibleTokens: 120, LatencyMS: 2000},
+		{Success: true, StreamVerdict: "genuine_sse", TPSQuality: "high", TPS: 120, FirstTokenMS: 300, VisibleTokens: 100, LatencyMS: 1000},
+		{Success: true, StreamVerdict: "genuine_sse", TPSQuality: "normal", TPS: 999, FirstTokenMS: 200},
+		{Success: true, StreamVerdict: "buffered", VisibleTokens: 20, LatencyMS: 1000},
+		{Success: true, TPSInvalidReason: "suspect_buffered", VisibleTokens: 40, LatencyMS: 1000},
+		{Success: true, TPSInvalidReason: "insufficient_steady_window"},
+		{StreamVerdict: "buffered", FirstTokenMS: 999, VisibleTokens: 999, LatencyMS: 1},
+		{Success: true, StreamVerdict: "suspect_buffered"},
+	}
+	for i := range samples {
+		samples[i].ObservedAt = now
+		samples[i].MetricsVersion = 2
+		if i < len(samples)-1 {
+			samples[i].ProbeKind = storage.ProbeKindSpeed
+		}
+	}
+	want := SpeedSummary{
+		SpeedTotal: 7, SpeedSuccess: 6, SpeedGenuineCount: 3,
+		SpeedBufferedCount: 1, SpeedSuspectBufferedCount: 1, SpeedInsufficientSteadyCount: 1,
+		SpeedGenuineRate: 50, SpeedBufferedRate: 33.33,
+		SpeedSteadyTPSP50: 90, SpeedE2ETPSP50: 50, SpeedTTFTP50MS: 200, SpeedTTFTP95MS: 300,
+	}
+	perf, _ := AggregateLiveness(samples, now, time.Minute)
+	_, _, points := AggregatePerformanceTrend(samples, "6h", now)
+	last := points[len(points)-1]
+	if perf.SpeedSummary != want || last.SpeedSummary != want || perf.SuspectBufferedCount != 3 || last.SuspectBufferedCount != 3 {
+		t.Fatalf("summary %+v trend %+v", perf, last)
 	}
 }

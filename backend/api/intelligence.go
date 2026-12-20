@@ -5,11 +5,14 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/embed"
 	"github.com/bejix/upstream-ops/backend/intelligence"
+	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -236,6 +239,24 @@ func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": ov})
 	})
 
+	ig.GET("/targets/:id/samples", func(c *gin.Context) {
+		id, ok := parseRequiredUintParam(c, "id")
+		if !ok {
+			return
+		}
+		q, err := parseSampleQuery(c)
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		page, err := d.Intelligence.GetTargetSamples(id, q)
+		if err != nil {
+			failLookup(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": page})
+	})
+
 	ig.GET("/targets/:id/trend", func(c *gin.Context) {
 		id, ok := parseRequiredUintParam(c, "id")
 		if !ok {
@@ -399,6 +420,42 @@ func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(run.ArtifactSVG))
 	})
+}
+
+func parseSampleQuery(c *gin.Context) (storage.ProbeSampleQuery, error) {
+	q := storage.ProbeSampleQuery{
+		Kind:    c.DefaultQuery("kind", "all"),
+		Verdict: c.DefaultQuery("verdict", "all"),
+		Trigger: c.DefaultQuery("trigger", "all"),
+	}
+	if !slices.Contains([]string{"all", storage.ProbeKindSpeed, storage.ProbeKindLiveness}, q.Kind) ||
+		!slices.Contains([]string{"all", "genuine_sse", "buffered", "insufficient_steady_window", "failed"}, q.Verdict) ||
+		!slices.Contains([]string{"all", "auto", "manual"}, q.Trigger) {
+		return q, errors.New("invalid sample filter")
+	}
+	for key, dst := range map[string]*time.Time{"from": &q.From, "to": &q.To} {
+		if raw := c.Query(key); raw != "" {
+			t, err := time.Parse(time.RFC3339, raw)
+			if err != nil {
+				return q, errors.New("invalid RFC3339 time: " + key)
+			}
+			*dst = t.UTC()
+		}
+	}
+	if !q.From.IsZero() && !q.To.IsZero() && !q.From.Before(q.To) {
+		return q, errors.New("from must precede to")
+	}
+	limit, err := strconv.Atoi(c.DefaultQuery("limit", "100"))
+	if err != nil || limit < 1 {
+		return q, errors.New("invalid limit")
+	}
+	q.Limit = limit
+	before, err := strconv.ParseUint(c.DefaultQuery("before_id", "0"), 10, 63)
+	if err != nil {
+		return q, errors.New("invalid before_id")
+	}
+	q.BeforeID = uint(before)
+	return q, nil
 }
 
 func parseRequiredUintParam(c *gin.Context, name string) (uint, bool) {

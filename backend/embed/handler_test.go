@@ -392,10 +392,18 @@ func TestPublicLatestLivenessAndPelicanTokens(t *testing.T) {
 		{ErrorClass: "timeout", ErrorMessage: "private upstream response", ObservedAt: now},
 	} {
 		sample.TargetID = target.ID
+		sample.Trigger, sample.ServiceTier, sample.RequestIDShape = "manual", "private-tier", "uuid"
 		if err := intel.Liveness.Append(&sample); err != nil {
 			t.Fatal(err)
 		}
 		svc.InvalidateSnapshots()
+		for _, body := range []string{get(status, http.StatusOK), get(overview, http.StatusOK)} {
+			for _, field := range []string{"request_id_shape", "service_tier", "private-tier", `"trigger"`, "headers_ms", "first_visible_text_ms", "usage_estimated"} {
+				if strings.Contains(body, field) {
+					t.Fatalf("public diagnostics leak: %s", field)
+				}
+			}
+		}
 		raw := publicRow()["latest_liveness"]
 		var latest PublicLivenessLatest
 		wantError := sample.ErrorClass

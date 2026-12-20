@@ -105,6 +105,12 @@ const (
 
 // ProbeLivenessSample 主动测活与性能采样时间序列（用于 24h 指标与 60 分钟趋势条）。
 type ProbeLivenessSample struct {
+	HeadersMS          int64     `gorm:"not null;default:0" json:"headers_ms"`
+	FirstVisibleTextMS int64     `gorm:"not null;default:0" json:"first_visible_text_ms"`
+	ServiceTier        string    `gorm:"size:32;not null;default:''" json:"service_tier"`
+	RequestIDShape     string    `gorm:"size:24;not null;default:''" json:"request_id_shape"`
+	Trigger            string    `gorm:"size:16;not null;default:''" json:"trigger"`
+	UsageEstimated     bool      `gorm:"not null;default:false" json:"usage_estimated"`
 	ID                 uint      `gorm:"primaryKey" json:"id"`
 	TargetID           uint      `gorm:"not null;index:idx_liveness_target_observed" json:"target_id"`
 	ModelName          string    `gorm:"size:256;not null;default:''" json:"model_name"`

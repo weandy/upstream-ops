@@ -1241,6 +1241,12 @@ export interface DetectorConfigInput {
 }
 
 export interface ProbeLivenessSample {
+  headers_ms?: number
+  first_visible_text_ms?: number
+  service_tier?: string
+  request_id_shape?: string
+  trigger?: "auto" | "manual" | ""
+  usage_estimated?: boolean
   probe_kind?: "liveness" | "speed"
   metrics_version?: number
   visible_span_us?: number
@@ -1281,7 +1287,32 @@ export interface TPSStats {
   tps_invalid_reason?: string
 }
 
-export interface ProbePerformanceSummary extends TPSStats {
+export interface SpeedSummary {
+  speed_total: number
+  speed_success: number
+  speed_genuine_count: number
+  speed_suspect_buffered_count: number
+  speed_buffered_count: number
+  speed_insufficient_steady_count: number
+  speed_genuine_rate: number
+  speed_buffered_rate: number
+  speed_steady_tps_p50: number
+  speed_e2e_tps_p50: number
+  speed_ttft_p50_ms: number
+  speed_ttft_p95_ms: number
+}
+
+export interface ProbeSamplePage {
+  items: ProbeLivenessSample[]
+  has_more: boolean
+  next_before_id: number
+  summary: SpeedSummary & {
+    service_tier_counts: Record<string, number>
+    request_id_shape_counts: Record<string, number>
+  }
+}
+
+export interface ProbePerformanceSummary extends TPSStats, SpeedSummary {
   window: string
   sample_count: number
   success_count: number
@@ -1397,7 +1428,7 @@ export interface EmbedSiteInput {
 
 export type PerformanceTrendWindow = "6h" | "24h" | "7d"
 
-export interface PerformanceTrendPoint extends TPSStats {
+export interface PerformanceTrendPoint extends TPSStats, SpeedSummary {
   timestamp: string
   sample_count: number
   success_count: number

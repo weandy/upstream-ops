@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,6 +110,9 @@ type Turn struct {
 
 // Response 一次探测的结构化结果（含延迟、首字、速率与思考分离文本）。
 type Response struct {
+	HeadersMS              int64     `json:"headers_ms,omitempty"`
+	ServiceTier            string    `json:"service_tier,omitempty"`
+	RequestIDShape         string    `json:"request_id_shape,omitempty"`
 	Content                string    `json:"content"`
 	Reasoning              string    `json:"reasoning,omitempty"`
 	Complete               bool      `json:"complete"`
@@ -351,22 +355,26 @@ func (c *Client) Complete(ctx context.Context, req Request) (response *Response,
 			ErrorMessage: truncateString(err.Error(), 500),
 		}, err
 	}
+	headersMS := max(1, time.Since(started).Milliseconds())
 	defer httpResp.Body.Close()
+	shape := requestIDShape(httpResp.Header)
 
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64*1024))
 		latency := time.Since(started).Milliseconds()
 		errClass := classifyHTTPStatus(httpResp.StatusCode)
-		msg := extractErrorMessage(errBody, httpResp.Status)
+		msg := redactEchoedValues(extractErrorMessage(errBody, httpResp.Status), httpResp.Header, req.APIKey)
 		param, code := extractHTTPErrorFields(errBody)
 		res := &Response{
-			HTTPStatus:    httpResp.StatusCode,
-			LatencyMS:     latency,
-			ErrorClass:    errClass,
-			ErrorMessage:  msg,
-			ErrorParam:    param,
-			ErrorCode:     code,
-			RetryAfterSec: parseRetryAfterSeconds(httpResp.Header.Get("Retry-After"), time.Now()),
+			HeadersMS:      headersMS,
+			RequestIDShape: shape,
+			HTTPStatus:     httpResp.StatusCode,
+			LatencyMS:      latency,
+			ErrorClass:     errClass,
+			ErrorMessage:   msg,
+			ErrorParam:     param,
+			ErrorCode:      code,
+			RetryAfterSec:  parseRetryAfterSeconds(httpResp.Header.Get("Retry-After"), time.Now()),
 		}
 		return res, fmt.Errorf("HTTP %d: %s", httpResp.StatusCode, msg)
 	}
@@ -381,6 +389,12 @@ func (c *Client) Complete(ctx context.Context, req Request) (response *Response,
 	if res == nil {
 		res = &Response{LatencyMS: time.Since(started).Milliseconds()}
 	}
+	res.HeadersMS = headersMS
+	res.RequestIDShape = shape
+	res.ErrorMessage = redactEchoedValues(res.ErrorMessage, httpResp.Header, req.APIKey)
+	if redactEchoedValues(res.ServiceTier, httpResp.Header, req.APIKey) != res.ServiceTier {
+		res.ServiceTier = ""
+	}
 	res.HTTPStatus = httpResp.StatusCode
 	if err != nil {
 		if res.ErrorClass == "" {
@@ -394,6 +408,43 @@ func (c *Client) Complete(ctx context.Context, req Request) (response *Response,
 
 	finalizeResponseMetrics(res)
 	return res, nil
+}
+
+var (
+	uuidPattern  = regexp.MustCompile("^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$")
+	hex32Pattern = regexp.MustCompile("^[[:xdigit:]]{32}$")
+)
+
+// 部分网关在错误正文中回显请求标识或凭证。
+func redactEchoedValues(value string, header http.Header, apiKey string) string {
+	if value == "" {
+		return ""
+	}
+	for _, raw := range []string{apiKey, header.Get("X-Request-ID"), header.Get("X-OneAPI-Request-ID")} {
+		if raw != "" {
+			value = strings.ReplaceAll(value, raw, "[redacted]")
+		}
+	}
+	return value
+}
+
+func requestIDShape(header http.Header) string {
+	id := strings.TrimSpace(header.Get("X-Request-ID"))
+	if id == "" {
+		id = strings.TrimSpace(header.Get("X-OneAPI-Request-ID"))
+	}
+	switch {
+	case id == "":
+		return ""
+	case uuidPattern.MatchString(id):
+		return "uuid"
+	case strings.HasPrefix(id, "req_"):
+		return "req_ts"
+	case hex32Pattern.MatchString(id):
+		return "hex32"
+	default:
+		return "other"
+	}
 }
 
 // 未声明 SSE 的上游也可能返回事件流。在整包读取前识别，保留原有的保守测速口径。

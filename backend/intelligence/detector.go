@@ -208,7 +208,7 @@ func (LivenessDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 	}
 	llmReq.ExplicitMaxTokens = llmReq.ExplicitMaxTokens || p.MaxTokens > 0
 	llmReq.MaxTokens = effectiveDetectorBudget(p.MaxTokens, llmReq.MaxTokens, defaultLivenessMaxTokens)
-	sample, retryAfter, err := runLivenessProbeDetailed(ctx, client, llmReq, req.TargetID)
+	sample, retryAfter, err := runLivenessProbeDetailed(ctx, client, llmReq, req.TargetID, req.Manual)
 	if err != nil {
 		return nil, err
 	}

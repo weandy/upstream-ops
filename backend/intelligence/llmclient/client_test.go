@@ -36,9 +36,11 @@ func TestOpenAIChatStreamSuccessAndReasoningStripping(t *testing.T) {
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Request-ID", "req_example")
+		w.Header().Set("X-OneAPI-Request-ID", "other")
 		flusher := w.(http.Flusher)
 		chunks := []string{
-			`data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"let me think: 20+1"},"finish_reason":null}]}`,
+			`data: {"service_tier":"default","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"let me think: 20+1"},"finish_reason":null}]}`,
 			`data: {"choices":[{"index":0,"delta":{"content":"21"},"finish_reason":null}]}`,
 			`data: {"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}`,
 			`data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":20}}`,
@@ -69,6 +71,9 @@ func TestOpenAIChatStreamSuccessAndReasoningStripping(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Complete failed: %v", err)
+	}
+	if resp.HeadersMS < 1 || resp.RequestIDShape != "req_ts" || resp.ServiceTier != "default" {
+		t.Fatal("missing chat diagnostics")
 	}
 	if !resp.Complete {
 		t.Fatalf("expected Complete=true, got false (errClass=%s)", resp.ErrorClass)
@@ -556,12 +561,13 @@ func TestStreamTruncationAndHTTPErrorClassification(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(fmt.Sprintf("http_%d", tc.status), func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Request-ID", "req_echo")
 				w.WriteHeader(tc.status)
 				if tc.status == 502 {
 					_, _ = w.Write([]byte(`{"title":"Error 502: Bad gateway","detail":"origin overloaded"}`))
 					return
 				}
-				_, _ = w.Write([]byte(`{"error":{"message":"upstream error"}}`))
+				_, _ = w.Write([]byte(`{"error":{"message":"upstream error req_echo sk-test"}}`))
 			}))
 			defer srv.Close()
 
@@ -576,7 +582,10 @@ func TestStreamTruncationAndHTTPErrorClassification(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected error for HTTP %d", tc.status)
 			}
-			if resp == nil || resp.HTTPStatus != tc.status || resp.ErrorClass != tc.want {
+			if resp == nil || resp.HeadersMS < 1 || resp.RequestIDShape != "req_ts" || strings.Contains(resp.ErrorMessage, "req_echo") || strings.Contains(err.Error(), "sk-test") {
+				t.Fatal("unsafe or missing HTTP failure diagnostics")
+			}
+			if resp.HTTPStatus != tc.status || resp.ErrorClass != tc.want {
 				t.Fatalf("unexpected error classification: resp=%+v want=%s", resp, tc.want)
 			}
 		})
@@ -919,5 +928,22 @@ func TestVisibleCadence(t *testing.T) {
 				t.Fatalf("verdict: %s", res.StreamVerdict)
 			}
 		})
+	}
+}
+
+func TestDiagnosticShapesAndResponsesTier(t *testing.T) {
+	for raw, want := range map[string]string{"": "", "12345678-abcd-ABCD-0000-123456789012": "uuid", "12345678-abcd-ABCD-0000-12345678901g": "other", strings.Repeat("A", 32): "hex32", "req_test": "req_ts"} {
+		h := http.Header{}
+		h.Set("X-OneAPI-Request-ID", raw)
+		if got := requestIDShape(h); got != want {
+			t.Fatalf("shape = %q, want %q", got, want)
+		}
+	}
+	for _, event := range []string{"response.created", "response.completed"} {
+		stream := fmt.Sprintf(`data: {"type":"%s","response":{"service_tier":"%s"}}`+"\n\n", event, strings.Repeat("层", 35))
+		res, err := readSSEStream(strings.NewReader(stream), storage.ProbeProtocolOpenAIResponses, time.Now(), false)
+		if err != nil || res.ServiceTier != strings.Repeat("层", 32) {
+			t.Fatalf("%s: tier extraction failed: %v", event, err)
+		}
 	}
 }

@@ -1144,7 +1144,7 @@ func TestIndependentSpeedSchedule(t *testing.T) {
 			t.Fatalf("schedule %+v %v", cfg, err)
 		}
 		rows, err := svc.Liveness.ListRecentByTarget(id, 3)
-		if err != nil || len(rows) != 1 || rows[0].ProbeKind != "speed" || rows[0].MetricsVersion != 2 ||
+		if err != nil || len(rows) != 1 || rows[0].ProbeKind != "speed" || rows[0].Trigger != "auto" || rows[0].MetricsVersion != 2 ||
 			rows[0].VisibleSpanUS != 2_500_000 || rows[0].ReasoningTokens != 20 || rows[0].TPSQuality != "high" ||
 			rows[0].Peak200Ratio != 0.12 || rows[0].DeliveryGroupCount != 23 || rows[0].SteadySpanUS != 1_600_000 {
 			t.Fatalf("samples %+v %v", rows, err)
@@ -1155,7 +1155,7 @@ func TestIndependentSpeedSchedule(t *testing.T) {
 		}
 	}
 	sample, err := svc.RunSpeedNow(ctx, ids[2], "")
-	if err != nil || sample.ProbeKind != "speed" || len(stub.reqs) != 3 {
+	if err != nil || sample.ProbeKind != "speed" || sample.Trigger != "manual" || len(stub.reqs) != 3 {
 		t.Fatalf("manual %+v %v", sample, err)
 	}
 	cfgs, err := svc.SaveTargetDetectors(ids[2], []DetectorConfigInput{{

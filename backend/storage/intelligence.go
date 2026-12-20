@@ -378,6 +378,79 @@ func (r *ProbeLivenessSamples) Append(s *ProbeLivenessSample) error {
 	return r.db.Create(s).Error
 }
 
+type ProbeSampleQuery struct {
+	Kind, Verdict, Trigger string
+	From, To               time.Time
+	Limit                  int
+	BeforeID               uint
+}
+
+// 时间范围左闭右开，直接按目标与 UTC 时间过滤，保留复合索引的范围查找。
+func (r *ProbeLivenessSamples) sampleRange(targetID uint, q ProbeSampleQuery) *gorm.DB {
+	db := r.db.Where("target_id = ?", targetID)
+	if !q.From.IsZero() {
+		db = db.Where("observed_at >= ?", q.From.UTC())
+	}
+	if !q.To.IsZero() {
+		db = db.Where("observed_at < ?", q.To.UTC())
+	}
+	if q.Trigger == "manual" || q.Trigger == "auto" {
+		db = db.Where(map[string]any{"trigger": q.Trigger})
+	}
+	return db
+}
+
+// ListSpeedMetrics 只读取时段汇总需要的测速列，独立于明细的判定筛选和翻页位置。
+func (r *ProbeLivenessSamples) ListSpeedMetrics(targetID uint, q ProbeSampleQuery) ([]ProbeLivenessSample, error) {
+	if q.Kind == ProbeKindLiveness {
+		return nil, nil
+	}
+	var rows []ProbeLivenessSample
+	err := r.sampleRange(targetID, q).Where("probe_kind = ?", ProbeKindSpeed).
+		Select("success, stream_verdict, tps_invalid_reason, tps_quality, tps, visible_tokens, latency_ms, first_token_ms, service_tier, request_id_shape").Find(&rows).Error
+	return rows, err
+}
+
+func (r *ProbeLivenessSamples) ListSamplePage(targetID uint, q ProbeSampleQuery) ([]ProbeLivenessSample, bool, error) {
+	db := r.sampleRange(targetID, q)
+	switch q.Kind {
+	case ProbeKindSpeed:
+		db = db.Where("probe_kind = ?", ProbeKindSpeed)
+	case ProbeKindLiveness:
+		db = db.Where("probe_kind <> ?", ProbeKindSpeed)
+	}
+	switch q.Verdict {
+	case "failed":
+		db = db.Where("success = ?", false)
+	case "genuine_sse":
+		db = db.Where("success = ? AND stream_verdict = ?", true, q.Verdict)
+	case "buffered":
+		db = db.Where("success = ? AND (stream_verdict IN ? OR tps_invalid_reason = ?)", true, []string{"suspect_buffered", "buffered"}, "suspect_buffered")
+	case "insufficient_steady_window":
+		db = db.Where("success = ? AND tps_invalid_reason = ? AND stream_verdict NOT IN ?", true, q.Verdict, []string{"suspect_buffered", "buffered"})
+	}
+	if q.BeforeID != 0 {
+		// 并发探测可能先发后到，主键大小不能代表采样先后。
+		var cursor ProbeLivenessSample
+		if err := r.db.Select("observed_at").Where("target_id = ? AND id = ?", targetID, q.BeforeID).First(&cursor).Error; err != nil {
+			return nil, false, err
+		}
+		db = db.Where("(observed_at, id) < (?, ?)", cursor.ObservedAt, q.BeforeID)
+	}
+	limit := min(q.Limit, 500)
+	if limit <= 0 {
+		limit = 100
+	}
+	rows := []ProbeLivenessSample{}
+	if err := db.Order("observed_at DESC, id DESC").Limit(limit + 1).Find(&rows).Error; err != nil {
+		return nil, false, err
+	}
+	if len(rows) > limit {
+		return rows[:limit], true, nil
+	}
+	return rows, false, nil
+}
+
 func (r *ProbeLivenessSamples) ListByTargetSince(targetID uint, since time.Time) ([]ProbeLivenessSample, error) {
 	var list []ProbeLivenessSample
 	if err := r.db.Where("target_id = ? AND observed_at >= ?", targetID, since).

@@ -699,7 +699,7 @@ func (s *Service) runProbeNow(ctx context.Context, targetID uint, modelOverride,
 		ProxyURL:     ep.ProxyURL,
 		Timeout:      time.Duration(timeoutSec) * time.Second,
 		MaxTokens:    maxTokens,
-	}, target.ID)
+	}, target.ID, manual)
 
 	if err != nil {
 		return nil, err
@@ -801,6 +801,51 @@ type TargetCompareResult struct {
 	Window        string              `json:"window"`
 	BucketMinutes int                 `json:"bucket_minutes"`
 	Items         []TargetCompareItem `json:"items"`
+}
+
+// 指纹分布仅供后台样本查询使用，公共性能汇总不持有这些字段。
+type SampleRangeSummary struct {
+	SpeedSummary
+	ServiceTierCounts    map[string]int `json:"service_tier_counts"`
+	RequestIDShapeCounts map[string]int `json:"request_id_shape_counts"`
+}
+
+type ProbeSamplePage struct {
+	Items        []storage.ProbeLivenessSample `json:"items"`
+	HasMore      bool                          `json:"has_more"`
+	NextBeforeID uint                          `json:"next_before_id"`
+	Summary      SampleRangeSummary            `json:"summary"`
+}
+
+func (s *Service) GetTargetSamples(targetID uint, q storage.ProbeSampleQuery) (*ProbeSamplePage, error) {
+	if _, err := s.Targets.FindByID(targetID); err != nil {
+		return nil, err
+	}
+	items, more, err := s.Liveness.ListSamplePage(targetID, q)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.Liveness.ListSpeedMetrics(targetID, q)
+	if err != nil {
+		return nil, err
+	}
+	var acc speedAccumulator
+	summary := SampleRangeSummary{ServiceTierCounts: map[string]int{}, RequestIDShapeCounts: map[string]int{}}
+	for _, row := range rows {
+		acc.add(row)
+		if row.ServiceTier != "" {
+			summary.ServiceTierCounts[row.ServiceTier]++
+		}
+		if row.RequestIDShape != "" {
+			summary.RequestIDShapeCounts[row.RequestIDShape]++
+		}
+	}
+	summary.SpeedSummary = acc.summary()
+	page := &ProbeSamplePage{Items: items, HasMore: more, Summary: summary}
+	if more {
+		page.NextBeforeID = items[len(items)-1].ID
+	}
+	return page, nil
 }
 
 // GetTargetPerformanceTrend 查询单个目标在 6h / 24h / 7d 窗口下的分桶性能趋势。

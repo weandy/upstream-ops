@@ -118,6 +118,8 @@ func TestLivenessGenerationDurationMigration(t *testing.T) {
 	samples, err := repo.ListByTargetSince(1, at.Add(-time.Second))
 	if err != nil || len(samples) != 2 || samples[0].GenerationMS != 0 || samples[0].TPS != 50 || samples[0].TPSInvalidReason != "" ||
 		samples[0].ProbeKind != ProbeKindLiveness || samples[0].MetricsVersion != 0 || samples[0].VisibleSpanUS != 0 ||
+		samples[0].HeadersMS != 0 || samples[0].FirstVisibleTextMS != 0 || samples[0].ServiceTier != "" ||
+		samples[0].RequestIDShape != "" || samples[0].Trigger != "" || samples[0].UsageEstimated ||
 		samples[0].Peak200Ratio != 0 || samples[0].DeliveryGroupCount != 0 || samples[0].SteadySpanUS != 0 ||
 		samples[1].ProbeKind != ProbeKindSpeed || samples[1].MetricsVersion != 2 || samples[1].VisibleSpanUS != 200123 || samples[1].StreamVerdict != "genuine_sse" ||
 		samples[1].GenerationMS != 200 || samples[1].TPS != 100 {

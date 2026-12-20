@@ -69,6 +69,8 @@ import {
   TPSMetric,
   tpsReason,
 } from "@/components/intelligence/shared"
+import { referenceTPS } from "@/lib/speed"
+import { SpeedHistory } from "@/components/intelligence/speed-history"
 import { PerformanceTrendChart } from "@/components/intelligence/performance-trend-chart"
 import { cn } from "@/lib/utils"
 
@@ -159,7 +161,7 @@ export function HistoryDrawer({
       )
       if (seq !== requestSeq.current) return
       setOverview(ov)
-      if (detector === "liveness") {
+      if (detector === "liveness" || detector === "speed") {
         setRuns([])
         setRunsFor("")
         return
@@ -385,6 +387,7 @@ export function HistoryDrawer({
                   <Activity className="size-3.5" />
                   主动测活
                 </TabsTrigger>
+                <TabsTrigger value="speed" className="text-xs">标准测速</TabsTrigger>
                 <TabsTrigger value="candy" className="gap-1.5 text-xs">
                   <BrainCircuit className="size-3.5" />
                   Candy
@@ -408,7 +411,7 @@ export function HistoryDrawer({
               </TabsList>
 
               <div className="flex items-center gap-2">
-                {tab === "liveness" && (
+                {(tab === "liveness" || tab === "speed") && (
                   <Button
                     type="button"
                     size="sm"
@@ -421,7 +424,7 @@ export function HistoryDrawer({
                     {runningKey === "speed" ? "测速中..." : "立即测速"}
                   </Button>
                 )}
-                <Button
+                {tab !== "speed" && <Button
                   type="button"
                   size="sm"
                   variant="outline"
@@ -439,11 +442,14 @@ export function HistoryDrawer({
                       ? `探测中 ${formatRunElapsed(runningJob.elapsed_ms)}`
                       : "探测中..."
                     : tab === "liveness" ? "立即测活" : "立即测本项"}
-                </Button>
+                </Button>}
               </div>
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+              <TabsContent value="speed" className="mt-0">
+                {target && <SpeedHistory key={target.id} targetID={target.id} refreshKey={trendRefreshKey} />}
+              </TabsContent>
               <TabsContent value="liveness" className="mt-0 space-y-3">
                 {target ? (
                   <PerformanceTrendChart
@@ -739,10 +745,8 @@ export function HistoryDrawer({
 
 function SampleTPS({ sample }: { sample: ProbeLivenessSample }) {
   const suspect = sample.stream_verdict === "suspect_buffered" || sample.tps_invalid_reason === "suspect_buffered"
-  const referenceTPS = suspect && sample.visible_tokens && sample.latency_ms > 0
-    ? sample.visible_tokens * 1000 / sample.latency_ms : 0
-  const reference = referenceTPS > 0
-    ? `端到端参考吞吐 ${sample.tps_invalid_reason === "estimated_usage" ? "约 " : ""}${referenceTPS.toFixed(1)} tok/s` : ""
+  const rate = referenceTPS(sample)
+  const reference = rate ? `端到端参考吞吐 ${rate} tok/s` : ""
   const delivery = sample.delivery_group_count && sample.peak200_ratio != null
     ? `Peak200 ${(sample.peak200_ratio * 100).toFixed(1)}% · ${sample.delivery_group_count} 组` : ""
   const details = sample.visible_chunk_count ? [

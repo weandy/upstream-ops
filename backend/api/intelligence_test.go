@@ -31,14 +31,19 @@ func (apiStubLLM) Complete(_ context.Context, req llmclient.Request) (*llmclient
 		content = "```svg\n<svg viewBox=\"0 0 100 100\" xmlns=\"http://www.w3.org/2000/svg\"><circle cx=\"50\" cy=\"50\" r=\"20\"/></svg>\n```"
 	}
 	return &llmclient.Response{
-		Content:      content,
-		Complete:     true,
-		HTTPStatus:   200,
-		FirstTokenMS: 420,
-		LatencyMS:    1220,
-		OutputTokens: 16,
-		TPS:          20,
-		ErrorClass:   llmclient.ErrorClassOK,
+		Content:            content,
+		Complete:           true,
+		HTTPStatus:         200,
+		FirstTokenMS:       420,
+		HeadersMS:          12,
+		FirstVisibleTextMS: 430,
+		ServiceTier:        "priority",
+		RequestIDShape:     "hex32",
+		UsageEstimated:     true,
+		LatencyMS:          1220,
+		OutputTokens:       16,
+		TPS:                20,
+		ErrorClass:         llmclient.ErrorClassOK,
 	}, nil
 }
 
@@ -137,6 +142,68 @@ func TestIntelligenceTargetsHTTPAPI(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"probe_kind":"speed"`) || !strings.Contains(rec.Body.String(), `"metrics_version":2`) {
 		t.Fatalf("POST speed status=%d body=%s", rec.Code, rec.Body.String())
 	}
+
+	t.Run("sample history", func(t *testing.T) {
+		const path = "/api/intelligence/targets/1/samples?"
+		fetch := func(query string) intelligence.ProbeSamplePage {
+			t.Helper()
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+query, nil))
+			var resp struct {
+				Data intelligence.ProbeSamplePage `json:"data"`
+			}
+			if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &resp) != nil {
+				t.Fatalf("GET samples %s: %d %s", query, rec.Code, rec.Body.String())
+			}
+			return resp.Data
+		}
+		manual := fetch("trigger=manual")
+		if len(manual.Items) != 2 || manual.Summary.SpeedTotal != 1 {
+			t.Fatal(manual)
+		}
+		for _, s := range manual.Items {
+			if s.HeadersMS != 12 || s.FirstVisibleTextMS != 430 || s.ServiceTier != "priority" || s.RequestIDShape != "hex32" || !s.UsageEstimated || s.Trigger != "manual" {
+				t.Fatal("manual diagnostics missing")
+			}
+		}
+		at := time.Date(2024, 1, 1, 1, 0, 0, 0, time.UTC)
+		rows := []storage.ProbeLivenessSample{
+			{Success: true, StreamVerdict: "buffered", ObservedAt: at.Add(time.Hour)},
+			{Success: true, StreamVerdict: "genuine_sse", ObservedAt: at.Add(time.Hour)},
+			{Success: true, TPSInvalidReason: "suspect_buffered", ObservedAt: at},
+			{Success: true, StreamVerdict: "buffered", ObservedAt: at.Add(9 * time.Hour)},
+			{ObservedAt: at},
+		}
+		for i := range rows {
+			s := &rows[i]
+			s.TargetID, s.ProbeKind, s.Trigger, s.ServiceTier, s.RequestIDShape = 1, "speed", "auto", "default", "uuid"
+			if err := intelSvc.Liveness.Append(s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const span = "kind=speed&trigger=auto&from=2024-01-01T09:00:00%2B08:00&to=2024-01-01T18:00:00%2B08:00&limit=1"
+		first := fetch(span)
+		if !first.HasMore || len(first.Items) != 1 || first.NextBeforeID != rows[1].ID ||
+			first.Summary.SpeedTotal != 4 || first.Summary.SpeedSuccess != 3 ||
+			first.Summary.ServiceTierCounts["default"] != 4 || first.Summary.RequestIDShapeCounts["uuid"] != 4 {
+			t.Fatal(first)
+		}
+		second := fetch(fmt.Sprintf("%s&before_id=%d", span, first.NextBeforeID))
+		if len(second.Items) != 1 || second.Items[0].ID != rows[0].ID {
+			t.Fatal(second)
+		}
+		buffered := fetch(fmt.Sprintf("%s&verdict=buffered&before_id=%d", span, second.NextBeforeID))
+		if buffered.HasMore || len(buffered.Items) != 1 || buffered.Items[0].ID != rows[2].ID || buffered.Summary.SpeedTotal != 4 || buffered.Summary.SpeedBufferedRate != 66.67 {
+			t.Fatal(buffered)
+		}
+		for _, query := range []string{"limit=-1", "before_id=x", "kind=bad", "trigger=bad", "verdict=bad", "from=bad", "from=2025-01-01T00:00:00Z&to=2024-12-31T00:00:00Z"} {
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+query, nil))
+			if rec.Code != 400 {
+				t.Fatalf("invalid query %s: %d", query, rec.Code)
+			}
+		}
+	})
 
 	// 4. 读取单目标总览
 	rec = httptest.NewRecorder()
@@ -305,7 +372,7 @@ func TestIntelligencePluginWorkflowAndArtifactSandboxAPI(t *testing.T) {
 	// 8. 读取单目标性能趋势与多目标横向对比接口。
 	rec = httptest.NewRecorder()
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intelligence/targets/1/trend?window=6h", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"bucket_minutes":10`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"bucket_minutes":15`) {
 		t.Fatalf("GET trend failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 

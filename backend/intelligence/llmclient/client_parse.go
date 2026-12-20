@@ -56,6 +56,13 @@ func (res *Response) summarizeGaps(gaps []int64) {
 	res.Sub5msBurstRatio = float64(bursts) / float64(n)
 }
 
+func (res *Response) captureServiceTier(obj map[string]any) {
+	tier := []rune(strings.TrimSpace(asString(obj["service_tier"])))
+	if len(tier) > 0 {
+		res.ServiceTier = string(tier[:min(len(tier), 32)])
+	}
+}
+
 func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) (*Response, error) {
 	reader := &timedSSEReader{Reader: r}
 	sc := bufio.NewScanner(reader)
@@ -157,6 +164,9 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 		switch proto {
 		case storage.ProbeProtocolOpenAIResponses:
 			switch ev {
+			case "response.created":
+				respObj, _ := obj["response"].(map[string]any)
+				res.captureServiceTier(respObj)
 			case "response.output_text.delta":
 				if delta, _ := obj["delta"].(string); delta != "" {
 					markOutput()
@@ -170,6 +180,7 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 				}
 			case "response.completed", "response.done":
 				respObj, _ := obj["response"].(map[string]any)
+				res.captureServiceTier(respObj)
 				status := ""
 				if respObj != nil {
 					status = strings.ToLower(strings.TrimSpace(asString(respObj["status"])))
@@ -235,6 +246,7 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 			}
 
 		default: // openai_chat
+			res.captureServiceTier(obj)
 			if errObj, _ := obj["error"].(map[string]any); errObj != nil {
 				streamErrMsg = extractNestedError(obj, "upstream stream error")
 				terminalOK = false
@@ -399,6 +411,9 @@ func parseNonStreamJSON(raw []byte, proto string, started time.Time) *Response {
 		return res
 	}
 
+	if proto != storage.ProbeProtocolAnthropic {
+		res.captureServiceTier(obj)
+	}
 	var rawContent, rawReasoning string
 	switch proto {
 	case storage.ProbeProtocolOpenAIResponses:

@@ -22,11 +22,11 @@ const (
 
 // RunLivenessProbe 执行一次主动流式测活，返回可直接落库的采样记录与上游建议退避秒数（如 429 Retry-After）。
 func RunLivenessProbe(ctx context.Context, client LLMClient, req llmclient.Request, targetID uint) *storage.ProbeLivenessSample {
-	sample, _, _ := runLivenessProbeDetailed(ctx, client, req, targetID)
+	sample, _, _ := runLivenessProbeDetailed(ctx, client, req, targetID, true)
 	return sample
 }
 
-func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclient.Request, targetID uint) (*storage.ProbeLivenessSample, int, error) {
+func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclient.Request, targetID uint, manual bool) (*storage.ProbeLivenessSample, int, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		req.Prompt = DefaultLivenessPrompt
 	}
@@ -50,7 +50,16 @@ func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclie
 		ModelName:      req.Model,
 		ObservedAt:     now,
 	}
+	sample.Trigger = "auto"
+	if manual {
+		sample.Trigger = "manual"
+	}
 	if resp != nil {
+		sample.HeadersMS = resp.HeadersMS
+		sample.FirstVisibleTextMS = resp.FirstVisibleTextMS
+		sample.ServiceTier = resp.ServiceTier
+		sample.RequestIDShape = resp.RequestIDShape
+		sample.UsageEstimated = resp.UsageEstimated
 		sample.HTTPStatus = resp.HTTPStatus
 		sample.ErrorClass = resp.ErrorClass
 		sample.ErrorMessage = resp.ErrorMessage
