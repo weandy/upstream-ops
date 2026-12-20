@@ -239,6 +239,12 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 				fwdErr = res.Err
 				streamCommitted = res.Committed
 				streamTokens = res.Tokens
+				if res.BillingInput.RequestCount > 0 {
+					usageMeta.BillingInput.RequestCount = res.BillingInput.RequestCount
+				}
+				if res.BillingInput.SizeTier != "" {
+					usageMeta.BillingInput.SizeTier = res.BillingInput.SizeTier
+				}
 				streamErr = res.StreamErr
 				clientDisconnected = res.ClientDisconnected
 			} else {
@@ -252,7 +258,6 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 			// 客户端在 commit 后、终端帧交付前断开：记 success=true + error_type=client。
 			// 若已写出 [DONE]/message_stop 后客户端才关连接，forwardStream 会清掉 client 标记，记普通成功。
 			if stream && streamCommitted {
-				usageMeta.BillingInput = billingInputWithResponse(billingInput, respBody)
 				onlyClientDisconnect := rt.isClientDisconnectAfterCommit(clientDisconnected, streamErr)
 				// 仅客户端断开仍算业务成功；真实 stream 错误才算失败。
 				success := streamErr == nil || onlyClientDisconnect

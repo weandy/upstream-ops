@@ -1,6 +1,11 @@
 package gateway
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/bejix/upstream-ops/backend/config"
+)
 
 func TestParseCacheWriteUsage(t *testing.T) {
 	for _, tc := range []struct {
@@ -70,5 +75,27 @@ func TestCacheUsageFieldPresence(t *testing.T) {
 				t.Fatalf("unexpected presence or counts: %+v", got)
 			}
 		})
+	}
+}
+
+func TestSSEUsageLargeCompletionAndOversizedEventRecovery(t *testing.T) {
+	const limit = config.DefaultGatewayStreamMaxLineBytes
+	start := "data: {\"usage\":{\"input_tokens\":1,\"cached_tokens\":9}}\n\n"
+	prefix := `data: {"type":"response.completed","response":{"encrypted_content":"`
+	suffix := `","usage":{"input_tokens":27,"output_tokens":24000,"output_tokens_details":{"reasoning_tokens":20000}}}}`
+	completed := prefix + strings.Repeat("x", limit-len(prefix)-len(suffix)) + suffix
+	got := ParseOpenAISSEUsage([]byte(start + completed + "\r\n\r\n"))
+	if got.InputTokens != 27 || got.OutputTokens != 24000 || got.ReasoningTokens != 20000 || got.CacheReadTokens != 9 {
+		t.Fatalf("large response.completed usage=%+v", got)
+	}
+
+	// 超限事件中的其他 data 也要丢弃，随后仍能合并多行 JSON，兼容末尾无空行。
+	tail := "data: {\"usage\":{\r\ndata: \"input_tokens\":12,\"output_tokens\":34}}"
+	stream := []byte(start + completed + "x\ndata: {\"usage\":{\"cached_tokens\":100}}\n\n" + tail)
+	for _, parse := range []func([]byte) UsageTokens{ParseOpenAISSEUsage, ParseAnthropicSSEUsage} {
+		got = parse(stream)
+		if got.InputTokens != 12 || got.OutputTokens != 34 || got.CacheReadTokens != 9 {
+			t.Fatalf("missing usage after oversized event: %+v", got)
+		}
 	}
 }

@@ -36,24 +36,29 @@ func billingInputFromRequest(path string, body []byte) BillingInput {
 
 func billingInputWithResponse(input BillingInput, body []byte) BillingInput {
 	for _, raw := range responseJSONObjects(body) {
-		if data, ok := raw["data"].([]any); ok && len(data) > 0 {
-			input.RequestCount = len(data)
+		input = billingInputWithResponseObject(input, raw)
+	}
+	return input
+}
+
+func billingInputWithResponseObject(input BillingInput, raw map[string]any) BillingInput {
+	if data, ok := raw["data"].([]any); ok && len(data) > 0 {
+		input.RequestCount = len(data)
+	}
+	response, _ := raw["response"].(map[string]any)
+	if response == nil {
+		response = raw
+	}
+	if count, size := responsesImageOutputCount(response); count > 0 {
+		input.RequestCount = count
+		if size != "" {
+			input.SizeTier = size
 		}
-		response, _ := raw["response"].(map[string]any)
-		if response == nil {
-			response = raw
-		}
-		if count, size := responsesImageOutputCount(response); count > 0 {
-			input.RequestCount = count
-			if size != "" {
-				input.SizeTier = size
-			}
-		}
-		if usage, _ := response["tool_usage"].(map[string]any); usage != nil {
-			if imageGen, _ := usage["image_gen"].(map[string]any); imageGen != nil {
-				if count := jsonInt(imageGen["images"]); count > 0 {
-					input.RequestCount = count
-				}
+	}
+	if usage, _ := response["tool_usage"].(map[string]any); usage != nil {
+		if imageGen, _ := usage["image_gen"].(map[string]any); imageGen != nil {
+			if count := jsonInt(imageGen["images"]); count > 0 {
+				input.RequestCount = count
 			}
 		}
 	}

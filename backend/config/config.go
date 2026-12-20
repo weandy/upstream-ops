@@ -376,7 +376,7 @@ type GatewayConfig struct {
 	StreamKeepaliveSeconds int `mapstructure:"streamKeepaliveSeconds" yaml:"streamKeepaliveSeconds" json:"streamKeepaliveSeconds"`
 	// StreamIdleTimeoutSeconds 上游 SSE 收到有效数据后的最大空闲时长（秒）。
 	StreamIdleTimeoutSeconds int `mapstructure:"streamIdleTimeoutSeconds" yaml:"streamIdleTimeoutSeconds" json:"streamIdleTimeoutSeconds"`
-	// StreamMaxLineBytes 上游单条 SSE 行最大字节数。
+	// StreamMaxLineBytes 限制 SSE 单行及事件、WebSocket 单条消息和未知协议的整包缓冲字节数。
 	StreamMaxLineBytes int `mapstructure:"streamMaxLineBytes" yaml:"streamMaxLineBytes" json:"streamMaxLineBytes"`
 }
 

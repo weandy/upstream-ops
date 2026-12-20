@@ -1157,8 +1157,8 @@ export default function SettingsPage() {
                 />
               </Field>
               <Field
-                label="SSE 单行上限（字节）"
-                description={`上游单条 SSE 行最大长度，默认 ${defaultGatewayConfig.streamMaxLineBytes}。`}
+                label="流式读取上限（字节）"
+                description={`限制 SSE 单行和单个事件、双向 WebSocket 单条消息，以及未知协议的整包缓冲，默认 ${defaultGatewayConfig.streamMaxLineBytes}。`}
               >
                 <Input
                   type="number"

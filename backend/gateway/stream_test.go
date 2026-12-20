@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 	"github.com/gin-gonic/gin"
 )
@@ -485,5 +486,84 @@ func TestSSEEventHasPayload(t *testing.T) {
 	}
 	if !(&Runtime{Service: &Service{}}).sseEventHasPayload([]string{"event: response.created", "data: {}"}) {
 		t.Fatal("event+data should count as payload")
+	}
+}
+
+func TestForwardLongStreamKeepsOnlyUsageAndImageBilling(t *testing.T) {
+	const limit = 64 << 10
+	start := `data: {"type":"response.created","response":{"usage":{"input_tokens":123,"input_tokens_details":{"cached_tokens":42}}}}` + "\n\n"
+	delta := `data: {"type":"response.output_text.delta","delta":"` + strings.Repeat("x", 32<<10) + `"}` + "\n\n"
+	end := `data: {"type":"response.completed","response":{"usage":{"output_tokens":27000,"output_tokens_details":{"reasoning_tokens":15000}},"output":[{"type":"image_generation_call","result":"a","size":"1024x1024"}],"tool_usage":{"image_gen":{"images":2,"output_tokens_details":{"image_tokens":1024}}}}}` + "\n\n"
+	stream := start + strings.Repeat(delta, 260) + end
+	rt := (&Service{gatewayCfg: config.GatewayConfig{StreamMaxLineBytes: limit}}).runtime()
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	resp := &http.Response{Body: io.NopCloser(strings.NewReader(stream))}
+	res := rt.forwardStreamIncremental(context.Background(), c.Request.Context(), nil, c, resp, time.Now(), 0,
+		protocol.KindOpenAIResponses, protocol.KindOpenAIResponses, "m", false, nil, http.StatusOK)
+	if res.Err != nil || res.StreamErr != nil || !res.DownstreamComplete || rec.Body.String() != stream {
+		t.Fatalf("forwarded %d/%d bytes, err=%v streamErr=%v", rec.Body.Len(), len(stream), res.Err, res.StreamErr)
+	}
+	if cap(res.Body) != 0 {
+		t.Fatalf("retained %d bytes of raw stream", cap(res.Body))
+	}
+	if res.Tokens.InputTokens != 123 || res.Tokens.CacheReadTokens != 42 || res.Tokens.OutputTokens != 27000 ||
+		res.Tokens.ReasoningTokens != 15000 || res.Tokens.ImageOutputTokens != 1024 {
+		t.Fatalf("usage=%+v", res.Tokens)
+	}
+	if res.BillingInput.RequestCount != 2 || res.BillingInput.SizeTier != "1024x1024" {
+		t.Fatalf("billing=%+v", res.BillingInput)
+	}
+}
+
+func TestForwardStreamReadLimits(t *testing.T) {
+	const limit = 128
+	rt := (&Service{gatewayCfg: config.GatewayConfig{StreamMaxLineBytes: limit}}).runtime()
+	first := "data: {\"usage\":{\"prompt_tokens\":7}}\n\n"
+	line := "data: " + strings.Repeat("x", limit-len("data: "))
+	for _, tc := range []struct {
+		name, stream        string
+		committed, complete bool
+	}{
+		{"exact line with CRLF", line + "\r\n\r\ndata: [DONE]\n\n", true, true},
+		{"oversized line", line + "x\n\n", false, false},
+		{"oversized event", strings.Repeat("data: abcdef\n", 12), false, false},
+		{"scanner failure after commit", first + line + "xx\n\n", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+			resp := &http.Response{Body: io.NopCloser(strings.NewReader(tc.stream))}
+			res := rt.forwardStreamIncremental(context.Background(), c.Request.Context(), nil, c, resp, time.Now(), 0,
+				protocol.KindOpenAIChat, protocol.KindOpenAIChat, "m", false, nil, http.StatusOK)
+			if res.Committed != tc.committed || (res.Err == nil && res.StreamErr == nil) != tc.complete {
+				t.Fatalf("result=%+v", res)
+			}
+			if tc.committed && !tc.complete && (res.StreamErr == nil || res.Tokens.InputTokens != 7) {
+				t.Fatalf("expected partial usage with read error, got %+v", res)
+			}
+		})
+	}
+}
+
+func TestForwardStreamBufferedBoundsFirstChunkAndRemainder(t *testing.T) {
+	for _, limit := range []int{128, 64 << 10} {
+		svc := &Service{gatewayCfg: config.GatewayConfig{StreamMaxLineBytes: limit}}
+		for _, extra := range []int{0, 1024} {
+			src := strings.NewReader(strings.Repeat("x", limit+extra))
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+			resp := &http.Response{Body: io.NopCloser(src)}
+			res := svc.forwardStreamBuffered(c, resp, time.Now(), 0, "unknown", "unknown", "m", true, nil, http.StatusOK)
+			if extra == 0 {
+				if res.Err != nil || !res.Committed || rec.Body.Len() != limit {
+					t.Fatalf("at limit %d: %+v", limit, res)
+				}
+			} else if res.Err == nil || res.Committed || rec.Body.Len() > 0 || src.Len() != extra-1 {
+				t.Fatalf("over limit %d: remaining=%d err=%v committed=%t", limit, src.Len(), res.Err, res.Committed)
+			}
+		}
 	}
 }

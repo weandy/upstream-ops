@@ -16,7 +16,8 @@ import (
 type streamAttemptResult struct {
 	Status             int
 	Headers            http.Header
-	Body               []byte
+	Body               []byte       // 仅错误响应需要保留原文
+	BillingInput       BillingInput // 流中实际返回的图片数量和尺寸
 	FirstTokenMS       *int64
 	Tokens             UsageTokens
 	Committed          bool

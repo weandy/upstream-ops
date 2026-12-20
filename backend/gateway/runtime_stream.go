@@ -115,6 +115,8 @@ func (rt *Runtime) buildUpstreamHTTPRequest(
 // errClientDisconnected 客户端主动断开/取消；已 commit 时仍会 drain 上游以同步 usage。
 var errClientDisconnected = errors.New("client disconnected")
 
+var errSSEEventTooLong = errors.New("upstream SSE event too long")
+
 // forwardStream 真流式转发：边读上游 SSE 边写客户端。
 // 首字超时从发起上游请求起算（含等响应头），与 usage.first_token_ms 同一时钟。
 //
@@ -249,7 +251,10 @@ func (rt *Runtime) forwardStreamBufferedWithToolBridge(
 		ft = &ms
 		return streamAttemptResult{Status: status, Headers: headers, FirstTokenMS: ft, Err: fmt.Errorf("%w after %s", errFirstTokenTimeout, firstTokenTimeout)}
 	}
-	firstChunk, firstErr := rt.readFirstChunk(resp.Body, bodyWait)
+	// 未知协议必须整包转换。首块和余下内容共用一个预算，多读一字节判断超限。
+	limit := rt.gatewayRuntime().StreamMaxLineSize()
+	reader := io.LimitReader(resp.Body, int64(limit)+1)
+	firstChunk, firstErr := rt.readFirstChunk(reader, bodyWait)
 	if firstErr != nil {
 		if rt.isFirstTokenTimeout(firstErr) {
 			ms := time.Since(start).Milliseconds()
@@ -258,19 +263,22 @@ func (rt *Runtime) forwardStreamBufferedWithToolBridge(
 		}
 		return streamAttemptResult{Status: status, Headers: headers, Err: firstErr}
 	}
-	var data []byte
 	if len(firstChunk) > 0 {
 		ms := time.Since(start).Milliseconds()
 		ft = &ms
-		data = append(data, firstChunk...)
 	}
-	rest, readErr := io.ReadAll(resp.Body)
+	rest, readErr := io.ReadAll(reader)
 	if readErr != nil {
-		return streamAttemptResult{Status: status, Headers: headers, Body: data, FirstTokenMS: ft, Err: readErr}
+		return streamAttemptResult{Status: status, Headers: headers, Body: firstChunk, FirstTokenMS: ft, Err: readErr}
 	}
-	data = append(data, rest...)
+	if len(firstChunk)+len(rest) > limit {
+		return streamAttemptResult{Status: status, Headers: headers, FirstTokenMS: ft,
+			Err: fmt.Errorf("buffered upstream stream exceeded %d bytes", limit)}
+	}
+	data := append(firstChunk, rest...)
 
-	tokens := rt.parseUsageByKind(data, true, upstream)
+	tokens := parseSSEUsage(data, upstream, limit)
+	billing := billingInputWithResponse(BillingInput{}, data)
 	clientBody := rt.convertUpstreamResponseWithToolBridge(data, inbound, upstream, model, true, converted, bridge)
 	if len(clientBody) == 0 {
 		clientBody = data
@@ -281,7 +289,7 @@ func (rt *Runtime) forwardStreamBufferedWithToolBridge(
 	}
 	if _, err := c.Writer.Write(clientBody); err != nil {
 		return streamAttemptResult{
-			Status: status, Headers: headers, FirstTokenMS: ft, Tokens: tokens,
+			Status: status, Headers: headers, FirstTokenMS: ft, Tokens: tokens, BillingInput: billing,
 			Committed: true, ClientDisconnected: true, StreamErr: errClientDisconnected,
 		}
 	}
@@ -292,7 +300,7 @@ func (rt *Runtime) forwardStreamBufferedWithToolBridge(
 	}
 	// 缓冲路径整包写出成功即视为下游完整交付（含转换后的终端帧）。
 	return streamAttemptResult{
-		Status: status, Headers: headers, FirstTokenMS: ft, Tokens: tokens,
+		Status: status, Headers: headers, FirstTokenMS: ft, Tokens: tokens, BillingInput: billing,
 		Committed: true, DownstreamComplete: true,
 	}
 }
@@ -380,7 +388,7 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 		line string
 		err  error
 	}
-	events := make(chan scanEvent, 32)
+	events := make(chan scanEvent, 1)
 	done := make(chan struct{})
 	var lastReadAt int64
 	atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
@@ -388,19 +396,39 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 	go func() {
 		defer close(events)
 		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+		// CRLF 不计入单行上限。小于初始缓冲区的自定义上限也要生效。
+		scanner.Buffer(make([]byte, 0, min(64*1024, maxLineSize)), maxLineSize+2)
+		var eventBytes int
+		var readErr error
 		for scanner.Scan() {
 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
-			line := strings.TrimRight(scanner.Text(), "\r")
+			line := scanner.Text()
+			if len(line) > maxLineSize {
+				readErr = bufio.ErrTooLong
+				break
+			}
+			if strings.TrimSpace(line) == "" {
+				eventBytes = 0
+			} else {
+				// 无空行的多行事件不能让 pendingLines 无限增长。
+				eventBytes += len(line)
+				if eventBytes > maxLineSize {
+					readErr = errSSEEventTooLong
+					break
+				}
+			}
 			select {
 			case events <- scanEvent{line: line}:
 			case <-done:
 				return
 			}
 		}
-		if err := scanner.Err(); err != nil {
+		if readErr == nil {
+			readErr = scanner.Err()
+		}
+		if readErr != nil {
 			select {
-			case events <- scanEvent{err: err}:
+			case events <- scanEvent{err: readErr}:
 			case <-done:
 			}
 		}
@@ -442,8 +470,6 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 		sawUpstreamData  bool
 		errorEventSent   bool
 		lastDownstreamAt = time.Now()
-		usageBuf         bytes.Buffer
-		tokens           UsageTokens
 	)
 	clientDone := clientCtx.Done()
 
@@ -492,17 +518,16 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 		return nil
 	}
 
-	processEvent := func(lines []string) error {
+	processEvent := func(lines []string) (terminal, success bool, message string) {
 		if len(lines) == 0 {
-			return nil
+			return false, false, ""
 		}
 		eventName, data := rt.parseSSEEventLines(lines)
-		// 旁路 usage：累积原始 data
+		var payload map[string]any
 		if data != "" && data != "[DONE]" {
-			usageBuf.WriteString(data)
-			usageBuf.WriteByte('\n')
-			rt.mergeStreamUsage(&tokens, data, upKind)
+			payload = mergeStreamUsage(&result.Tokens, &result.BillingInput, []byte(data), upKind)
 		}
+		terminal, success, message = rt.upstreamSSETerminal(eventName, data, payload, upKind)
 
 		var frames [][]byte
 		switch {
@@ -525,7 +550,7 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 			// 透传完整 event。commit 前丢弃纯注释/空事件，避免上游 :PING 过早
 			// 提交响应头后无法再 retry/failover，并污染 first_token 统计。
 			if !result.Committed && !rt.sseEventHasPayload(lines) {
-				return nil
+				return false, false, ""
 			}
 			var b strings.Builder
 			for _, ln := range lines {
@@ -535,7 +560,10 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 			b.WriteByte('\n')
 			frames = [][]byte{[]byte(b.String())}
 		}
-		return writeFrames(frames)
+		if err := writeFrames(frames); err != nil && !result.ClientDisconnected {
+			result.StreamErr = err
+		}
+		return terminal, success, message
 	}
 
 	sendTerminalError := func(errType, msg string) {
@@ -590,7 +618,6 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 				}
 				return result
 			}
-			result.Tokens = rt.finalizeStreamTokens(tokens, usageBuf.Bytes(), upKind)
 			if result.ClientDisconnected {
 				// 客户端已断，上游超时：用已收集 usage 落库；若已交付终端帧则不当 client 失败
 				rt.finalizeStreamClientDisconnect(&result)
@@ -663,7 +690,6 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 			if result.Committed {
 				sendTerminalError("stream_timeout", msg)
 				result.StreamErr = errors.New(msg)
-				result.Tokens = rt.finalizeStreamTokens(tokens, usageBuf.Bytes(), upKind)
 				return result
 			}
 			result.Err = errors.New(msg)
@@ -672,14 +698,7 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 		case ev, ok := <-events:
 			if !ok {
 				// 上游结束：没有协议终态时必须按失败处理，不能由转换器补一个成功帧。
-				if len(pendingLines) > 0 {
-					if err := processEvent(pendingLines); err != nil && !result.ClientDisconnected {
-						result.StreamErr = err
-					}
-					pendingLines = pendingLines[:0]
-				}
-				result.Body = append([]byte(nil), usageBuf.Bytes()...)
-				result.Tokens = rt.finalizeStreamTokens(tokens, result.Body, upKind)
+				processEvent(pendingLines)
 				if !result.DownstreamComplete {
 					msg := "upstream stream closed before terminal event"
 					if !result.Committed {
@@ -695,8 +714,6 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 				}
 				if !result.Committed {
 					// 空流
-					result.Body = usageBuf.Bytes()
-					result.Tokens = rt.finalizeStreamTokens(tokens, result.Body, upKind)
 					// 仍写出转换收尾（可能只有 [DONE]）
 					closeConverters()
 					if !result.Committed {
@@ -712,34 +729,32 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 							}
 						}
 					}
-					result.Tokens = rt.finalizeStreamTokens(tokens, result.Body, upKind)
 					rt.finalizeStreamClientDisconnect(&result)
 					return result
 				}
 				// 已 commit：收尾转换（客户端已断则 writeFrames 会跳过写出）
 				closeConverters()
-				result.Tokens = rt.finalizeStreamTokens(tokens, usageBuf.Bytes(), upKind)
 				rt.finalizeStreamClientDisconnect(&result)
 				return result
 			}
 			if ev.err != nil {
+				msg := "upstream stream disconnected"
+				switch {
+				case errors.Is(ev.err, bufio.ErrTooLong):
+					msg = fmt.Sprintf("upstream SSE line exceeded %d bytes", maxLineSize)
+					ev.err = errors.New(msg)
+				case errors.Is(ev.err, errSSEEventTooLong):
+					msg = fmt.Sprintf("upstream SSE event exceeded %d bytes", maxLineSize)
+					ev.err = errors.New(msg)
+				}
 				if !result.Committed {
-					if errors.Is(ev.err, bufio.ErrTooLong) {
-						result.Err = fmt.Errorf("upstream SSE line exceeded %d bytes", maxLineSize)
-					} else {
-						result.Err = ev.err
-					}
+					result.Err = ev.err
 					return result
 				}
 				// 已 commit：尽量落已收集 usage；中途 client 断开优先标记 client
-				result.Tokens = rt.finalizeStreamTokens(tokens, usageBuf.Bytes(), upKind)
 				if result.ClientDisconnected {
 					rt.finalizeStreamClientDisconnect(&result)
 					return result
-				}
-				msg := "upstream stream disconnected"
-				if errors.Is(ev.err, bufio.ErrTooLong) {
-					msg = fmt.Sprintf("upstream SSE line exceeded %d bytes", maxLineSize)
 				}
 				sendTerminalError("stream_read_error", msg)
 				result.StreamErr = ev.err
@@ -751,6 +766,7 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 				// 完整 SSE event 结束。commit 前的纯注释/ping 不计入首字、不停首字计时器，
 				// 否则上游 :PING 会误取消 2s 首字超时，真实内容 7s 才到却无法顺延。
 				if !result.Committed && anth2oai == nil && oai2anth == nil && resp2anth == nil && resp2oai == nil && anth2resp == nil && chat2resp == nil && !rt.sseEventHasPayload(pendingLines) {
+					clear(pendingLines)
 					pendingLines = pendingLines[:0]
 					continue
 				}
@@ -763,15 +779,10 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 						result.FirstTokenMS = &ms
 					}
 				}
-				eventName, eventData := rt.parseSSEEventLines(pendingLines)
-				terminal, success, terminalMessage := rt.upstreamSSETerminal(eventName, eventData, upKind)
-				if err := processEvent(pendingLines); err != nil && !result.ClientDisconnected {
-					// write error already flagged disconnect
-				}
+				terminal, success, terminalMessage := processEvent(pendingLines)
+				clear(pendingLines)
 				pendingLines = pendingLines[:0]
 				if terminal {
-					result.Body = append([]byte(nil), usageBuf.Bytes()...)
-					result.Tokens = rt.finalizeStreamTokens(tokens, result.Body, upKind)
 					if success {
 						closeConverters()
 					} else {

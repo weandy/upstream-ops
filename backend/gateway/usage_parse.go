@@ -1,13 +1,13 @@
 package gateway
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"math"
 	"strconv"
 	"strings"
 
+	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 )
 
@@ -344,17 +344,27 @@ func parseAnthropicUsageMap(usageObj map[string]any) UsageTokens {
 
 // ParseOpenAISSEUsage 从 OpenAI SSE 提取 usage（按事件块解析，末次 usage 覆盖）。
 func ParseOpenAISSEUsage(stream []byte) UsageTokens {
+	return parseSSEUsage(stream, protocol.KindOpenAIChat, config.DefaultGatewayStreamMaxLineBytes)
+}
+
+func parseSSEUsage(stream []byte, kind protocol.Kind, maxLineSize int) UsageTokens {
 	var last UsageTokens
 	var has bool
-
-	// 先按标准 SSE 事件（空行分隔）解析
-	for _, eventData := range splitSSEDataPayloads(stream) {
-		if eventData == "[DONE]" {
-			continue
+	anthropic := protocol.NormalizeKind(kind) == protocol.KindAnthropic
+	oversized := splitSSEDataPayloads(stream, maxLineSize, func(eventData []byte) {
+		var raw map[string]any
+		if json.Unmarshal(eventData, &raw) != nil {
+			return
 		}
-		u := ParseOpenAIUsage([]byte(eventData))
+		if anthropic {
+			u, _ := ParseAnthropicUsageObject(raw)
+			last = MergeCumulativeUsage(last, u)
+			return
+		}
+		u, _ := ParseOpenAIUsageObject(raw)
 		// OpenAI 用最后一份 usage 更新计量，前面的缓存字段可补齐省略项。
-		if chunkHasUsage([]byte(eventData)) {
+		usage, toolUsage := openAIUsageObjects(raw)
+		if usage != nil || toolUsage != nil {
 			if !u.CacheReadFieldPresent {
 				u.CacheReadTokens, u.CacheReadFieldPresent = last.CacheReadTokens, last.CacheReadFieldPresent
 			}
@@ -364,12 +374,16 @@ func ParseOpenAISSEUsage(stream []byte) UsageTokens {
 			}
 			last = u
 			has = true
-			continue
+			return
 		}
 		if usageNonEmpty(u) {
 			last = MergeCumulativeUsage(last, u)
 			has = true
 		}
+	})
+	// 过长的事件已跳过，不再通过整包兜底重新解析它。
+	if anthropic || oversized {
+		return last
 	}
 
 	// 兜底：整包当 JSON（上游误返回非 SSE）
@@ -410,55 +424,43 @@ func usageNonEmpty(u UsageTokens) bool {
 		u.CacheReadFieldPresent || u.CacheWriteFieldPresent
 }
 
-// splitSSEDataPayloads 按 SSE 事件拆分，合并同一事件多行 data:。
-func splitSSEDataPayloads(stream []byte) []string {
-	var out []string
-	var dataLines []string
+// splitSSEDataPayloads 直接切分已在内存中的字节，避免 Scanner 遇到超长行后停止。
+// 单行 data 借用原切片，多行才拼接。超限时丢弃整个事件，从下个空行恢复。
+func splitSSEDataPayloads(stream []byte, maxLineSize int, visit func([]byte)) (oversized bool) {
+	var data []byte
+	var eventBytes int
+	var skip bool
 	flush := func() {
-		if len(dataLines) == 0 {
-			return
+		if !skip && len(data) > 0 && !bytes.Equal(data, []byte("[DONE]")) {
+			visit(data)
 		}
-		out = append(out, strings.Join(dataLines, "\n"))
-		dataLines = dataLines[:0]
+		data, eventBytes, skip = nil, 0, false
 	}
-	sc := bufio.NewScanner(bytes.NewReader(stream))
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimRight(sc.Text(), "\r")
-		if line == "" {
+	for len(stream) > 0 {
+		line, rest, _ := bytes.Cut(stream, []byte("\n"))
+		stream = rest
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(bytes.TrimSpace(line)) == 0 {
 			flush()
 			continue
 		}
-		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		eventBytes += len(line)
+		if eventBytes > maxLineSize {
+			skip, oversized = true, true
+			continue
 		}
-		// 忽略 event:/id:/retry: 等
-	}
-	flush()
-	// 若完全不像 SSE，尝试按行 data:
-	if len(out) == 0 {
-		sc = bufio.NewScanner(bytes.NewReader(stream))
-		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		for sc.Scan() {
-			line := sc.Text()
-			if strings.HasPrefix(line, "data:") {
-				p := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-				if p != "" {
-					out = append(out, p)
-				}
+		if part, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			part = bytes.TrimSpace(part)
+			if data == nil {
+				data = part[:len(part):len(part)]
+			} else {
+				data = append(data, '\n')
+				data = append(data, part...)
 			}
 		}
 	}
-	return out
-}
-
-func chunkHasUsage(payload []byte) bool {
-	var raw map[string]any
-	if err := json.Unmarshal(payload, &raw); err != nil {
-		return false
-	}
-	usage, toolUsage := openAIUsageObjects(raw)
-	return usage != nil || toolUsage != nil
+	flush()
+	return oversized
 }
 
 // extractLastUsageObject 从原始流里找最后一个 "usage":{...} 并解析（容错异常 SSE）。
@@ -557,19 +559,7 @@ func MergeCumulativeUsage(prev, next UsageTokens) UsageTokens {
 
 // ParseAnthropicSSEUsage 从 Anthropic SSE 解析 usage。
 func ParseAnthropicSSEUsage(stream []byte) UsageTokens {
-	var out UsageTokens
-	for _, payload := range splitSSEDataPayloads(stream) {
-		if payload == "" {
-			continue
-		}
-		var raw map[string]any
-		if err := json.Unmarshal([]byte(payload), &raw); err != nil {
-			continue
-		}
-		u, _ := ParseAnthropicUsageObject(raw)
-		out = MergeCumulativeUsage(out, u)
-	}
-	return out
+	return parseSSEUsage(stream, protocol.KindAnthropic, config.DefaultGatewayStreamMaxLineBytes)
 }
 
 // ParseUsage 按协议与是否 SSE 统一解析 usage（gateway 转发落库入口）。

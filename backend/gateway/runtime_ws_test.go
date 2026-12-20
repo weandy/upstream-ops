@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/coder/websocket"
@@ -16,6 +17,11 @@ import (
 )
 
 func setupWSGatewayServer(t *testing.T, upstreamHandler http.HandlerFunc) (wsURL string, apiKey string) {
+	t.Helper()
+	return setupWSGatewayWithLimit(t, upstreamHandler, 0)
+}
+
+func setupWSGatewayWithLimit(t *testing.T, upstreamHandler http.HandlerFunc, limit int) (wsURL string, apiKey string) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -87,6 +93,7 @@ func setupWSGatewayServer(t *testing.T, upstreamHandler http.HandlerFunc) (wsURL
 
 	svc := NewService(groupsRepo, keysRepo, routesRepo, nil, nil, nil, nil, cipher, nil)
 	svc.SetProviders(providersRepo)
+	svc.UpdateGatewayConfig(config.GatewayConfig{StreamMaxLineBytes: limit})
 
 	r := gin.New()
 	RegisterPublicWithoutRoot(r, svc)
@@ -224,4 +231,69 @@ func TestHandleResponsesWebSocketSecurityAndTimeouts(t *testing.T) {
 			t.Fatalf("unexpected error frame: %s", string(msg))
 		}
 	})
+}
+
+func TestResponsesWebSocketReadLimits(t *testing.T) {
+	const large = 96 << 10
+	request := `{"type":"response.create","model":"m","input":"` + strings.Repeat("x", large) + `"}`
+	completed := `{"type":"response.completed","response":{"output":[{"type":"reasoning","encrypted_content":"` +
+		strings.Repeat("y", large) + `"}],"usage":{"input_tokens":10,"output_tokens":20}}}`
+	for _, tc := range []struct {
+		name    string
+		limit   int
+		request string
+	}{
+		{"large messages in both directions", 0, request},
+		// 恰好超限一个字节，让对端读完帧再关闭，避免未读数据触发 TCP 重置。
+		{"custom client limit", len(request) - 1, request},
+		{"custom upstream limit", len(completed) - 1, `{"type":"response.create","model":"m"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wsURL, apiKey := setupWSGatewayWithLimit(t, func(w http.ResponseWriter, r *http.Request) {
+				up, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer up.CloseNow()
+				up.SetReadLimit(2 * large)
+				ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				defer cancel()
+				_, payload, err := up.Read(ctx)
+				if err != nil || (tc.request == request && !strings.Contains(string(payload), strings.Repeat("x", large))) {
+					t.Errorf("upstream received %d bytes, err=%v", len(payload), err)
+					return
+				}
+				_ = up.Write(ctx, websocket.MessageText, []byte(completed))
+			}, tc.limit)
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+				HTTPHeader: http.Header{"Authorization": []string{"Bearer " + apiKey}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.CloseNow()
+			conn.SetReadLimit(2 * large)
+			if err := conn.Write(ctx, websocket.MessageText, []byte(tc.request)); err != nil {
+				t.Fatal(err)
+			}
+			_, payload, err := conn.Read(ctx)
+			switch {
+			case tc.limit == 0:
+				if err != nil || string(payload) != completed {
+					t.Fatalf("response.completed: %d bytes, err=%v", len(payload), err)
+				}
+			case len(tc.request) > tc.limit:
+				if websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
+					t.Fatalf("expected oversized request rejection, got %v", err)
+				}
+			default:
+				if err != nil || !strings.Contains(string(payload), `"type":"response.failed"`) {
+					t.Fatalf("expected oversized upstream message rejection, got %d bytes, err=%v", len(payload), err)
+				}
+			}
+		})
+	}
 }

@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -51,6 +50,8 @@ func (rt *Runtime) HandleResponsesWebSocket(c *gin.Context) {
 		return
 	}
 	defer client.CloseNow()
+	readLimit := int64(rt.gatewayRuntime().StreamMaxLineSize())
+	client.SetReadLimit(readLimit)
 
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
@@ -136,6 +137,7 @@ func (rt *Runtime) HandleResponsesWebSocket(c *gin.Context) {
 		return
 	}
 	defer upstream.CloseNow()
+	upstream.SetReadLimit(readLimit)
 
 	first = RewriteModelInBody(first, selected.upstreamModel)
 	if err := upstream.Write(ctx, websocket.MessageText, first); err != nil {
@@ -178,14 +180,13 @@ func (rt *Runtime) forwardResponsesWebSocket(
 	reqID, requestedModel string,
 	meta usageRecordMeta,
 ) {
-	upMessages := make(chan wsMessage, 32)
+	upMessages := make(chan wsMessage, 1)
 	clientMessages := make(chan wsMessage, 1)
 	go wsReadLoop(ctx, upstream, upMessages)
 	go wsReadLoop(ctx, client, clientMessages)
 
 	started := time.Now()
 	var (
-		body               bytes.Buffer
 		tokens             UsageTokens
 		clientDisconnected bool
 		clientCh           = clientMessages
@@ -203,7 +204,7 @@ func (rt *Runtime) forwardResponsesWebSocket(
 			}
 			payload, injectErr := rt.applyResponsesWebSocketSystemPrompt(group, key, msg.body)
 			if injectErr != nil {
-				rt.recordWSResponsesUsage(key, group, selected, reqID, requestedModel, tokens, false, "invalid_request_error", injectErr.Error(), body.Bytes(), time.Since(started), c, meta)
+				rt.recordWSResponsesUsage(key, group, selected, reqID, requestedModel, tokens, false, "invalid_request_error", injectErr.Error(), time.Since(started), c, meta)
 				if !clientDisconnected {
 					rt.writeWSResponsesFailed(ctx, client, "invalid_request_error", "system prompt injection failed: "+injectErr.Error())
 				}
@@ -211,7 +212,7 @@ func (rt *Runtime) forwardResponsesWebSocket(
 			}
 			payload = RewriteModelInBody(payload, selected.upstreamModel)
 			if err := upstream.Write(ctx, websocket.MessageText, payload); err != nil {
-				rt.recordWSResponsesUsage(key, group, selected, reqID, requestedModel, tokens, false, "upstream_error", err.Error(), body.Bytes(), time.Since(started), c, meta)
+				rt.recordWSResponsesUsage(key, group, selected, reqID, requestedModel, tokens, false, "upstream_error", err.Error(), time.Since(started), c, meta)
 				if !clientDisconnected {
 					rt.writeWSResponsesFailed(ctx, client, "upstream_error", err.Error())
 				}
@@ -224,7 +225,7 @@ func (rt *Runtime) forwardResponsesWebSocket(
 				if msg.err != nil && !errors.Is(msg.err, context.Canceled) {
 					errText = msg.err.Error()
 				}
-				rt.recordWSResponsesUsage(key, group, selected, reqID, requestedModel, tokens, false, "transport", errText, body.Bytes(), time.Since(started), c, meta)
+				rt.recordWSResponsesUsage(key, group, selected, reqID, requestedModel, tokens, false, "transport", errText, time.Since(started), c, meta)
 				if !clientDisconnected {
 					rt.writeWSResponsesFailed(ctx, client, "stream_incomplete", errText)
 				}
@@ -236,9 +237,7 @@ func (rt *Runtime) forwardResponsesWebSocket(
 				}
 				continue
 			}
-			body.Write(msg.body)
-			body.WriteByte('\n')
-			rt.mergeStreamUsage(&tokens, string(msg.body), protocol.KindOpenAIResponses)
+			mergeStreamUsage(&tokens, &meta.BillingInput, msg.body, protocol.KindOpenAIResponses)
 			terminal, success, errType, errText := wsResponsesTerminal(msg.body)
 			if !clientDisconnected {
 				if err := client.Write(ctx, websocket.MessageText, msg.body); err != nil {
@@ -248,8 +247,7 @@ func (rt *Runtime) forwardResponsesWebSocket(
 			if !terminal {
 				continue
 			}
-			meta.BillingInput = billingInputWithResponse(meta.BillingInput, body.Bytes())
-			rt.recordWSResponsesUsage(key, group, selected, reqID, requestedModel, rt.finalizeStreamTokens(tokens, body.Bytes(), protocol.KindOpenAIResponses), success, errType, errText, body.Bytes(), time.Since(started), c, meta)
+			rt.recordWSResponsesUsage(key, group, selected, reqID, requestedModel, tokens, success, errType, errText, time.Since(started), c, meta)
 			if success {
 				_ = rt.Routes.NoteSuccessForPauseError(selected.route.ID)
 			}
@@ -330,7 +328,6 @@ func (rt *Runtime) recordWSResponsesUsage(
 	tokens UsageTokens,
 	success bool,
 	errType, errText string,
-	body []byte,
 	duration time.Duration,
 	c *gin.Context,
 	meta usageRecordMeta,
@@ -338,7 +335,6 @@ func (rt *Runtime) recordWSResponsesUsage(
 	if rt.Usage == nil || selected == nil {
 		return
 	}
-	meta.BillingInput = billingInputWithResponse(meta.BillingInput, body)
 	status := http.StatusOK
 	if !success {
 		status = http.StatusBadGateway

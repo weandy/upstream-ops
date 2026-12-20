@@ -90,17 +90,14 @@ func (rt *Runtime) sseFrameIsTerminal(frame []byte) bool {
 
 // upstreamSSETerminal 判断上游协议层是否已经给出终态。转换器 Close 会补齐客户端帧，
 // 但不能把上游意外 EOF 伪装成成功完成。
-func (rt *Runtime) upstreamSSETerminal(eventName, data string, kind protocolKind) (terminal, success bool, message string) {
+func (rt *Runtime) upstreamSSETerminal(eventName, data string, payload map[string]any, kind protocolKind) (terminal, success bool, message string) {
 	data = strings.TrimSpace(data)
 	if data == "[DONE]" {
 		return true, true, ""
 	}
 	name := strings.TrimSpace(eventName)
-	var payload map[string]any
-	if json.Unmarshal([]byte(data), &payload) == nil {
-		if typ, _ := payload["type"].(string); typ != "" {
-			name = typ
-		}
+	if typ, _ := payload["type"].(string); typ != "" {
+		name = typ
 	}
 	name = strings.ToLower(strings.TrimSpace(name))
 	switch protocol.NormalizeKind(kind) {
@@ -253,59 +250,21 @@ func (rt *Runtime) writeStreamTerminalError(c *gin.Context, kind protocolKind, e
 	return nil
 }
 
-func (rt *Runtime) mergeStreamUsage(dst *UsageTokens, data string, kind protocolKind) {
-	if dst == nil || data == "" {
-		return
+// 每个事件只解码一次，记账只保留累计用量和图像计费字段。
+func mergeStreamUsage(dst *UsageTokens, billing *BillingInput, data []byte, kind protocolKind) map[string]any {
+	var raw map[string]any
+	if json.Unmarshal(data, &raw) != nil {
+		// 兼容非标准事件内嵌的 usage，避免为此保留整条流。
+		*dst = MergeCumulativeUsage(*dst, extractLastUsageObject(data))
+		return nil
 	}
-	var u UsageTokens
-	if protocol.NormalizeKind(kind) == protocol.KindAnthropic {
-		u = ParseAnthropicUsage([]byte(data))
-		// Anthropic SSE 中 usage 常嵌在 message_start / message_delta
-		if !usageNonEmpty(u) {
-			var raw map[string]any
-			if json.Unmarshal([]byte(data), &raw) == nil {
-				if msg, ok := raw["message"].(map[string]any); ok {
-					if usageObj, ok := msg["usage"].(map[string]any); ok {
-						b, _ := json.Marshal(map[string]any{"usage": usageObj})
-						u = ParseAnthropicUsage(b)
-					}
-				}
-				if usageObj, ok := raw["usage"].(map[string]any); ok {
-					b, _ := json.Marshal(map[string]any{"usage": usageObj})
-					u = ParseAnthropicUsage(b)
-				}
-			}
-		}
+	var usage UsageTokens
+	if kind == protocol.KindAnthropic {
+		usage, _ = ParseAnthropicUsageObject(raw)
 	} else {
-		u = ParseOpenAIUsage([]byte(data))
+		usage, _ = ParseOpenAIUsageObject(raw)
 	}
-	if usageNonEmpty(u) {
-		*dst = MergeCumulativeUsage(*dst, u)
-	}
-}
-
-func (rt *Runtime) finalizeStreamTokens(live UsageTokens, raw []byte, kind protocolKind) UsageTokens {
-	if usageNonEmpty(live) {
-		// 再用整包兜底补 cache 等字段
-		if len(raw) > 0 {
-			fallback := rt.parseUsageByKind(raw, true, kind)
-			if live.CacheReadTokens == 0 && fallback.CacheReadTokens > 0 {
-				live.CacheReadTokens = fallback.CacheReadTokens
-			}
-			if live.CacheCreationTokens == 0 && fallback.CacheCreationTokens > 0 {
-				live.CacheCreationTokens = fallback.CacheCreationTokens
-			}
-			if live.InputTokens == 0 && fallback.InputTokens > 0 {
-				live.InputTokens = fallback.InputTokens
-			}
-			if live.OutputTokens == 0 && fallback.OutputTokens > 0 {
-				live.OutputTokens = fallback.OutputTokens
-			}
-		}
-		return live
-	}
-	if len(raw) == 0 {
-		return live
-	}
-	return rt.parseUsageByKind(raw, true, kind)
+	*dst = MergeCumulativeUsage(*dst, usage)
+	*billing = billingInputWithResponseObject(*billing, raw)
+	return raw
 }
