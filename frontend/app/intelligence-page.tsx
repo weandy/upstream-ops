@@ -628,7 +628,11 @@ export default function IntelligencePage() {
                         {multiplier !== null && (
                           <Tooltip>
                             <TooltipTrigger asChild>
-                              <Badge variant="secondary" tabIndex={0} className="cursor-help px-1.5 text-[11px] tabular-nums">
+                              <Badge
+                                variant="outline"
+                                tabIndex={0}
+                                className="cursor-help border-amber-500/50 bg-amber-500/15 px-1.5 font-mono text-[11px] font-semibold text-amber-800 tabular-nums dark:border-amber-400/45 dark:bg-amber-400/20 dark:text-amber-200"
+                              >
                                 {formatMultiplierBadge(multiplier)}
                               </Badge>
                             </TooltipTrigger>
