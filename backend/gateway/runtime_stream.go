@@ -276,6 +276,11 @@ func (rt *Runtime) forwardStreamBufferedWithToolBridge(
 			Err: fmt.Errorf("buffered upstream stream exceeded %d bytes", limit)}
 	}
 	data := append(firstChunk, rest...)
+	if !sseBodyHasData(data) {
+		var nonSSE bytes.Buffer
+		appendNonSSEText(&nonSSE, strings.Split(string(data), "\n"))
+		return streamAttemptResult{Status: status, Headers: headers, Body: nonSSE.Bytes(), FirstTokenMS: ft, Err: emptyUpstreamStreamError(nonSSE.Bytes())}
+	}
 
 	tokens := parseSSEUsage(data, upstream, limit)
 	billing := billingInputWithResponse(BillingInput{}, data)
@@ -470,6 +475,7 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 		sawUpstreamData  bool
 		errorEventSent   bool
 		lastDownstreamAt = time.Now()
+		nonSSEText       bytes.Buffer // commit 前收到的非 SSE 文本（如 200 + JSON 错误体）
 	)
 	clientDone := clientCtx.Done()
 
@@ -521,6 +527,9 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 	processEvent := func(lines []string) (terminal, success bool, message string) {
 		if len(lines) == 0 {
 			return false, false, ""
+		}
+		if !result.Committed {
+			appendNonSSEText(&nonSSEText, lines)
 		}
 		eventName, data := rt.parseSSEEventLines(lines)
 		var payload map[string]any
@@ -702,7 +711,12 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 				if !result.DownstreamComplete {
 					msg := "upstream stream closed before terminal event"
 					if !result.Committed {
-						result.Err = errors.New(msg)
+						if sawUpstreamData {
+							result.Err = errors.New(msg)
+						} else {
+							result.Body = append([]byte(nil), nonSSEText.Bytes()...)
+							result.Err = emptyUpstreamStreamError(nonSSEText.Bytes())
+						}
 						return result
 					}
 					if !result.ClientDisconnected {
@@ -713,23 +727,8 @@ func (rt *Runtime) forwardStreamIncrementalWithToolBridge(
 					return result
 				}
 				if !result.Committed {
-					// 空流
-					// 仍写出转换收尾（可能只有 [DONE]）
-					closeConverters()
-					if !result.Committed {
-						// 无任何输出：视为成功空流，commit 空 SSE 结束
-						if err := rt.commitSSEHeaders(c, headers); err == nil {
-							result.Committed = true
-							if anth2oai == nil && oai2anth == nil && resp2anth == nil && resp2oai == nil && anth2resp == nil && chat2resp == nil {
-								doneFrame := []byte("data: [DONE]\n\n")
-								if _, werr := c.Writer.Write(doneFrame); werr == nil {
-									result.DownstreamComplete = true
-								}
-								rt.flushWriter(c)
-							}
-						}
-					}
-					rt.finalizeStreamClientDisconnect(&result)
+					result.Body = append([]byte(nil), nonSSEText.Bytes()...)
+					result.Err = emptyUpstreamStreamError(nonSSEText.Bytes())
 					return result
 				}
 				// 已 commit：收尾转换（客户端已断则 writeFrames 会跳过写出）

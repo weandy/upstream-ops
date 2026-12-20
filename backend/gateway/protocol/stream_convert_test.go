@@ -286,3 +286,34 @@ func TestResponsesToOpenAIStream_ToolNoDuplicateArgs(t *testing.T) {
 		t.Fatalf("incomplete: %s", s)
 	}
 }
+
+func TestResponsesToOpenAIStream_NoDuplicateTextOnCompleted(t *testing.T) {
+	conv := NewResponsesToOpenAIStream("m")
+	var out strings.Builder
+	write := func(frames [][]byte) {
+		for _, f := range frames {
+			out.Write(f)
+		}
+	}
+	write(conv.Feed("response.created", `{"type":"response.created","response":{"id":"r1","model":"m"}}`))
+	write(conv.Feed("response.output_text.delta", `{"type":"response.output_text.delta","delta":"hello "}`))
+	write(conv.Feed("response.output_text.delta", `{"type":"response.output_text.delta","delta":"world"}`))
+	write(conv.Feed("response.completed", `{"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello world"}]}]}}`))
+	s := out.String()
+	if strings.Contains(s, `"content":"hello world"`) {
+		t.Fatalf("completed should not re-emit full text after delta chunks: %s", s)
+	}
+	if !strings.Contains(s, `"content":"hello "`) || !strings.Contains(s, `"content":"world"`) {
+		t.Fatalf("missing streamed deltas: %s", s)
+	}
+	if !strings.Contains(s, "data: [DONE]") {
+		t.Fatalf("missing DONE frame: %s", s)
+	}
+}
+
+func TestResponsesToAnthropicStream_EmptyCloseReturnsNil(t *testing.T) {
+	conv := NewResponsesToAnthropicStream("claude-sonnet-4-6")
+	if frames := conv.Close(); len(frames) != 0 {
+		t.Fatalf("empty stream Close should return nil, got %d frames", len(frames))
+	}
+}

@@ -161,10 +161,13 @@ func OpenAIToAnthropicRequest(body []byte, model string, stream bool) ([]byte, e
 	}
 
 	// reasoning_effort → thinking (best effort)
-	if effort, ok := in["reasoning_effort"].(string); ok && effort != "" {
-		out["thinking"] = map[string]any{
-			"type":          "enabled",
-			"budget_tokens": effortToBudget(effort),
+	if effort, ok := in["reasoning_effort"].(string); ok {
+		if budget, ok := anthropicThinkingBudget(effort, maxTokens); ok {
+			out["thinking"] = map[string]any{
+				"type":          "enabled",
+				"budget_tokens": budget,
+			}
+			deleteAnthropicSamplingForThinking(out)
 		}
 	}
 
@@ -437,17 +440,41 @@ func convertToolChoiceOpenAIToAnthropic(tc any) any {
 	return map[string]any{"type": "auto"}
 }
 
-func effortToBudget(effort string) int {
+func anthropicThinkingBudget(effort string, maxTokens int) (int, bool) {
+	var budget int
 	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "low", "minimal":
-		return 1024
+	case "", "none", "disabled", "off":
+		return 0, false
+	case "minimal", "low":
+		budget = 1024
 	case "medium":
-		return 8192
-	case "high", "xhigh", "max":
-		return 32000
+		budget = 8192
+	case "high", "auto":
+		budget = 24576
+	case "xhigh":
+		budget = 32768
+	case "max":
+		budget = 128000
 	default:
-		return 8192
+		return 0, false
 	}
+	// Anthropic 要求 budget_tokens >= 1024 且严格小于 max_tokens；放不下时不开启 thinking。
+	if maxTokens <= 1024 {
+		return 0, false
+	}
+	if budget >= maxTokens {
+		budget = maxTokens - 1
+	}
+	if budget < 1024 {
+		return 0, false
+	}
+	return budget, true
+}
+
+func deleteAnthropicSamplingForThinking(out map[string]any) {
+	delete(out, "temperature")
+	delete(out, "top_p")
+	delete(out, "top_k")
 }
 
 func normalizeStop(v any) []string {

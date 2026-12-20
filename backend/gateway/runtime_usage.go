@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 )
@@ -32,8 +33,8 @@ func (rt *Runtime) recordUsage(
 	if priceModel == "" {
 		priceModel = requestedModel
 	}
-	// 对齐 sub2api RecordUsage：OpenAI 总输入含 cache 明细 → 拆互斥桶再计费/落库
-	tokens = SplitOpenAIUsageBuckets(tokens)
+	// 按上游协议决定是否拆互斥桶：OpenAI 输入含缓存明细需扣除；Anthropic input_tokens 本身不含缓存。
+	tokens = UsageBucketsForProtocol(tokens, meta.UpstreamProtocol)
 	pricing := rt.Pricing.Resolve(priceModel)
 	if pricing.BillingMode == BillingModeToken && meta.BillingInput.EndpointMode != "" {
 		pricing.BillingMode = meta.BillingInput.EndpointMode
@@ -160,3 +161,13 @@ func (rt *Runtime) recordUsage(
 }
 
 // buildUpstreamErrorInfo 从转发失败结果拼装可落库的详细错误（截断上限用默认值，便于单测）。
+
+// UsageBucketsForProtocol 把上游 usage 拆成互斥桶再计费/落库。
+// OpenAI / Gemini 的输入 token 含缓存明细，需减去（对齐 sub2api RecordUsage）；
+// Anthropic 的 input_tokens 本身不含 cache_read / cache_creation，原样使用。
+func UsageBucketsForProtocol(tokens UsageTokens, upstreamProtocol string) UsageTokens {
+	if protocol.NormalizeKind(protocol.Kind(upstreamProtocol)) == protocolAnthropic {
+		return tokens
+	}
+	return SplitOpenAIUsageBuckets(tokens)
+}

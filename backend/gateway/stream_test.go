@@ -551,7 +551,7 @@ func TestForwardStreamBufferedBoundsFirstChunkAndRemainder(t *testing.T) {
 	for _, limit := range []int{128, 64 << 10} {
 		svc := &Service{gatewayCfg: config.GatewayConfig{StreamMaxLineBytes: limit}}
 		for _, extra := range []int{0, 1024} {
-			src := strings.NewReader(strings.Repeat("x", limit+extra))
+			src := strings.NewReader("data: " + strings.Repeat("x", limit-6+extra))
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
