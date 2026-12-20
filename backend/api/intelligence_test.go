@@ -205,7 +205,7 @@ func TestIntelligencePluginWorkflowAndArtifactSandboxAPI(t *testing.T) {
 				t.Fatalf("invalid detector config: status=%d body=%s", rec.Code, rec.Body.String())
 			}
 			cfg, err := intelSvc.Configs.Find(1, intelligence.DetectorKeyCandy)
-			if err != nil || cfg.TimeoutSeconds != 120 || cfg.ModelName != "gpt-6.2-sol" {
+			if err != nil || cfg.TimeoutSeconds != intelligence.NewCandyDetector().Meta().DefaultTimeoutSec || cfg.ModelName != "gpt-6.2-sol" {
 				t.Fatalf("invalid batch changed an earlier config: %+v, %v", cfg, err)
 			}
 		})

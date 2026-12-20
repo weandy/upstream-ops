@@ -802,9 +802,9 @@ func TestSaveAndRunBuiltInDetectorLimits(t *testing.T) {
 		tokens, timeout, calls        int
 	}{
 		{DetectorKeyLiveness, "", `{"max_tokens":65536}`, 1024, 30, 1},
-		{DetectorKeyCandy, "", `{"max_tokens":65536}`, 6144, 120, 1},
-		{DetectorKeyLMFPD, "", `{"max_tokens":65536,"concurrency":2}`, 4096, 120, 3},
-		{DetectorKeyPelican, "", `{"max_tokens":65536}`, 12288, 300, 1},
+		{DetectorKeyCandy, "", `{"max_tokens":65536}`, 16384, 300, 1},
+		{DetectorKeyLMFPD, "", `{"max_tokens":65536,"concurrency":2}`, 16384, 300, 3},
+		{DetectorKeyPelican, "", `{"max_tokens":65536}`, 32768, 600, 1},
 		{DetectorKeyCustomPrompt, `{"prompt":"test","match_mode":"contains","expected":"21"}`,
 			`{"prompt":"test","match_mode":"contains","expected":"21","max_tokens":65536}`, 4096, 90, 1},
 	} {
@@ -902,8 +902,8 @@ func TestDetectorLimitBatchValidationAndLegacyCompatibility(t *testing.T) {
 	if _, err := svc.ExecuteDetector(context.Background(), target.ID, candy.DetectorKey, RunOptions{Manual: true}); err != nil {
 		t.Fatal(err)
 	}
-	if got := stub.reqs[len(stub.reqs)-1].MaxTokens; got != 6144 {
-		t.Fatalf("legacy Candy budget = %d, want 6144", got)
+	if got := stub.reqs[len(stub.reqs)-1].MaxTokens; got != 16384 {
+		t.Fatalf("legacy Candy budget = %d, want 16384", got)
 	}
 
 	custom := DetectorConfigInput{
@@ -1013,7 +1013,7 @@ func TestSharedDetectorCacheSeparatesBudgetsAndTimeouts(t *testing.T) {
 	a := createLimitTestTarget(t, svc, "budget-a")
 	b := createLimitTestTarget(t, svc, "budget-b")
 	save(a, 0, "")
-	save(b, 120, "")
+	save(b, defaultCandyTimeoutSec, "")
 	run(a, false, 1)
 	run(b, false, 1)
 	save(b, 150, "")

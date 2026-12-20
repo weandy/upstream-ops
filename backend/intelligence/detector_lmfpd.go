@@ -128,7 +128,7 @@ func (d *LMFPDDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 	roundRequest.ExplicitMaxTokens = roundRequest.ExplicitMaxTokens || p.MaxTokens > 0
 	roundRequest.MaxTokens = effectiveDetectorBudget(p.MaxTokens, roundRequest.MaxTokens, defaultLMFPDMaxTokens)
 	if roundRequest.Timeout <= 0 {
-		roundRequest.Timeout = directLMFPDTimeoutSec * time.Second
+		roundRequest.Timeout = defaultLMFPDTimeoutSec * time.Second
 	}
 	concurrency := p.Concurrency
 	if concurrency <= 0 {

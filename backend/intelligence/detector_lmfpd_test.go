@@ -225,7 +225,7 @@ func TestLMFPDQueuedRoundsStopAfterParentCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stub := probeLLMFunc(func(ctx context.Context, req llmclient.Request) (*llmclient.Response, error) {
-		if req.MaxTokens != 4096 || req.Timeout != 90*time.Second {
+		if req.MaxTokens != 16384 || req.Timeout != 300*time.Second {
 			t.Errorf("direct run defaults = (%d, %v)", req.MaxTokens, req.Timeout)
 		}
 		cancel()

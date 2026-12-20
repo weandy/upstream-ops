@@ -15,15 +15,14 @@ const (
 	maxDurationSeconds      = int64(1<<63-1) / int64(time.Second)
 
 	defaultLivenessMaxTokens     = 1024
-	defaultCandyMaxTokens        = 6144
-	defaultLMFPDMaxTokens        = 4096
-	defaultPelicanMaxTokens      = 12288
+	defaultCandyMaxTokens        = 16384
+	defaultLMFPDMaxTokens        = 16384
+	defaultPelicanMaxTokens      = 32768
 	defaultCustomPromptMaxTokens = 4096
 
-	defaultCandyTimeoutSec        = 120
-	defaultLMFPDTimeoutSec        = 120
-	directLMFPDTimeoutSec         = 90
-	defaultPelicanTimeoutSec      = 300
+	defaultCandyTimeoutSec        = 300
+	defaultLMFPDTimeoutSec        = 300
+	defaultPelicanTimeoutSec      = 600
 	defaultCustomPromptTimeoutSec = 90
 	defaultPromptCacheTimeoutSec  = 120
 )

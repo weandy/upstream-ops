@@ -18,7 +18,7 @@ Intelligence probes for the same upstream, key, model, parameters, and effective
 
 ### Liveness and the availability strip
 
-The `liveness` plugin sends a short sentence every 60 seconds by default with a 30-second timeout and a 64-token output budget. It records success, time to first token, and TPS. The availability strip always has 60 cells, and each cell spans one configured liveness interval (e.g. 60 minutes at a 1-minute interval, or 300 minutes at a 5-minute interval). A cell is colored only when it has a sample. If the current cell has no sample yet, the right edge aligns to the previous cell instead of showing a fake gray cell. Both the admin page and the public page use equal-height capsules.
+The `liveness` plugin sends a short sentence every 60 seconds by default with a 30-second timeout and a 1024-token output budget. It records success, time to first token, and TPS. The availability strip always has 60 cells, and each cell spans one configured liveness interval (e.g. 60 minutes at a 1-minute interval, or 300 minutes at a 5-minute interval). A cell is colored only when it has a sample. If the current cell has no sample yet, the right edge aligns to the previous cell instead of showing a fake gray cell. Both the admin page and the public page use equal-height capsules.
 
 In the target's plugin settings at `/intelligence`, each of the five plugins accepts an output budget of 1–65,536 tokens and a request timeout of 5–600 seconds. Leave either field blank or enter `0` to use its default. These settings apply to scheduled and manual runs. The provider can count reasoning tokens toward the output budget and enforce a lower limit. Each of the three `lmfpd` rounds gets its own budget and timeout.
 
@@ -26,11 +26,11 @@ In the target's plugin settings at `/intelligence`, each of the five plugins acc
 
 | Plugin | Default interval | Default timeout | Default output tokens | Behavior |
 | --- | --- | --- | --- | --- |
-| `candy` | 3600s | 90s | 4096 | Candy logic puzzle. Only a final standalone integer `21` passes. Values such as `121`, `21.0`, or `21 or 22` fail |
-| `lmfpd` | 3600s | 120s | 2048 per round | Three numeric-sequence rounds, ranked against the whole reference bank. An empty `claimed_model` uses the model selected on the target. Rank 1 is normal; a bank hit that is not rank 1 is suspected degradation; a name missing from the bank still reports the closest model. Names are normalized, with fixed aliases for `gpt-6.1-sol` and `deepseek-flash` |
-| `pelican` | 3600s | 180s | 4096 | Asks the model to reply with the classic pelican-on-a-bicycle HTML animation (inline SVG, no tools). Only a complete document up to 256KiB is stored |
-| `custom_prompt` | 3600s | 90s | 1024 | Custom prompt with `exact_number`, `contains`, or `regex`, plus an optional forbidden string. Disabled configs do not block saving other plugins; enabling one requires both prompt and expected answer. It is not shown on the public page |
-| `prompt_cache` | 3600s | 120s | 64 | Active prompt-cache probe across OpenAI Chat, OpenAI Responses, and Anthropic (`/v1/messages`). Sends 1 cold write + 3 warm reuse rounds (with on-demand fresh-prefix control round), reports net cache hit rate, per-round reuse, and TTFT speedup. Alerts are off by default; not shown on the public page |
+| `candy` | 3600s | 300s | 16384 | Candy logic puzzle. Only a final standalone integer `21` passes. Values such as `121`, `21.0`, or `21 or 22` fail |
+| `lmfpd` | 3600s | 300s per round | 16384 per round | Three numeric-sequence rounds, ranked against the whole reference bank. An empty `claimed_model` uses the model selected on the target. Rank 1 is normal; a bank hit that is not rank 1 is suspected degradation; a name missing from the bank still reports the closest model. Names are normalized, with fixed aliases for `gpt-6.1-sol` and `deepseek-flash` |
+| `pelican` | 3600s | 600s | 32768 | Asks the model to reply with the classic pelican-on-a-bicycle HTML animation (inline SVG, no tools). Only a complete document up to 256KiB is stored |
+| `custom_prompt` | 3600s | 90s | 4096 | Custom prompt with `exact_number`, `contains`, or `regex`, plus an optional forbidden string. Disabled configs do not block saving other plugins; enabling one requires both prompt and expected answer. It is not shown on the public page |
+| `prompt_cache` | 3600s | 120s | 512 | Active prompt-cache probe across OpenAI Chat, OpenAI Responses, and Anthropic (`/v1/messages`). Sends 1 cold write + 3 warm reuse rounds (with on-demand fresh-prefix control round), reports net cache hit rate, per-round reuse, and TTFT speedup. Alerts are off by default; not shown on the public page |
 
 Intelligence plugins accept `reasoning_effort`. For Anthropic `/v1/messages`, older Claude models use `thinking.budget_tokens`, while 4.6+ and 5.x use adaptive effort. `none` disables thinking, and `omit` sends no thinking field.
 For models that use a manual thinking budget, an explicit output budget must exceed 1024 tokens when thinking is enabled.

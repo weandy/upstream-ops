@@ -239,7 +239,7 @@ func TestAlerterPelicanTruncatedShowsPreciseDiagnosisAndReasoningEffort(t *testi
 			FinishReason: "length",
 			HTTPStatus:   200,
 			LatencyMS:    102200,
-			OutputTokens: 12288,
+			OutputTokens: 32768,
 			ErrorClass:   llmclient.ErrorClassTruncated,
 			ErrorMessage: "response truncated: length",
 		},
@@ -287,7 +287,7 @@ func TestAlerterPelicanTruncatedShowsPreciseDiagnosisAndReasoningEffort(t *testi
 	for _, want := range []string{
 		"模型：deepseek-v4.1-flash（思考档位：max）",
 		"输出达上限被截断",
-		"12288 / 请求上限 12288 tokens",
+		"32768 / 请求上限 32768 tokens",
 		"102.2s",
 		"降低思考档位",
 	} {
