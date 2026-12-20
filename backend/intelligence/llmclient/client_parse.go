@@ -554,7 +554,7 @@ func finalizeResponseMetrics(res *Response) {
 	case res.StreamVerdict == "suspect_buffered":
 		res.TPSInvalidReason = "suspect_buffered"
 	case res.VisibleTokens >= 100:
-		if res.Peak200Ratio >= 0.50 || span < 1_500_000 || res.SteadySpanUS < 1_200_000 || res.SteadyActiveBuckets < 10 {
+		if res.Peak200Ratio >= 0.50 || span < 900_000 || res.SteadySpanUS < 650_000 || res.SteadyActiveBuckets < 5 {
 			res.TPSInvalidReason = "insufficient_steady_window"
 			return
 		}

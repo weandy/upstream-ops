@@ -118,13 +118,23 @@ func TestSteadyThroughput260Words(t *testing.T) {
 	}
 }
 
+func TestSteadyThroughputHighSpeedBatched(t *testing.T) {
+	// 复现 6.3-astra 实测高速微批真流式：300 个可见 token，总跨度 1.6s，每 ~160ms 稳定吐一批，中段 7 个 100ms 桶、Peak200 ~20%。
+	reads := uniformReads(11, 1_600_000)
+	res := replayReads(12_000, 300, reads)
+	if res.StreamVerdict != "genuine_sse" || res.TPSQuality != "high" || res.TPSInvalidReason != "" ||
+		res.Peak200Ratio >= 0.50 || res.SteadyActiveBuckets < 5 || res.TPS < 160 || res.TPS > 200 {
+		t.Fatalf("high-speed batched stream: %+v", res)
+	}
+}
+
 func TestSteadyWindowLimits(t *testing.T) {
 	concentrated := uniformReads(101, 10_000_000)
 	concentrated[0].visBytes = 96 // 首个 200 ms 恰好占 98/196。
 	for _, reads := range [][]visibleRead{
-		uniformReads(100, 1_499_999), // 总跨度不足
-		uniformReads(100, 1_600_000), // 中段不足 1.2 秒
-		uniformReads(10, 3_000_000),  // 活跃桶不足
+		uniformReads(100, 899_999),  // 总跨度不足 900ms
+		uniformReads(100, 950_000),  // 中段不足 650ms
+		uniformReads(4, 3_000_000),  // 中段活跃桶不足 5
 		concentrated,
 	} {
 		res := replayReads(900, 100, reads)
