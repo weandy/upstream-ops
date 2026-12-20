@@ -272,7 +272,7 @@ func (c *Client) ListModels(ctx context.Context, ep Endpoint) ([]string, error) 
 }
 
 // Complete 向目标模型发送流式推理请求并采集完整性能与文本结果。
-func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
+func (c *Client) Complete(ctx context.Context, req Request) (response *Response, requestErr error) {
 	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 	if baseURL == "" {
 		return &Response{ErrorClass: ErrorClassConfig, ErrorMessage: "base_url is required"}, errors.New("base_url is required")
@@ -316,6 +316,16 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
 		httpReq.Header.Set("anthropic-version", DefaultAnthropicVersion)
 	}
 
+	if meter, ok := ctx.Value(meterKey{}).(RequestMeter); ok {
+		if err := reqCtx.Err(); err != nil {
+			return nil, err
+		}
+		after, err := meter.BeforeRequest(requestInfo(req, proto, payload))
+		if err != nil {
+			return nil, err
+		}
+		defer func() { after(response, requestErr) }()
+	}
 	started := time.Now()
 	httpResp, err := hc.Do(httpReq)
 	if err != nil {

@@ -178,6 +178,8 @@ func (s *Service) StartManualRunJob(targetID uint, detectorKey string, opts RunO
 
 	runOpts := opts
 	runOpts.Manual = true
+	runOpts.executionUUID = job.JobID
+	runOpts.runUUID = uuid.NewString()
 
 	s.jobWG.Add(1)
 	go func() {
@@ -191,6 +193,7 @@ func (s *Service) StartManualRunJob(targetID uint, detectorKey string, opts RunO
 					res = &DetectorRunResult{Status: storage.IntelligenceStatusError, Summary: "复测失败", ErrorMessage: execErr.Error()}
 				}
 				run := intelligenceRunFromResult(targetID, key, runOpts.ModelOverride, runOpts.ReasoningOverride, res)
+				run.RunUUID = runOpts.runUUID
 				execErr = s.Runs.AppendRetest(runOpts.retestOf, run)
 				if execErr == nil && res.Status == storage.IntelligenceStatusNormal {
 					s.notifyPublicDataChanged()
@@ -217,7 +220,7 @@ func (s *Service) StartManualRunJob(targetID uint, detectorKey string, opts RunO
 			job.CurrentDetector = detKey
 			s.manualJobsMu.Unlock()
 
-			res, execErr := s.ExecuteDetector(ctx, targetID, detKey, RunOptions{Manual: true})
+			res, execErr := s.ExecuteDetector(ctx, targetID, detKey, RunOptions{Manual: true, executionUUID: job.JobID})
 			if execErr != nil {
 				res = &DetectorRunResult{
 					Status:       storage.IntelligenceStatusError,

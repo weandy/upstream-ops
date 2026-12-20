@@ -156,6 +156,8 @@ func main() {
 	monitorSvc := monitor.NewService(channels, announcements, rates, monLogs, channelSvc, dispatcher, log)
 	intelCfg := cfg.Intelligence.WithDefaults()
 	intelligenceSvc := intelligence.NewService(db, cipher, channelSvc, llmclient.New(), log)
+	intelligenceSvc.SetPricingCatalog(gatewaySvc.Pricing)
+	intelligenceSvc.Costs.SetReadDB(readDB)
 	intelligenceSvc.UpdateProxyConfig(cfg.Proxy)
 	intelligenceSvc.UpdateUpstreamConfig(cfg.Upstream)
 	intelligenceSvc.SetLMFPDDataDir(intelCfg.LMFPDDataDir)

@@ -77,6 +77,8 @@ type ResultHook func(ctx context.Context, target *storage.ProbeTarget, cfg *stor
 // Service 外挂式监测核心领域服务。
 type Service struct {
 	db         *gorm.DB
+	Costs      *storage.ProbeCosts
+	pricing    ModelPricer
 	Targets    *storage.ProbeTargets
 	Configs    *storage.ProbeDetectorConfigs
 	Liveness   *storage.ProbeLivenessSamples
@@ -140,6 +142,7 @@ func NewService(
 
 	return &Service{
 		db:             db,
+		Costs:          storage.NewProbeCosts(db),
 		Targets:        storage.NewProbeTargets(db),
 		Configs:        storage.NewProbeDetectorConfigs(db),
 		Liveness:       storage.NewProbeLivenessSamples(db),
@@ -637,6 +640,7 @@ func (s *Service) RunLivenessNow(ctx context.Context, targetID uint, modelOverri
 		return nil, errors.New("model_name is required for liveness probe")
 	}
 
+	ctx, _ = s.meterContext(ctx, target, DetectorKeyLiveness, RunOptions{Manual: true})
 	sample := RunLivenessProbe(ctx, s.Client, llmclient.Request{
 		BaseURL:      ep.BaseURL,
 		APIKey:       ep.APIKey,

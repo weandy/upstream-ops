@@ -19,6 +19,7 @@ func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 		return
 	}
 	ig := g.Group("/intelligence")
+	registerIntelligenceCost(ig, d.Intelligence)
 
 	ig.GET("/detectors", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"data": d.Intelligence.ListDetectorMetas()})

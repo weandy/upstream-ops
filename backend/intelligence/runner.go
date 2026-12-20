@@ -45,6 +45,8 @@ type RunOptions struct {
 	ReasoningOverride string
 	ParamsOverride    string
 	retestOf          string
+	executionUUID     string
+	runUUID           string
 }
 
 // SetResultHook 注册检测完成后的回调钩子（如告警状态机）。
@@ -381,6 +383,7 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 		defer unlock()
 	}
 
+	ctx, meter := s.meterContext(ctx, target, key, opts)
 	// 主动测活不做跨目标缓存复用，需要如实采集本目标实时延迟。
 	if meta.Category == DetectorCategoryLiveness {
 		res, runErr := det.Run(ctx, s.Client, DetectorRunRequest{
@@ -515,6 +518,7 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 		return res, nil
 	}
 	run := intelligenceRunFromResult(target.ID, key, model, effort, res)
+	run.RunUUID = meter.runUUID
 	run.SharedCacheKey = sharedKey
 	if shared && s.Log != nil {
 		s.Log.Debug("intelligence detector coalesced via singleflight", "target_id", target.ID, "detector", key)
