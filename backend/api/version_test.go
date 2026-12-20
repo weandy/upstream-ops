@@ -21,6 +21,11 @@ func TestIsVersionNewer(t *testing.T) {
 		{latest: "v0.2.1", current: "0.2.0", want: true},
 		{latest: "0.2.0", current: "v0.2.0", want: false},
 		{latest: "0.1.9", current: "0.2.0", want: false},
+		{latest: "v0.6.18.1", current: "v0.6.18", want: true},
+		{latest: "v0.6.18.0", current: "v0.6.18", want: false},
+		{latest: "v0.6.18.2", current: "v0.6.18.1", want: true},
+		{latest: "v1.2", current: "v1.1.9", want: true},
+		{latest: "v1.2.3.4.5", current: "v1.2.3", want: false},
 	}
 	for _, tt := range tests {
 		if got := isVersionNewer(tt.latest, tt.current); got != tt.want {

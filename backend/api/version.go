@@ -140,33 +140,46 @@ func isVersionNewer(latest, current string) bool {
 	if !ok {
 		return false
 	}
-	for i := range lv {
-		if lv[i] > cv[i] {
+	// 逐段比较；两段长度不同时，短的一侧补 0（1.2 == 1.2.0，1.2.0.1 > 1.2.0）。
+	n := len(lv)
+	if len(cv) > n {
+		n = len(cv)
+	}
+	for i := 0; i < n; i++ {
+		var l, c int
+		if i < len(lv) {
+			l = lv[i]
+		}
+		if i < len(cv) {
+			c = cv[i]
+		}
+		if l > c {
 			return true
 		}
-		if lv[i] < cv[i] {
+		if l < c {
 			return false
 		}
 	}
 	return false
 }
 
-func parseVersion(v string) ([3]int, bool) {
-	var out [3]int
+// parseVersion 解析点分版本号，返回各段数字（支持 1~4 段，兼容 v0.6.18.1 等四段版本号）。
+func parseVersion(v string) ([]int, bool) {
 	v = strings.TrimSpace(strings.TrimPrefix(v, "v"))
 	if i := strings.IndexAny(v, "-+"); i >= 0 {
 		v = v[:i]
 	}
 	parts := strings.Split(v, ".")
-	if len(parts) != 3 {
-		return out, false
+	if len(parts) == 0 || len(parts) > 4 {
+		return nil, false
 	}
-	for i, p := range parts {
+	out := make([]int, 0, len(parts))
+	for _, p := range parts {
 		n, err := strconv.Atoi(p)
 		if err != nil || n < 0 {
-			return out, false
+			return nil, false
 		}
-		out[i] = n
+		out = append(out, n)
 	}
 	return out, true
 }
