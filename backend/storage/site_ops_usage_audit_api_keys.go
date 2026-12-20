@@ -17,30 +17,46 @@ type UsageAuditAPIKeyLookup struct {
 }
 
 func (s *SiteOpsStore) DueUsageAuditAPIKeyUser(ctx context.Context, state SiteOpsUsageAuditSync, now time.Time, cutoff time.Time) (user SiteOpsUsageAuditUser, err error) {
-	err = dueUsageAuditAPIKeyUser(s.db.WithContext(ctx), state, now, cutoff).Take(&user).Error
+	defer warnSlowSiteOps("DueUsageAuditAPIKeyUser", time.Now())
+	db := s.readDB.WithContext(ctx)
+	err = dueAuditKeyCursor(db, state, now).Take(&user).Error
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return
+	}
+	err = dueUsageAuditAPIKeyUser(db, state, now, cutoff).Take(&user).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		err = nil
 	}
 	return
 }
 
-func dueUsageAuditAPIKeyUser(db *gorm.DB, state SiteOpsUsageAuditSync, now, cutoff time.Time) *gorm.DB {
-	missing := db.Table("site_ops_usage_audit_logs AS l").Select("1").
-		Where("l.instance_id = ? AND l.cache_id = ? AND l.user_id = site_ops_usage_audit_users.user_id AND l.api_key_id > 0", state.InstanceID, state.CacheID).
-		Where(`NOT EXISTS (SELECT 1 FROM site_ops_usage_audit_api_keys AS k
-			WHERE k.instance_id = l.instance_id AND k.cache_id = l.cache_id AND k.api_key_id = l.api_key_id)`)
-	if !cutoff.IsZero() {
-		missing = missing.Where("l.created_at_ns >= ?", cutoff.UnixNano())
-	}
+func dueAuditKeyCursor(db *gorm.DB, state SiteOpsUsageAuditSync, now time.Time) *gorm.DB {
 	return auditScope(db.Model(&SiteOpsUsageAuditUser{}), state.InstanceID, state.CacheID).
 		Select("user_id", "api_key_lookup_page").
-		Where("api_key_lookup_after IS NULL OR api_key_lookup_after <= ?", now).
-		Where("api_key_lookup_page > 1 OR EXISTS (?)", missing).
+		Where("api_key_lookup_page > 1").Where("api_key_lookup_after IS NULL OR api_key_lookup_after <= ?", now).
 		Order("api_key_lookup_page DESC, user_id ASC")
 }
 
+func dueUsageAuditAPIKeyUser(db *gorm.DB, state SiteOpsUsageAuditSync, now, cutoff time.Time) *gorm.DB {
+	// SQLite 用 CROSS JOIN 固定用户表为外循环，按游标顺序逐个查覆盖索引，找到首条即可停止。
+	join := "JOIN"
+	if db.Dialector.Name() == "sqlite" {
+		join = "CROSS JOIN"
+	}
+	q := db.Table("site_ops_usage_audit_users AS u").Select("u.user_id, u.api_key_lookup_page").
+		Joins(join+" site_ops_usage_audit_logs AS l ON l.instance_id = u.instance_id AND l.cache_id = u.cache_id AND l.user_id = u.user_id").
+		Joins("LEFT JOIN site_ops_usage_audit_api_keys AS k ON k.instance_id = l.instance_id AND k.cache_id = l.cache_id AND k.api_key_id = l.api_key_id").
+		Where("u.instance_id = ? AND u.cache_id = ? AND u.api_key_lookup_page <= 1", state.InstanceID, state.CacheID).
+		Where("u.api_key_lookup_after IS NULL OR u.api_key_lookup_after <= ?", now).
+		Where("l.api_key_id > 0 AND k.api_key_id IS NULL")
+	if !cutoff.IsZero() {
+		q = q.Where("l.created_at_ns >= ?", cutoff.UnixNano())
+	}
+	return q.Order("u.api_key_lookup_page DESC, u.user_id ASC")
+}
+
 func (s *SiteOpsStore) UsageAuditAPIKeys(ctx context.Context, filter UsageAuditLogFilter, ids []int64) (rows []SiteOpsUsageAuditAPIKey, err error) {
-	err = auditScope(s.db.WithContext(ctx).Model(&SiteOpsUsageAuditAPIKey{}), filter.InstanceID, filter.CacheID).
+	err = auditScope(s.readDB.WithContext(ctx).Model(&SiteOpsUsageAuditAPIKey{}), filter.InstanceID, filter.CacheID).
 		Select("api_key_id", "name").Where("api_key_id IN ?", ids).Find(&rows).Error
 	return
 }

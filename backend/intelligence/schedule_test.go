@@ -13,7 +13,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
-func TestSaveTargetDetectorsStaggersHeavyDetectorsByFiveMinutesAndKeepsLivenessImmediate(t *testing.T) {
+func TestSaveTargetDetectorsStaggersHeavyDetectorsDynamicallyAndKeepsLivenessImmediate(t *testing.T) {
 	db := openIntelTestDB(t)
 	cipher, _ := crypto.NewCipher("stagger-single-secret-32-bytes!!")
 	svc := NewService(db, cipher, nil, nil, nil)
@@ -54,9 +54,9 @@ func TestSaveTargetDetectorsStaggersHeavyDetectorsByFiveMinutesAndKeepsLivenessI
 		key    string
 		offset time.Duration
 	}{
-		{DetectorKeyCandy, 5 * time.Minute},
-		{DetectorKeyLMFPD, 10 * time.Minute},
-		{DetectorKeyPelican, 15 * time.Minute},
+		{DetectorKeyCandy, 30 * time.Second},
+		{DetectorKeyLMFPD, 60 * time.Second},
+		{DetectorKeyPelican, 90 * time.Second},
 	}
 	for _, want := range wantOffsets {
 		cfg, err := svc.Configs.Find(target.ID, want.key)
@@ -121,24 +121,24 @@ func TestSaveTargetDetectorsStaggersAcrossSameSiteTargetsAndAllowsCrossSiteOverl
 	}
 	after := time.Now().UTC()
 
-	// 同站 tB 的 liveness 仍立即运行，重插件自动顺延到 +15m、+20m（避开 tA 的 +5m、+10m）。
+	// 同站 tB 的 liveness 仍立即运行，重插件自动顺延到 +90s、+120s（避开 tA 的 +30s、+60s）。
 	bLive, _ := svc.Configs.Find(tB.ID, DetectorKeyLiveness)
 	if bLive.NextRunAt == nil || bLive.NextRunAt.After(after.Add(2*time.Second)) {
 		t.Fatalf("expected tB liveness immediate, got %v", bLive.NextRunAt)
 	}
 	bCandy, _ := svc.Configs.Find(tB.ID, DetectorKeyCandy)
 	bLMFPD, _ := svc.Configs.Find(tB.ID, DetectorKeyLMFPD)
-	if bCandy.NextRunAt == nil || bCandy.NextRunAt.Before(before.Add(15*time.Minute-3*time.Second)) {
-		t.Fatalf("expected tB candy staggered after tA slots (>=+15m), got %v", bCandy.NextRunAt)
+	if bCandy.NextRunAt == nil || bCandy.NextRunAt.Before(before.Add(90*time.Second-3*time.Second)) {
+		t.Fatalf("expected tB candy staggered after tA slots (>=+90s), got %v", bCandy.NextRunAt)
 	}
-	if bLMFPD.NextRunAt == nil || bLMFPD.NextRunAt.Before(before.Add(20*time.Minute-3*time.Second)) {
-		t.Fatalf("expected tB lmfpd staggered to +20m, got %v", bLMFPD.NextRunAt)
+	if bLMFPD.NextRunAt == nil || bLMFPD.NextRunAt.Before(before.Add(120*time.Second-3*time.Second)) {
+		t.Fatalf("expected tB lmfpd staggered to +120s, got %v", bLMFPD.NextRunAt)
 	}
 
-	// 跨站 tC 不受 tA/tB 槽位占用影响，独立从 +5m 起排。
+	// 跨站 tC 不受 tA/tB 槽位占用影响，独立从 +30s 起排。
 	cCandy, _ := svc.Configs.Find(tC.ID, DetectorKeyCandy)
-	if cCandy.NextRunAt == nil || cCandy.NextRunAt.After(after.Add(5*time.Minute+3*time.Second)) || cCandy.NextRunAt.Before(before.Add(5*time.Minute-3*time.Second)) {
-		t.Fatalf("expected cross-site tC candy at +5m, got %v", cCandy.NextRunAt)
+	if cCandy.NextRunAt == nil || cCandy.NextRunAt.After(after.Add(5*time.Minute+3*time.Second)) || cCandy.NextRunAt.Before(before.Add(30*time.Second-3*time.Second)) {
+		t.Fatalf("expected cross-site tC candy at +30s, got %v", cCandy.NextRunAt)
 	}
 }
 
@@ -177,11 +177,11 @@ func TestUpdateTargetResetBackoffStaggersHeavyDetectors(t *testing.T) {
 	if live.NextRunAt == nil || live.NextRunAt.After(after.Add(2*time.Second)) {
 		t.Fatalf("expected liveness immediate after UpdateTarget reset, got %v", live.NextRunAt)
 	}
-	if candy.NextRunAt == nil || candy.NextRunAt.Before(before.Add(5*time.Minute-3*time.Second)) {
-		t.Fatalf("expected candy staggered >= +5m after UpdateTarget reset, got %v", candy.NextRunAt)
+	if candy.NextRunAt == nil || candy.NextRunAt.Before(before.Add(30*time.Second-3*time.Second)) {
+		t.Fatalf("expected candy staggered >= +30s after UpdateTarget reset, got %v", candy.NextRunAt)
 	}
-	if pelican.NextRunAt == nil || pelican.NextRunAt.Before(before.Add(10*time.Minute-3*time.Second)) {
-		t.Fatalf("expected pelican staggered >= +10m after UpdateTarget reset, got %v", pelican.NextRunAt)
+	if pelican.NextRunAt == nil || pelican.NextRunAt.Before(before.Add(60*time.Second-3*time.Second)) {
+		t.Fatalf("expected pelican staggered >= +60s after UpdateTarget reset, got %v", pelican.NextRunAt)
 	}
 }
 
@@ -234,7 +234,7 @@ func TestRebalanceHeavySchedulesIdempotentAndRespectsBackoff(t *testing.T) {
 		t.Fatalf("backed-off config was altered: %+v", bCacheAfter)
 	}
 
-	// 校验同站全部 4 个重插件两两间距 >= 5 分钟。
+	// 校验同站全部 4 个重插件两两间距 >= 30 秒。
 	var times []time.Time
 	for _, pair := range []struct {
 		tid uint
@@ -263,8 +263,8 @@ func TestRebalanceHeavySchedulesIdempotentAndRespectsBackoff(t *testing.T) {
 		}
 	}
 
-	// 1 分钟后重启再次重排应完全幂等（moved == 0）。
-	movedAgain, err := svc.RebalanceHeavySchedules(now.Add(time.Minute))
+	// 1 秒后重启再次重排应完全幂等（moved == 0）。
+	movedAgain, err := svc.RebalanceHeavySchedules(now.Add(time.Second))
 	if err != nil {
 		t.Fatalf("second RebalanceHeavySchedules: %v", err)
 	}
@@ -371,7 +371,8 @@ func TestDispatchDueJobsSerializesHeavyPerSiteWhileAllowingLivenessAndCrossSite(
 		_ = svc.Configs.UpdateSchedule(cfg.ID, due.Add(-time.Hour), due)
 	}
 
-	sem := make(chan struct{}, 4)
+	sem := newRunnerSlots(4)
+	sem.long <- struct{}{} // 长任务池满载时，测活与短探测仍能派发。
 	svc.dispatchDueJobs(context.Background(), context.Background(), sem)
 
 	// 1. 同站 liveness 与跨站重插件应立刻执行，不受同站重插件阻塞。
@@ -402,6 +403,7 @@ func TestDispatchDueJobsSerializesHeavyPerSiteWhileAllowingLivenessAndCrossSite(
 	}
 
 	// 放行第 1 个重插件并等待其完成。
+	<-sem.long
 	close(releaseSameHeavy)
 	svc.jobWG.Wait()
 
@@ -474,11 +476,11 @@ func TestSaveTargetDetectorsStaggersSameChannelTargetsWithoutBaseURL(t *testing.
 	if c1.NextRunAt == nil || c2.NextRunAt == nil {
 		t.Fatalf("expected non-nil next_run_at: c1=%v c2=%v", c1.NextRunAt, c2.NextRunAt)
 	}
-	if c1.NextRunAt.Before(before.Add(5*time.Minute-3*time.Second)) {
-		t.Fatalf("expected t1 candy at +5m, got %v", c1.NextRunAt)
+	if c1.NextRunAt.Before(before.Add(30*time.Second - 3*time.Second)) {
+		t.Fatalf("expected t1 candy at +30s, got %v", c1.NextRunAt)
 	}
 	if c2.NextRunAt.Sub(c1.NextRunAt.UTC()) < DefaultHeavyStaggerStep-time.Second {
-		t.Fatalf("expected same-channel t2 pelican staggered >=5m after t1 candy, got c1=%v c2=%v", c1.NextRunAt, c2.NextRunAt)
+		t.Fatalf("expected same-channel t2 pelican staggered >=30s after t1 candy, got c1=%v c2=%v", c1.NextRunAt, c2.NextRunAt)
 	}
 }
 
@@ -522,7 +524,7 @@ func TestDispatchDueJobsSerializesSameSiteLivenessAcrossTicks(t *testing.T) {
 		{DetectorKey: DetectorKeyLiveness, Enabled: true, ModelName: "m2", IntervalSeconds: 60},
 	})
 
-	sem := make(chan struct{}, 3)
+	sem := newRunnerSlots(3)
 	svc.dispatchDueJobs(context.Background(), context.Background(), sem)
 
 	select {
@@ -546,5 +548,13 @@ func TestDispatchDueJobsSerializesSameSiteLivenessAcrossTicks(t *testing.T) {
 	s2, _ := svc.Liveness.ListRecentByTarget(t2.ID, 5)
 	if len(s1) != 1 || len(s2) != 1 {
 		t.Fatalf("expected both liveness targets to complete across consecutive ticks, got len(s1)=%d len(s2)=%d", len(s1), len(s2))
+	}
+}
+
+func TestHeavyStaggerScalesWithInterval(t *testing.T) {
+	for interval, seconds := range map[int]int{60: 6, 300: 30, 600: 30, 3600: 30} {
+		if got := heavyStaggerStepForInterval(interval); got != time.Duration(seconds)*time.Second {
+			t.Fatalf("interval=%d step=%s", interval, got)
+		}
 	}
 }

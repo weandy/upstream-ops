@@ -189,7 +189,7 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 		if hasPrev {
 			nextRunAt = prev.NextRunAt
 			// 从禁用切换为启用、或缺少计划时间时，安排下一轮执行：
-			// liveness 立即执行；重型插件按同站 5 分钟步长错峰排期。
+			// liveness 立即执行；重型插件按同站动态步长错峰排期。
 			if in.Enabled && (!prev.Enabled || nextRunAt == nil) {
 				if isHeavy {
 					needHeavySlot = true
@@ -700,13 +700,13 @@ func (s *Service) startTickerLocked(tickInterval time.Duration, concurrency int)
 	s.runnerConcurrency = concurrency
 	s.runnerGen++
 	gen := s.runnerGen
-	sem := make(chan struct{}, concurrency)
+	slots := newRunnerSlots(concurrency)
 	jobCtx := s.shutdownCtx
 
 	s.tickWG.Add(1)
 	go func() {
 		defer s.tickWG.Done()
-		s.dispatchDueJobs(tickCtx, jobCtx, sem)
+		s.dispatchDueJobs(tickCtx, jobCtx, slots)
 		ticker := time.NewTicker(tickInterval)
 		defer ticker.Stop()
 		for {
@@ -714,7 +714,7 @@ func (s *Service) startTickerLocked(tickInterval time.Duration, concurrency int)
 			case <-tickCtx.Done():
 				return
 			case <-ticker.C:
-				s.dispatchDueJobs(tickCtx, jobCtx, sem)
+				s.dispatchDueJobs(tickCtx, jobCtx, slots)
 			}
 		}
 	}()
@@ -755,7 +755,19 @@ func (s *Service) Stop() {
 	s.jobWG.Wait()
 }
 
-func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, sem chan struct{}) {
+type runnerSlots struct {
+	liveness, regular, long chan struct{}
+}
+
+func newRunnerSlots(concurrency int) runnerSlots {
+	return runnerSlots{
+		liveness: make(chan struct{}, concurrency),
+		regular:  make(chan struct{}, max(1, concurrency-1)),
+		long:     make(chan struct{}, 1),
+	}
+}
+
+func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, slots runnerSlots) {
 	now := time.Now().UTC()
 	dueList, err := s.Configs.ListDue(now)
 	if err != nil {
@@ -810,20 +822,27 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, sem chan stru
 		}
 		cfg := cfg
 		isHeavy := s.isHeavyDetector(cfg.DetectorKey)
+		sem := slots.regular
+		if !isHeavy {
+			sem = slots.liveness
+		} else if cfg.DetectorKey == DetectorKeyPelican || cfg.DetectorKey == DetectorKeyLMFPD {
+			sem = slots.long
+		}
+		// 满槽任务保持到期，继续派发其他池的任务，避免阻塞下一轮测活。
+		select {
+		case sem <- struct{}{}:
+		default:
+			continue
+		}
 		siteKey := resolveSiteKey(cfg.TargetID)
 		if isHeavy && s.isHeavySiteCoolingDown(siteKey, now) {
+			<-sem
 			continue
 		}
 
 		interval := time.Duration(cfg.IntervalSeconds) * time.Second
 		if interval < MinDetectorIntervalSec*time.Second {
 			interval = MinDetectorIntervalSec * time.Second
-		}
-		// 先获取并发槽，避免并发满载且 tickCtx 被取消时提前推进 next_run_at 导致漏跑一整轮。
-		select {
-		case sem <- struct{}{}:
-		case <-tickCtx.Done():
-			return
 		}
 		// 慢任务跨过下一个到期时间时，等它完成排期再拾取。
 		lock := s.targetDetectorMutex(cfg.TargetID, cfg.DetectorKey)
@@ -895,14 +914,16 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, sem chan stru
 					finished,
 				)
 			}
-			_ = s.Configs.UpdateScheduleWithBackoff(
+			if err := s.Configs.UpdateScheduleWithBackoff(
 				scheduleCfg.ID,
 				finished,
 				decision.NextRunAt,
 				decision.ConsecutiveErrors,
 				decision.LastErrorClass,
 				decision.BackoffUntil,
-			)
+			); err != nil && s.Log != nil {
+				s.Log.Warn("update probe schedule failed", "config_id", cfg.ID, "err", err)
+			}
 			if execErr != nil && s.Log != nil {
 				s.Log.Warn("scheduled probe execution failed",
 					"target_id", cfg.TargetID,

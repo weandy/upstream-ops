@@ -566,8 +566,8 @@ func TestDispatchDueJobsDoesNotAdvanceScheduleBeforeAcquiringSlot(t *testing.T) 
 	}
 
 	// 占满信号量并在短时间后取消 tickCtx，模拟并发满载时触发 Reconfigure。
-	sem := make(chan struct{}, 1)
-	sem <- struct{}{}
+	sem := newRunnerSlots(1)
+	sem.regular <- struct{}{}
 	tickCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
 
@@ -610,7 +610,7 @@ func TestDispatchDueJobsSkipsBusyDetector(t *testing.T) {
 	}()
 	tickCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	svc.dispatchDueJobs(tickCtx, context.Background(), make(chan struct{}, 1))
+	svc.dispatchDueJobs(tickCtx, context.Background(), newRunnerSlots(1))
 
 	busyConfig, err := svc.Configs.Find(busy.ID, DetectorKeyLiveness)
 	if err != nil || busyConfig.LastRunAt != nil {

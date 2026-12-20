@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	// DefaultHeavyStaggerStep 同上游站点下重型智力插件之间的默认错峰步长（5 分钟）。
-	DefaultHeavyStaggerStep = 5 * time.Minute
+	// DefaultHeavyStaggerStep 同上游站点下重型智力插件之间的最大错峰步长。
+	DefaultHeavyStaggerStep = 30 * time.Second
 	// DefaultHeavySiteCooldown 运行时同上游站点相邻两个重型插件结束后的最小喘气冷却。
 	DefaultHeavySiteCooldown = 5 * time.Second
 )
@@ -31,7 +31,7 @@ func (s *Service) isHeavyDetector(key string) bool {
 
 func heavyStaggerStepForInterval(intervalSec int) time.Duration {
 	if intervalSec > 0 {
-		dur := time.Duration(intervalSec) * time.Second
+		dur := time.Duration(intervalSec) * time.Second / 10
 		if dur < DefaultHeavyStaggerStep {
 			return dur
 		}
@@ -240,7 +240,7 @@ func (s *Service) collectSameSiteOccupiedHeavyTimes(
 }
 
 // resetTargetBackoffStaggered 清零目标退避状态，立即恢复 liveness，
-// 并将该目标下已启用的重型插件按同站 5 分钟步长重新错峰排期。
+// 并将该目标下已启用的重型插件按同站动态步长重新错峰排期。
 func (s *Service) resetTargetBackoffStaggered(targetID uint, now time.Time) error {
 	target, err := s.Targets.FindByID(targetID)
 	if err != nil {
@@ -301,7 +301,7 @@ func (s *Service) resetTargetBackoffStaggered(targetID uint, now time.Time) erro
 }
 
 // RebalanceHeavySchedules 在调度器启动时对存量已启用的重型插件做一次幂等错峰重排：
-//   - 仅处理同一上游站点内过期、缺少计划时间或彼此间距 < 5 分钟的重型插件；
+//   - 仅处理同一上游站点内过期、缺少计划时间或彼此间距小于动态步长的重型插件；
 //   - 已经错开且仍在未来的插件保持原地不动，重启不重复洗牌；
 //   - 处于上游退避期（backoff_until > now）的插件严格保留原退避时间并计入已占用槽位。
 func (s *Service) RebalanceHeavySchedules(now time.Time) (int, error) {
@@ -419,7 +419,7 @@ func (s *Service) RebalanceHeavySchedules(now time.Time) (int, error) {
 	return len(updates), nil
 }
 
-// avoidHeavySiteCollision 在重型插件正常结束计算下次时间后，如恰巧与同站其它重型插件撞在 5 分钟内，
+// avoidHeavySiteCollision 在重型插件正常结束计算下次时间后，如恰巧与同站其它重型插件间距过小，
 // 自动顺延至最近的空槽（正常错峰场景零碰撞、完全保留原锚点）。
 func (s *Service) avoidHeavySiteCollision(
 	targetID uint,

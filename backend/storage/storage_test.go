@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -1250,5 +1251,61 @@ func TestGatewayUsageListModels(t *testing.T) {
 	}
 	if len(withModel) != 3 {
 		t.Fatalf("model filter should be ignored, got %d", len(withModel))
+	}
+}
+
+func TestSQLiteReaderPoolDuringWrite(t *testing.T) {
+	for _, path := range []string{":memory:", filepath.Join(t.TempDir(), "pools.db")} {
+		cfg := DBConfig{Path: path}
+		writer, err := Open(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, _ := writer.DB()
+		defer w.Close()
+		reader, err := OpenReadDB(cfg, writer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path == ":memory:" {
+			if reader != writer {
+				t.Fatal("memory pool split")
+			}
+			continue
+		}
+		r, _ := reader.DB()
+		defer r.Close()
+		if r.Stats().MaxOpenConnections != 3 || w.Stats().MaxOpenConnections != 1 {
+			t.Fatal("pool sizes")
+		}
+		if err := writer.Exec("CREATE TABLE sample(id integer)").Error; err != nil {
+			t.Fatal(err)
+		}
+		tx := writer.Begin()
+		defer tx.Rollback()
+		if err := tx.Exec("INSERT INTO sample VALUES (1)").Error; err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		for range 3 {
+			conn, err := r.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.PingContext(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for query, want := range map[string]string{"PRAGMA query_only": "1", "PRAGMA foreign_keys": "1", "PRAGMA synchronous": "1", "PRAGMA busy_timeout": "5000", "PRAGMA journal_mode": "wal", "SELECT count(*) FROM sample": "0"} {
+				var got string
+				if err := conn.QueryRowContext(ctx, query).Scan(&got); err != nil || got != want {
+					t.Fatalf("%s=%s err=%v", query, got, err)
+				}
+			}
+			if _, err := conn.ExecContext(ctx, "INSERT INTO sample VALUES (2)"); err == nil {
+				t.Fatal("reader allowed write")
+			}
+		}
 	}
 }

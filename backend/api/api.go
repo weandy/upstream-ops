@@ -57,6 +57,7 @@ type channelService interface {
 // Deps 把所有 handler 需要的依赖打包传入。
 type Deps struct {
 	DB            *gorm.DB
+	ReadDB        *gorm.DB
 	Cipher        *crypto.Cipher
 	Runtime       *runtimeconfig.Manager
 	Channels      *storage.Channels
@@ -89,7 +90,11 @@ func Register(r *gin.Engine, d *Deps) {
 	r.Use(usageAuditResponseGuard)
 	r.Use(mailResponseGuard)
 	r.GET("/healthz", func(c *gin.Context) {
-		sqlDB, err := d.DB.DB()
+		reader := d.ReadDB
+		if reader == nil {
+			reader = d.DB
+		}
+		sqlDB, err := reader.DB()
 		if err != nil {
 			if d.Log != nil {
 				d.Log.Warn("healthz db handle failed", "err", err)

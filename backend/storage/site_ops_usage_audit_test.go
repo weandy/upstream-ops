@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -181,6 +182,8 @@ func TestUsageAuditAPIKeyCatalogUpgradesOldCache(t *testing.T) {
 	}
 	for _, ddl := range []string{
 		"ALTER TABLE site_ops_usage_audit_sync DROP COLUMN api_key_lookup_after",
+		"DROP INDEX idx_audit_key_cursor",
+		"DROP INDEX idx_audit_uid_time_key",
 		"ALTER TABLE site_ops_usage_audit_users DROP COLUMN api_key_lookup_page",
 		"ALTER TABLE site_ops_usage_audit_users DROP COLUMN api_key_lookup_after",
 		"DROP TABLE site_ops_usage_audit_api_keys",
@@ -258,11 +261,63 @@ func TestUsageAuditFilterDialectSQL(t *testing.T) {
 			state := SiteOpsUsageAuditSync{InstanceID: 1, CacheID: "scope"}
 			stmt = dueUsageAuditAPIKeyUser(db, state, now, cutoff).Take(&SiteOpsUsageAuditUser{}).Statement
 			sqlText := stmt.SQL.String()
-			if !strings.Contains(sqlText, "EXISTS (SELECT 1 FROM site_ops_usage_audit_logs AS l") ||
-				!strings.Contains(sqlText, "NOT EXISTS (SELECT 1 FROM site_ops_usage_audit_api_keys AS k") ||
-				len(stmt.Vars) != 7 || stmt.Vars[5] != cutoff.UnixNano() {
+			if !strings.Contains(sqlText, "JOIN site_ops_usage_audit_logs AS l") ||
+				!strings.Contains(sqlText, "LEFT JOIN site_ops_usage_audit_api_keys AS k") ||
+				len(stmt.Vars) != 5 || stmt.Vars[3] != cutoff.UnixNano() {
 				t.Fatal(sqlText, stmt.Vars)
 			}
 		})
+	}
+}
+
+func TestAuditKeyCursorAndCoveringIndex(t *testing.T) {
+	store := newTestSiteOpsStore(t)
+	db := store.db
+	state := SiteOpsUsageAuditSync{InstanceID: 1, CacheID: "test"}
+	now := time.Now().UTC()
+	later := now.Add(time.Hour)
+	cutoff := now.Add(-time.Minute)
+	users := []SiteOpsUsageAuditUser{
+		{InstanceID: 1, CacheID: "test", UserID: 1},
+		{InstanceID: 1, CacheID: "test", UserID: 2, APIKeyLookupPage: 2},
+		{InstanceID: 1, CacheID: "test", UserID: 3, APIKeyLookupPage: 3, APIKeyLookupAfter: &later},
+	}
+	if err := db.Create(&users).Error; err != nil {
+		t.Fatal(err)
+	}
+	row := SiteOpsUsageAuditLog{InstanceID: 1, CacheID: "test", UserID: 1, APIKeyID: 4, CreatedAtNS: now.UnixNano(), IPRaw: []byte("ip"), UARaw: []byte("ua"), UAHash: make([]byte, 32)}
+	if err := db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	check := func(from time.Time, want int64) {
+		t.Helper()
+		user, err := store.DueUsageAuditAPIKeyUser(context.Background(), state, now, from)
+		if err != nil || user.UserID != want {
+			t.Fatalf("user=%d want %d err=%v", user.UserID, want, err)
+		}
+	}
+	check(cutoff, 2)
+	if err := db.Delete(&users[1]).Error; err != nil {
+		t.Fatal(err)
+	}
+	check(cutoff, 1)
+	check(later, 0)
+	if err := db.Create(&SiteOpsUsageAuditAPIKey{InstanceID: 1, CacheID: "test", APIKeyID: 4, Name: []byte("key")}).Error; err != nil {
+		t.Fatal(err)
+	}
+	check(time.Time{}, 0)
+	dry := db.Session(&gorm.Session{DryRun: true})
+	for want, q := range map[string]*gorm.DB{
+		"idx_audit_key_cursor":                  dueAuditKeyCursor(dry, state, now),
+		"COVERING INDEX idx_audit_uid_time_key": dueUsageAuditAPIKeyUser(dry, state, now, cutoff),
+	} {
+		stmt := q.Take(&SiteOpsUsageAuditUser{}).Statement
+		var plan []struct{ Detail string }
+		if err := db.Raw("EXPLAIN QUERY PLAN "+stmt.SQL.String(), stmt.Vars...).Scan(&plan).Error; err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(fmt.Sprint(plan), want) {
+			t.Fatalf("want %s, plan %v", want, plan)
+		}
 	}
 }

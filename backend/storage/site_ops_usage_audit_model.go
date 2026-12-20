@@ -28,13 +28,13 @@ const (
 // Raw telemetry is stored in binary columns to preserve bytes independently of collation.
 type SiteOpsUsageAuditLog struct {
 	ID                  uint64 `gorm:"primaryKey;index:idx_audit_purge,priority:2"`
-	InstanceID          uint   `gorm:"not null;uniqueIndex:uq_audit_log,priority:1;index:idx_audit_time,priority:1;index:idx_audit_uid,priority:1;index:idx_audit_key,priority:1;index:idx_audit_client,priority:1;index:idx_audit_ua,priority:1;index:idx_audit_ip,priority:1"`
-	CacheID             string `gorm:"size:36;not null;uniqueIndex:uq_audit_log,priority:2;index:idx_audit_time,priority:2;index:idx_audit_uid,priority:2;index:idx_audit_key,priority:2;index:idx_audit_client,priority:2;index:idx_audit_ua,priority:2;index:idx_audit_ip,priority:2"`
+	InstanceID          uint   `gorm:"not null;uniqueIndex:uq_audit_log,priority:1;index:idx_audit_time,priority:1;index:idx_audit_uid,priority:1;index:idx_audit_key,priority:1;index:idx_audit_client,priority:1;index:idx_audit_ua,priority:1;index:idx_audit_ip,priority:1;index:idx_audit_uid_time_key,priority:1"`
+	CacheID             string `gorm:"size:36;not null;uniqueIndex:uq_audit_log,priority:2;index:idx_audit_time,priority:2;index:idx_audit_uid,priority:2;index:idx_audit_key,priority:2;index:idx_audit_client,priority:2;index:idx_audit_ua,priority:2;index:idx_audit_ip,priority:2;index:idx_audit_uid_time_key,priority:2"`
 	UpstreamLogID       int64  `gorm:"not null;uniqueIndex:uq_audit_log,priority:3;index:idx_audit_time,priority:4"`
-	CreatedAtNS         int64  `gorm:"not null;index:idx_audit_time,priority:3;index:idx_audit_purge,priority:1"`
+	CreatedAtNS         int64  `gorm:"not null;index:idx_audit_time,priority:3;index:idx_audit_purge,priority:1;index:idx_audit_uid_time_key,priority:4"`
 	IngestRevision      int64  `gorm:"not null"`
-	UserID              int64  `gorm:"not null;index:idx_audit_uid,priority:3"`
-	APIKeyID            int64  `gorm:"not null;index:idx_audit_key,priority:3"`
+	UserID              int64  `gorm:"not null;index:idx_audit_uid,priority:3;index:idx_audit_uid_time_key,priority:3"`
+	APIKeyID            int64  `gorm:"not null;index:idx_audit_key,priority:3;index:idx_audit_uid_time_key,priority:5"`
 	AccountID           int64  `gorm:"not null"`
 	GroupID             *int64
 	Model               []byte
@@ -110,16 +110,16 @@ type SiteOpsUsageAuditDay struct {
 func (SiteOpsUsageAuditDay) TableName() string { return "site_ops_usage_audit_days" }
 
 type SiteOpsUsageAuditUser struct {
-	InstanceID        uint   `gorm:"primaryKey;autoIncrement:false;index:idx_audit_email,priority:1;index:idx_audit_user_due,priority:1"`
-	CacheID           string `gorm:"size:36;primaryKey;index:idx_audit_email,priority:2;index:idx_audit_user_due,priority:2"`
-	UserID            int64  `gorm:"primaryKey;autoIncrement:false;index:idx_audit_email,priority:4"`
+	InstanceID        uint   `gorm:"primaryKey;autoIncrement:false;index:idx_audit_email,priority:1;index:idx_audit_user_due,priority:1;index:idx_audit_key_cursor,priority:1"`
+	CacheID           string `gorm:"size:36;primaryKey;index:idx_audit_email,priority:2;index:idx_audit_user_due,priority:2;index:idx_audit_key_cursor,priority:2"`
+	UserID            int64  `gorm:"primaryKey;autoIncrement:false;index:idx_audit_email,priority:4;index:idx_audit_key_cursor,priority:4"`
 	Email             []byte
 	EmailFold         []byte `gorm:"size:1024;index:idx_audit_email,priority:3"`
 	EmailFoldFull     []byte
 	State             string `gorm:"size:16;not null;index:idx_audit_user_due,priority:3"`
 	ObservedAt        *time.Time
 	NextFetchAt       *time.Time `gorm:"index:idx_audit_user_due,priority:4"`
-	APIKeyLookupPage  int        `gorm:"not null;default:0"`
+	APIKeyLookupPage  int        `gorm:"not null;default:0;index:idx_audit_key_cursor,priority:3,sort:desc"`
 	APIKeyLookupAfter *time.Time
 }
 

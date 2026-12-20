@@ -32,7 +32,7 @@ func auditState(db *gorm.DB, id uint, lock bool) (row SiteOpsUsageAuditSync, err
 }
 
 func (s *SiteOpsStore) UsageAuditCacheID(ctx context.Context, id uint) (string, error) {
-	row, err := auditState(s.db.WithContext(ctx).Select("cache_id"), id, false)
+	row, err := auditState(s.readDB.WithContext(ctx).Select("cache_id"), id, false)
 	return row.CacheID, err
 }
 
@@ -140,7 +140,7 @@ func auditReadOptions(db *gorm.DB) *sql.TxOptions {
 }
 
 func (s *SiteOpsStore) UsageAuditState(ctx context.Context, epoch UsageAuditEpoch, first, last string) (out UsageAuditStateView, err error) {
-	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.readDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		inst, err := findSiteOpsInstance(tx.Select("id", "generation", "cred_gen", "enabled", "backoff_until", "proxy_enabled"), epoch.InstanceID)
 		if err != nil {
 			return err
@@ -161,7 +161,7 @@ func (s *SiteOpsStore) UsageAuditState(ctx context.Context, epoch UsageAuditEpoc
 		}
 		return auditScope(tx.Model(&SiteOpsUsageAuditUser{}), epoch.InstanceID, out.Sync.CacheID).
 			Where("state = ?", AuditUserPending).Count(&out.PendingUsers).Error
-	}, auditReadOptions(s.db))
+	}, auditReadOptions(s.readDB))
 	return
 }
 
@@ -229,7 +229,7 @@ func dueUsageAudit(db *gorm.DB, now time.Time) *gorm.DB {
 }
 
 func (s *SiteOpsStore) DueUsageAudit(ctx context.Context, now time.Time, limit int) (ids []uint, err error) {
-	err = dueUsageAudit(s.db.WithContext(ctx).Model(&SiteOpsUsageAuditSync{}), now).
+	err = dueUsageAudit(s.readDB.WithContext(ctx).Model(&SiteOpsUsageAuditSync{}), now).
 		Order("next_run_at, instance_id").Limit(limit).Pluck("instance_id", &ids).Error
 	return
 }
@@ -269,12 +269,12 @@ func (s *SiteOpsStore) LeaseUsageAudit(ctx context.Context, id uint, owner strin
 }
 
 func (s *SiteOpsStore) UsageAuditDays(ctx context.Context, state SiteOpsUsageAuditSync, first, last string) (out []SiteOpsUsageAuditDay, err error) {
-	err = auditDays(s.db.WithContext(ctx), state, first, last).Order("source_date DESC").Find(&out).Error
+	err = auditDays(s.readDB.WithContext(ctx), state, first, last).Order("source_date DESC").Find(&out).Error
 	return
 }
 
 func (s *SiteOpsStore) DueUsageAuditUser(ctx context.Context, state SiteOpsUsageAuditSync, now time.Time) (user SiteOpsUsageAuditUser, found bool, err error) {
-	err = auditScope(s.db.WithContext(ctx), state.InstanceID, state.CacheID).
+	err = auditScope(s.readDB.WithContext(ctx), state.InstanceID, state.CacheID).
 		Where("state IN ? AND next_fetch_at <= ?", []string{AuditUserPending, AuditUserMissing, AuditUserDeleted}, now).
 		Order("next_fetch_at, user_id").Take(&user).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -304,6 +304,7 @@ type UsageAuditCommit struct {
 }
 
 func (s *SiteOpsStore) CommitUsageAudit(ctx context.Context, lease SiteOpsUsageAuditSync, in UsageAuditCommit) error {
+	defer warnSlowSiteOps("CommitUsageAudit", time.Now())
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		inst, err := lockSiteOpsInstanceForWrite(tx, lease.InstanceID)
 		if err != nil {
@@ -464,7 +465,7 @@ func auditContains(db *gorm.DB, column string) string {
 }
 
 func (s *SiteOpsStore) usageAuditLogScope(ctx context.Context, f UsageAuditLogFilter) *gorm.DB {
-	return auditScope(s.db.WithContext(ctx).Model(&SiteOpsUsageAuditLog{}), f.InstanceID, f.CacheID).
+	return auditScope(s.readDB.WithContext(ctx).Model(&SiteOpsUsageAuditLog{}), f.InstanceID, f.CacheID).
 		Where("created_at_ns >= ? AND created_at_ns < ? AND ingest_revision <= ?", f.FromNS, f.ToNS, f.Revision)
 }
 
@@ -549,11 +550,13 @@ func (s *SiteOpsStore) UsageAuditDistinctValues(ctx context.Context, f UsageAudi
 }
 
 func (s *SiteOpsStore) CountUsageAuditLogs(ctx context.Context, f UsageAuditLogFilter) (total int64, err error) {
+	defer warnSlowSiteOps("CountUsageAuditLogs", time.Now())
 	err = s.usageAuditLogs(ctx, f).Count(&total).Error
 	return
 }
 
 func (s *SiteOpsStore) ReadUsageAuditLogs(ctx context.Context, f UsageAuditLogFilter, visit func(SiteOpsUsageAuditLog)) error {
+	defer warnSlowSiteOps("ReadUsageAuditLogs", time.Now())
 	return readUsageAuditRows(s.usageAuditLogs(ctx, f).Order("created_at_ns DESC, upstream_log_id DESC"), visit)
 }
 
@@ -574,12 +577,13 @@ func readUsageAuditRows[T any](q *gorm.DB, visit func(T)) error {
 }
 
 func (s *SiteOpsStore) UsageAuditLogPage(ctx context.Context, f UsageAuditLogFilter, offset, size int) (rows []SiteOpsUsageAuditLog, err error) {
+	defer warnSlowSiteOps("UsageAuditLogPage", time.Now())
 	err = s.usageAuditLogs(ctx, f).Order("created_at_ns DESC, upstream_log_id DESC").Offset(offset).Limit(size).Find(&rows).Error
 	return
 }
 
 func (s *SiteOpsStore) SearchUsageAuditUsers(ctx context.Context, id uint, cacheID, fold string, ids []int64, offset, size int) (rows []SiteOpsUsageAuditUser, total int64, err error) {
-	q := auditScope(s.db.WithContext(ctx).Model(&SiteOpsUsageAuditUser{}), id, cacheID)
+	q := auditScope(s.readDB.WithContext(ctx).Model(&SiteOpsUsageAuditUser{}), id, cacheID)
 	if len(ids) > 0 {
 		q = q.Where("user_id IN ?", ids)
 	}
@@ -622,6 +626,7 @@ type auditPurgeUser struct {
 // Each delete is bounded. Retired identifiers are never reused, so a selection
 // of retired rows remains safe if a site changes or disappears during cleanup.
 func (s *SiteOpsStore) PurgeUsageAudit(ctx context.Context, cutoffNS *int64, firstRetainedDay string, batchSize, maxBatches int) (deleted int64, err error) {
+	defer warnSlowSiteOps("PurgeUsageAudit", time.Now())
 	if batchSize <= 0 || maxBatches <= 0 {
 		return 0, nil
 	}

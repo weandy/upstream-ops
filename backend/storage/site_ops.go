@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -51,22 +52,35 @@ func setSiteOpsColumn[T any](values map[string]any, column string, value *T) {
 }
 
 type SiteOpsStore struct {
-	db *gorm.DB
+	db     *gorm.DB
+	readDB *gorm.DB
 }
 
 func NewSiteOpsStore(db *gorm.DB) *SiteOpsStore {
 	// GORM's shared logger can interpolate bound data into slow or failed SQL.
-	return &SiteOpsStore{db: db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})}
+	writer := db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
+	return &SiteOpsStore{db: writer, readDB: writer}
+}
+
+// SetReadDB 在启动后台任务前配置，读池同样禁止记录 SQL 参数。
+func (s *SiteOpsStore) SetReadDB(reader *gorm.DB) {
+	s.readDB = reader.Session(&gorm.Session{Logger: s.db.Logger})
+}
+
+func warnSlowSiteOps(operation string, start time.Time) {
+	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+		slog.Warn("slow siteops operation", "operation", operation, "elapsed", elapsed)
+	}
 }
 
 func (s *SiteOpsStore) ListInstances(ctx context.Context) ([]SiteOpsInstance, error) {
 	var instances []SiteOpsInstance
-	err := s.db.WithContext(ctx).Order("sort_order ASC, id ASC").Find(&instances).Error
+	err := s.readDB.WithContext(ctx).Order("sort_order ASC, id ASC").Find(&instances).Error
 	return instances, err
 }
 
 func (s *SiteOpsStore) GetInstance(ctx context.Context, id uint) (*SiteOpsInstance, error) {
-	return findSiteOpsInstance(s.db.WithContext(ctx), id)
+	return findSiteOpsInstance(s.readDB.WithContext(ctx), id)
 }
 
 func findSiteOpsInstance(db *gorm.DB, id uint) (*SiteOpsInstance, error) {
@@ -272,7 +286,7 @@ func (s *SiteOpsStore) TouchSnapshotVerified(ctx context.Context, id uint, gener
 
 func (s *SiteOpsStore) GetLatestSnapshot(ctx context.Context, id uint) (*SiteOpsSnapshot, error) {
 	var snapshot SiteOpsSnapshot
-	err := s.db.WithContext(ctx).Where("instance_id = ?", id).Order("observed_at DESC").Take(&snapshot).Error
+	err := s.readDB.WithContext(ctx).Where("instance_id = ?", id).Order("observed_at DESC").Take(&snapshot).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -285,7 +299,7 @@ func (s *SiteOpsStore) GetLatestSnapshot(ctx context.Context, id uint) (*SiteOps
 func (s *SiteOpsStore) GetLatestSnapshotsByInstances(ctx context.Context, ids []uint) (map[uint]SiteOpsSnapshot, error) {
 	out := make(map[uint]SiteOpsSnapshot, len(ids))
 	for start := 0; start < len(ids); start += 500 {
-		db := s.db.WithContext(ctx)
+		db := s.readDB.WithContext(ctx)
 		latest := db.Model(&SiteOpsSnapshot{}).Select("instance_id, MAX(observed_at) AS observed_at").
 			Where("instance_id IN ?", ids[start:min(start+500, len(ids))]).Group("instance_id")
 		var snapshots []SiteOpsSnapshot
@@ -304,7 +318,7 @@ func (s *SiteOpsStore) GetLatestSnapshotsByInstances(ctx context.Context, ids []
 
 func (s *SiteOpsStore) ListSnapshotsSince(ctx context.Context, id uint, since time.Time, limit int) ([]SiteOpsSnapshot, error) {
 	var snapshots []SiteOpsSnapshot
-	query := s.db.WithContext(ctx).Where("instance_id = ? AND observed_at >= ?", id, since.UTC()).Order("observed_at ASC").Omit("detail_json")
+	query := s.readDB.WithContext(ctx).Where("instance_id = ? AND observed_at >= ?", id, since.UTC()).Order("observed_at ASC").Omit("detail_json")
 	if limit > 0 {
 		query = query.Limit(limit)
 	}
@@ -313,7 +327,7 @@ func (s *SiteOpsStore) ListSnapshotsSince(ctx context.Context, id uint, since ti
 }
 
 func (s *SiteOpsStore) GetLatestGroupSnapshots(ctx context.Context, id uint) ([]SiteOpsGroupSnapshot, error) {
-	db := s.db.WithContext(ctx)
+	db := s.readDB.WithContext(ctx)
 	latest := db.Model(&SiteOpsGroupSnapshot{}).Select("MAX(observed_at)").Where("instance_id = ?", id)
 	var groups []SiteOpsGroupSnapshot
 	err := db.Where("instance_id = ? AND observed_at = (?)", id, latest).Order("group_id ASC").Find(&groups).Error
@@ -333,7 +347,7 @@ func (s *SiteOpsStore) CountFiringEvents(ctx context.Context) (map[uint]int, err
 		InstanceID uint
 		Total      int
 	}
-	if err := s.db.WithContext(ctx).Model(&SiteOpsEvent{}).
+	if err := s.readDB.WithContext(ctx).Model(&SiteOpsEvent{}).
 		Select("instance_id, COUNT(*) AS total").Where("state = ?", "firing").
 		Group("instance_id").Scan(&rows).Error; err != nil {
 		return nil, err
@@ -347,7 +361,7 @@ func (s *SiteOpsStore) CountFiringEvents(ctx context.Context) (map[uint]int, err
 
 func (s *SiteOpsStore) ListActiveEvents(ctx context.Context, instanceID uint) ([]SiteOpsEvent, error) {
 	var events []SiteOpsEvent
-	err := s.db.WithContext(ctx).
+	err := s.readDB.WithContext(ctx).
 		Where("instance_id = ? AND state = ?", instanceID, "firing").
 		Order("fired_at DESC, id DESC").
 		Find(&events).Error
@@ -399,7 +413,7 @@ func (s *SiteOpsStore) ListEvents(ctx context.Context, instanceID uint, state, s
 	} else if limit > 500 {
 		limit = 500
 	}
-	query := s.db.WithContext(ctx).Where("instance_id = ?", instanceID)
+	query := s.readDB.WithContext(ctx).Where("instance_id = ?", instanceID)
 	if state = strings.TrimSpace(state); state != "" {
 		query = query.Where("state = ?", state)
 	}
@@ -452,7 +466,7 @@ func (s *SiteOpsStore) HasActiveCooldown(ctx context.Context, instanceID, notify
 		return false, nil
 	}
 	var count int64
-	err := s.db.WithContext(ctx).Model(&SiteOpsAlertDelivery{}).
+	err := s.readDB.WithContext(ctx).Model(&SiteOpsAlertDelivery{}).
 		Where("instance_id = ? AND notify_channel_id = ? AND cooldown_key = ? AND cooldown_until IS NOT NULL AND cooldown_until > ? AND status IN ?",
 			instanceID, notifyChannelID, cooldownKey, now.UTC(), []string{"pending", "sent", "failed"}).
 		Limit(1).
@@ -467,7 +481,7 @@ func (s *SiteOpsStore) ListDeliveriesByEventIDs(ctx context.Context, eventIDs []
 	}
 	for start := 0; start < len(eventIDs); start += 500 {
 		var rows []SiteOpsAlertDelivery
-		err := s.db.WithContext(ctx).
+		err := s.readDB.WithContext(ctx).
 			Where("event_id IN ?", eventIDs[start:min(start+500, len(eventIDs))]).
 			Order("id ASC").
 			Find(&rows).Error
@@ -488,7 +502,7 @@ func (s *SiteOpsStore) ListDueDeliveries(ctx context.Context, now time.Time, lim
 		limit = 500
 	}
 	var rows []SiteOpsAlertDelivery
-	err := s.db.WithContext(ctx).
+	err := s.readDB.WithContext(ctx).
 		Where("status IN ? AND next_retry_at IS NOT NULL AND next_retry_at <= ?", []string{"pending", "failed"}, now.UTC()).
 		Order("next_retry_at ASC, id ASC").
 		Limit(limit).
@@ -598,7 +612,7 @@ func (s *SiteOpsStore) ListWindowSamples(ctx context.Context, instanceID uint, a
 	} else if limit > 2000 {
 		limit = 2000
 	}
-	query := s.db.WithContext(ctx).Where("instance_id = ? AND account_id = ? AND observed_at >= ?", instanceID, accountID, since.UTC())
+	query := s.readDB.WithContext(ctx).Where("instance_id = ? AND account_id = ? AND observed_at >= ?", instanceID, accountID, since.UTC())
 	if windowKey = strings.TrimSpace(windowKey); windowKey != "" {
 		query = query.Where("window_key = ?", windowKey)
 	}
@@ -612,7 +626,7 @@ func (s *SiteOpsStore) ListWindowSamples(ctx context.Context, instanceID uint, a
 
 func (s *SiteOpsStore) ListLatestWindowSamplesByInstance(ctx context.Context, instanceID uint, since time.Time) ([]SiteOpsAccountWindowSample, error) {
 	var rows []SiteOpsAccountWindowSample
-	err := s.db.WithContext(ctx).
+	err := s.readDB.WithContext(ctx).
 		Where("instance_id = ? AND observed_at >= ?", instanceID, since.UTC()).
 		Order("observed_at ASC, upstream_observed_at ASC, id ASC").
 		Find(&rows).Error
@@ -652,7 +666,7 @@ func (s *SiteOpsStore) UpsertAccountCost(ctx context.Context, cost *SiteOpsAccou
 
 func (s *SiteOpsStore) ListAccountCosts(ctx context.Context, instanceID uint) ([]SiteOpsAccountCost, error) {
 	var rows []SiteOpsAccountCost
-	err := s.db.WithContext(ctx).
+	err := s.readDB.WithContext(ctx).
 		Where("instance_id = ?", instanceID).
 		Order("account_id ASC").
 		Find(&rows).Error
@@ -705,7 +719,7 @@ func (s *SiteOpsStore) deleteBeforeChunkedByColumn(ctx context.Context, model an
 
 func (s *SiteOpsStore) ListReferencePrices(ctx context.Context, id uint, binding string) ([]SiteOpsReferencePrice, error) {
 	rows := []SiteOpsReferencePrice{}
-	err := s.db.WithContext(ctx).Where("instance_id = ? AND target_binding = ?", id, binding).Order("scope, scope_id").Find(&rows).Error
+	err := s.readDB.WithContext(ctx).Where("instance_id = ? AND target_binding = ?", id, binding).Order("scope, scope_id").Find(&rows).Error
 	return rows, err
 }
 func (s *SiteOpsStore) ListReferencePricesByIDs(ctx context.Context, id uint, binding, scope string, ids []int64) ([]SiteOpsReferencePrice, error) {
@@ -721,7 +735,7 @@ func (s *SiteOpsStore) ListReferencePricesByIDs(ctx context.Context, id uint, bi
 	for len(unique) > 0 {
 		n := min(100, len(unique))
 		var part []SiteOpsReferencePrice
-		if err := s.db.WithContext(ctx).Where("instance_id = ? AND target_binding = ? AND scope = ? AND scope_id IN ?", id, binding, scope, unique[:n]).Find(&part).Error; err != nil {
+		if err := s.readDB.WithContext(ctx).Where("instance_id = ? AND target_binding = ? AND scope = ? AND scope_id IN ?", id, binding, scope, unique[:n]).Find(&part).Error; err != nil {
 			return nil, err
 		}
 		rows = append(rows, part...)
@@ -780,7 +794,7 @@ func (s *SiteOpsStore) UpdateAnalyticsConfig(ctx context.Context, id uint, confi
 
 func (s *SiteOpsStore) GetAnalyticsSnapshot(ctx context.Context, id uint, binding, endpoint, method, paramsHash string) (*SiteOpsAnalyticsSnapshot, error) {
 	var row SiteOpsAnalyticsSnapshot
-	err := s.db.WithContext(ctx).Where("instance_id = ? AND target_binding = ? AND endpoint = ? AND method = ? AND params_hash = ?", id, binding, endpoint, method, paramsHash).Take(&row).Error
+	err := s.readDB.WithContext(ctx).Where("instance_id = ? AND target_binding = ? AND endpoint = ? AND method = ? AND params_hash = ?", id, binding, endpoint, method, paramsHash).Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}

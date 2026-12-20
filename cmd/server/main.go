@@ -106,6 +106,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	readDB, err := storage.OpenReadDB(cfg.Database.ToStorageConfig(), db)
+	if err != nil {
+		log.Error("open read database failed", "err", err)
+		os.Exit(1)
+	}
+	if readDB != db {
+		pool, _ := readDB.DB()
+		defer pool.Close()
+	}
+
 	channels := storage.NewChannels(db)
 	authSessions := storage.NewAuthSessions(db)
 	captchas := storage.NewCaptchas(db)
@@ -181,6 +191,7 @@ func main() {
 		authSvc != nil,
 		log,
 	)
+	siteOpsStore.SetReadDB(readDB)
 	siteOpsSvc.SetNotifier(dispatcher)
 	siteOpsSvc.SetIPLocator(ipLocator)
 	siteOpsSvc.SetUsageAuditRetention(cfg.Scheduler.Retention.SiteOpsUsageAuditDays)
@@ -240,6 +251,7 @@ func main() {
 
 	api.Register(router, &api.Deps{
 		DB:            db,
+		ReadDB:        readDB,
 		Cipher:        cipher,
 		Runtime:       runtimeMgr,
 		Channels:      channels,

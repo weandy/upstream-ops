@@ -127,16 +127,40 @@ func newGormLogger() logger.Interface {
 }
 
 func Open(cfg DBConfig) (*gorm.DB, error) {
+	return openDB(cfg, false)
+}
+
+// OpenReadDB 由调用方关闭独立读池。内存库和服务端数据库共用原池。
+func OpenReadDB(cfg DBConfig, writer *gorm.DB) (*gorm.DB, error) {
+	path, query, _ := strings.Cut(cfg.SQLitePath(), "?")
+	params, _ := url.ParseQuery(query)
+	if normalizeDriver(cfg.Driver) != DBDriverSQLite || path == ":memory:" || path == "file::memory:" || params.Get("mode") == "memory" {
+		return writer, nil
+	}
+	return openDB(cfg, true)
+}
+
+func openDB(cfg DBConfig, readOnly bool) (*gorm.DB, error) {
 	driver := normalizeDriver(cfg.Driver)
 
 	var dialector gorm.Dialector
 	switch driver {
 	case DBDriverSQLite:
-		path := cfg.SQLitePath()
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		path, query, _ := strings.Cut(cfg.SQLitePath(), "?")
+		if err := os.MkdirAll(filepath.Dir(strings.TrimPrefix(path, "file:")), 0o755); err != nil {
 			return nil, fmt.Errorf("create sqlite dir: %w", err)
 		}
-		dialector = sqliteDriver.Open(path)
+		params, err := url.ParseQuery(query)
+		if err != nil {
+			return nil, fmt.Errorf("parse sqlite options: %w", err)
+		}
+		for _, pragma := range []string{"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(ON)"} {
+			params.Add("_pragma", pragma)
+		}
+		if readOnly {
+			params.Add("_pragma", "query_only(ON)")
+		}
+		dialector = sqliteDriver.Open(path + "?" + params.Encode())
 	case DBDriverMySQL:
 		dialector = mysqlDriver.Open(cfg.MySQLDSN())
 	case DBDriverPostgres:
@@ -158,14 +182,12 @@ func Open(cfg DBConfig) (*gorm.DB, error) {
 
 	switch driver {
 	case DBDriverSQLite:
-		if err := db.Exec("PRAGMA journal_mode=WAL").Error; err != nil {
-			return nil, fmt.Errorf("set sqlite journal mode: %w", err)
+		size := 1
+		if readOnly {
+			size = 3
 		}
-		if err := db.Exec("PRAGMA busy_timeout=5000").Error; err != nil {
-			return nil, fmt.Errorf("set sqlite busy timeout: %w", err)
-		}
-		sqlDB.SetMaxOpenConns(1)
-		sqlDB.SetMaxIdleConns(1)
+		sqlDB.SetMaxOpenConns(size)
+		sqlDB.SetMaxIdleConns(size)
 	default:
 		if cfg.MaxOpenConns > 0 {
 			sqlDB.SetMaxOpenConns(cfg.MaxOpenConns)
