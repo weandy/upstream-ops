@@ -90,6 +90,42 @@ type ProbeCostTotal struct {
 	Cash      int64
 }
 
+func (total *ProbeCostTotal) Add(row ProbeCostTotal) {
+	total.Calls += row.Calls
+	total.Unpriced += row.Unpriced
+	total.Reference += row.Reference
+	total.Charged += row.Charged
+	total.Cash += row.Cash
+}
+
+type ProbeTargetCostTotals struct {
+	TargetID uint
+	Last24h  ProbeCostTotal `gorm:"embedded;embeddedPrefix:recent_"`
+	Total    ProbeCostTotal `gorm:"embedded;embeddedPrefix:total_"`
+}
+
+// 同一次扫描计算滚动 24 小时和历史累计，按请求发生时间统计，排除已释放的预留。
+func (r *ProbeCosts) TargetTotals(now time.Time) ([]ProbeTargetCostTotals, error) {
+	end := now.UTC()
+	start := end.Add(-24 * time.Hour)
+	rows := []ProbeTargetCostTotals{}
+	err := r.readDB.Model(&ProbeCostEntry{}).
+		Where("observed_at < ? AND state <> ?", end, CostReleased).
+		Select(`target_id,
+			SUM(CASE WHEN observed_at >= ? THEN 1 ELSE 0 END) AS recent_calls,
+			SUM(CASE WHEN observed_at >= ? AND price_source = 'unknown' THEN 1 ELSE 0 END) AS recent_unpriced,
+			SUM(CASE WHEN observed_at >= ? THEN reference_microusd ELSE 0 END) AS recent_reference,
+			SUM(CASE WHEN observed_at >= ? THEN charged_microusd ELSE 0 END) AS recent_charged,
+			SUM(CASE WHEN observed_at >= ? THEN cash_cny_micro ELSE 0 END) AS recent_cash,
+			COUNT(*) AS total_calls,
+			SUM(CASE WHEN price_source = 'unknown' THEN 1 ELSE 0 END) AS total_unpriced,
+			SUM(reference_microusd) AS total_reference,
+			SUM(charged_microusd) AS total_charged,
+			SUM(cash_cny_micro) AS total_cash`, start, start, start, start, start).
+		Group("target_id").Order("target_id").Scan(&rows).Error
+	return rows, err
+}
+
 func (r *ProbeCosts) Ranking(start, end time.Time) ([]ProbeCostTotal, error) {
 	var rows []ProbeCostTotal
 	err := r.readDB.Model(&ProbeCostEntry{}).Where("observed_at >= ? AND observed_at < ?", start, end).

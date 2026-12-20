@@ -1322,6 +1322,7 @@ export interface ProbeIntelligenceRun {
 
 export interface TargetOverview {
   target: ProbeTarget
+  manual_job?: Pick<ManualRunJob, "status" | "completed" | "total">
   performance: ProbePerformanceSummary
   trend: AvailabilityBucket[]
   trend_window_minutes: number

@@ -61,6 +61,7 @@ type TargetInput struct {
 // TargetOverview 单目标实时总览（24h 性能 + 60 分钟趋势 + 最近采样 + 检测器配置与最新智力检测结果）。
 type TargetOverview struct {
 	Target             *storage.ProbeTarget                    `json:"target"`
+	ManualJob          *ManualJobProgress                      `json:"manual_job,omitempty"`
 	Performance        PerformanceSummary                      `json:"performance"`
 	Trend              []AvailabilityBucket                    `json:"trend"`
 	TrendWindowMinutes int                                     `json:"trend_window_minutes"`
@@ -761,12 +762,14 @@ func (s *Service) ListTargetOverviews() ([]TargetOverview, error) {
 		return nil, err
 	}
 
+	jobs := s.manualJobProgress(now)
 	out := make([]TargetOverview, 0, len(targets))
 	for i := range targets {
 		t := targets[i]
 		ov, err := s.assembleTargetOverview(
 			&t,
 			now,
+			jobs[t.ID],
 			cfgsByTarget[t.ID],
 			intervalByTarget[t.ID],
 			samplesByTarget[t.ID],
@@ -985,12 +988,13 @@ func (s *Service) buildTargetOverview(target *storage.ProbeTarget, now time.Time
 	if err != nil {
 		return nil, err
 	}
-	return s.assembleTargetOverview(target, now, cfgs, intervalSec, samples, latestByTarget[target.ID], candy24h)
+	return s.assembleTargetOverview(target, now, s.manualJobProgress(now)[target.ID], cfgs, intervalSec, samples, latestByTarget[target.ID], candy24h)
 }
 
 func (s *Service) assembleTargetOverview(
 	target *storage.ProbeTarget,
 	now time.Time,
+	job *ManualJobProgress,
 	cfgs []storage.ProbeDetectorConfig,
 	intervalSec int,
 	samples []storage.ProbeLivenessSample,
@@ -1043,6 +1047,7 @@ func (s *Service) assembleTargetOverview(
 	}
 	return &TargetOverview{
 		Target:             target,
+		ManualJob:          job,
 		Performance:        perf,
 		Trend:              trend,
 		TrendWindowMinutes: TrendWindowMinutes(intervalSec),

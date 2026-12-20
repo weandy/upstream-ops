@@ -38,6 +38,41 @@ type ManualRunJob struct {
 	ElapsedMS       int64                         `json:"elapsed_ms"`
 }
 
+type ManualJobProgress struct {
+	Status    string `json:"status"`
+	Completed int    `json:"completed"`
+	Total     int    `json:"total"`
+	updatedAt time.Time
+}
+
+// 优先展示正在执行的手动任务，否则取最近结束的任务。仅复制进度，避免带出检测结果。
+func (s *Service) manualJobProgress(now time.Time) map[uint]*ManualJobProgress {
+	s.manualJobsMu.Lock()
+	defer s.manualJobsMu.Unlock()
+	s.pruneExpiredManualJobsLocked(now)
+	progress := make(map[uint]*ManualJobProgress)
+	for _, job := range s.manualJobs {
+		if job == nil {
+			continue
+		}
+		updated := job.StartedAt
+		if job.FinishedAt != nil {
+			updated = *job.FinishedAt
+		}
+		if prev := progress[job.TargetID]; prev != nil {
+			running := job.Status == ManualJobStatusRunning
+			prevRunning := prev.Status == ManualJobStatusRunning
+			if prevRunning && !running || prevRunning == running && !updated.After(prev.updatedAt) {
+				continue
+			}
+		}
+		progress[job.TargetID] = &ManualJobProgress{
+			Status: job.Status, Completed: job.Completed, Total: job.Total, updatedAt: updated,
+		}
+	}
+	return progress
+}
+
 func (s *Service) detachedRunContext() context.Context {
 	s.runnerMu.Lock()
 	ctx := s.shutdownCtx

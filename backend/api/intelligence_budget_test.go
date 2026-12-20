@@ -30,14 +30,19 @@ func TestBudgetHTTPPreflight(t *testing.T) {
 	}
 	r := gin.New()
 	registerIntelligence(r.Group("/api"), &Deps{Intelligence: svc})
-	request := func(method, path, body string, status int, expected string) {
+	request := func(method, path, body string, status int, expected ...string) {
 		t.Helper()
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(method, "/api/intelligence"+path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		r.ServeHTTP(w, req)
-		if w.Code != status || !strings.Contains(w.Body.String(), expected) {
+		if w.Code != status {
 			t.Fatalf("接口 %s 状态 %d 响应 %s", path, w.Code, w.Body.String())
+		}
+		for _, field := range expected {
+			if !strings.Contains(w.Body.String(), field) {
+				t.Fatalf("接口 %s 缺少 %s，响应 %s", path, field, w.Body.String())
+			}
 		}
 	}
 	request(http.MethodGet, "/budget/settings", "", 200, `"mode":"off"`)
@@ -46,5 +51,5 @@ func TestBudgetHTTPPreflight(t *testing.T) {
 	request(http.MethodPost, prefix+"/estimate", `{"model_name":"test"}`, 200, `"charged_cost_usd":0.001024`)
 	request(http.MethodPost, prefix+"/run", `{"async":true,"detector_key":"candy","model_name":"test"}`, 422, `"code":"budget_exceeded"`)
 	request(http.MethodPost, prefix+"/liveness", `{"model_name":"test"}`, 422, `"scope":"global_daily"`)
-	request(http.MethodGet, "/cost/summary?days=7", "", 200, `"calls":0`)
+	request(http.MethodGet, "/cost/summary?days=7", "", 200, `"calls":0`, `"today":`, `"period":`, `"targets":[]`, `"last_24h":`, `"total":`, `"target_totals":[]`)
 }

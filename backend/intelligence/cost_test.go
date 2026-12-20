@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/gateway"
@@ -109,6 +110,35 @@ func TestProbeCostRequestsAndReuse(t *testing.T) {
 	summary, err := svc.CostSummary(7)
 	if err != nil || summary.Today.Calls != 6 || summary.Period.ChargedUSD != 0.0002 || len(summary.Targets) != 1 || len(summary.UnpricedModels) != 1 || summary.UnpricedModels[0] != "unknown" {
 		t.Fatalf("汇总错误 %+v %v", summary, err)
+	}
+	if summary.Last24h != summary.Period || summary.Total != summary.Period || len(summary.TargetTotals) != 1 ||
+		summary.TargetTotals[0] != (TargetCostTotals{TargetID: target.ID, Last24h: summary.Last24h, Total: summary.Total}) {
+		t.Fatalf("全站与目标汇总不一致：%+v", summary)
+	}
+}
+
+func TestCostSummaryIndependentWindows(t *testing.T) {
+	svc, target, _ := meteredService(t)
+	now := time.Now().UTC()
+	entries := []storage.ProbeCostEntry{
+		{RequestUUID: "recent", TargetID: target.ID, ObservedAt: now.Add(-time.Hour), State: storage.CostSettled, ChargedMicroUSD: 25},
+		{RequestUUID: "historical", TargetID: target.ID, ObservedAt: now.Add(-30 * 24 * time.Hour), State: storage.CostSettled, ChargedMicroUSD: 50},
+		{RequestUUID: "another", TargetID: target.ID + 1, ObservedAt: now.Add(-time.Hour), State: storage.CostSettled, ChargedMicroUSD: 15},
+		{RequestUUID: "released", TargetID: target.ID + 1, ObservedAt: now.Add(-time.Hour), State: storage.CostReleased},
+	}
+	if err := svc.db.Create(&entries).Error; err != nil {
+		t.Fatal(err)
+	}
+	summary, err := svc.CostSummary(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Period.Calls != 3 || len(summary.Targets) != 2 || summary.Last24h.Calls != 2 || summary.Total.Calls != 3 ||
+		summary.Last24h.ChargedUSD != 0.00004 || summary.Total.ChargedUSD != 0.00009 {
+		t.Fatalf("周期、滚动及累计费用口径错误：%+v", summary)
+	}
+	if len(summary.TargetTotals) != 2 || summary.TargetTotals[0].Total.ChargedUSD != 0.000075 || summary.TargetTotals[1].Last24h.ChargedUSD != 0.000015 {
+		t.Fatalf("分目标费用错误：%+v", summary.TargetTotals)
 	}
 }
 

@@ -69,6 +69,10 @@ func TestBudgetInFlightManualJob(t *testing.T) {
 	if !ok || done.Status != ManualJobStatusBudgetExceeded || done.Error == "" || done.FinishedAt == nil || calls.Load() != 1 {
 		t.Fatalf("异步熔断状态错误 %+v 请求次数 %d", done, calls.Load())
 	}
+	overviews, err := svc.ListTargetOverviews()
+	if err != nil || len(overviews) != 1 || overviews[0].ManualJob == nil || overviews[0].ManualJob.Status != ManualJobStatusBudgetExceeded {
+		t.Fatalf("目标总览未展示预算暂停：%+v %v", overviews, err)
+	}
 	var count int64
 	if err := svc.db.Model(&storage.ProbeIntelligenceRun{}).Count(&count).Error; err != nil || count != 0 {
 		t.Fatalf("写入了失败判定 %d %v", count, err)
@@ -76,6 +80,26 @@ func TestBudgetInFlightManualJob(t *testing.T) {
 	settings, err := svc.BudgetSettings()
 	if err != nil || settings.SpentUSD != 0.00001 || settings.ReservedUSD != 0 {
 		t.Fatalf("已完成请求费用错误 %+v %v", settings, err)
+	}
+}
+
+func TestManualJobProgressPriority(t *testing.T) {
+	now := time.Now().UTC()
+	previous := now.Add(-time.Minute)
+	expired := now.Add(-manualJobRetention - time.Second)
+	svc := Service{manualJobs: map[string]*ManualRunJob{
+		"active":  {TargetID: 1, Status: ManualJobStatusRunning, StartedAt: previous, Completed: 1, Total: 3},
+		"blocked": {TargetID: 1, Status: ManualJobStatusBudgetExceeded, FinishedAt: &now},
+		"old":     {TargetID: 2, Status: ManualJobStatusBudgetExceeded, FinishedAt: &previous},
+		"done":    {TargetID: 2, Status: ManualJobStatusDone, FinishedAt: &now},
+		"expired": {TargetID: 3, Status: ManualJobStatusBudgetExceeded, FinishedAt: &expired},
+	}}
+	jobs := svc.manualJobProgress(now)
+	if jobs[1] == nil || jobs[1].Status != ManualJobStatusRunning || jobs[1].Completed != 1 || jobs[1].Total != 3 {
+		t.Fatalf("执行中的任务进度错误：%+v", jobs[1])
+	}
+	if jobs[2] == nil || jobs[2].Status != ManualJobStatusDone || jobs[3] != nil {
+		t.Fatalf("仍在展示已被覆盖或过期的预算暂停状态：%+v", jobs)
 	}
 }
 

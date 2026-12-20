@@ -185,22 +185,27 @@ func amounts(row storage.ProbeCostTotal) CostAmounts {
 	}
 }
 
+type TargetCostTotals struct {
+	TargetID uint        `json:"target_id"`
+	Last24h  CostAmounts `json:"last_24h"`
+	Total    CostAmounts `json:"total"`
+}
+
 type CostSummary struct {
-	Days           int           `json:"days"`
-	Today          CostAmounts   `json:"today"`
-	Period         CostAmounts   `json:"period"`
-	Targets        []CostAmounts `json:"targets"`
-	UnpricedModels []string      `json:"unpriced_models"`
+	Days           int                `json:"days"`
+	Today          CostAmounts        `json:"today"`
+	Period         CostAmounts        `json:"period"`
+	Targets        []CostAmounts      `json:"targets"`
+	Last24h        CostAmounts        `json:"last_24h"`
+	Total          CostAmounts        `json:"total"`
+	TargetTotals   []TargetCostTotals `json:"target_totals"`
+	UnpricedModels []string           `json:"unpriced_models"`
 }
 
 func totalCosts(rows []storage.ProbeCostTotal) CostAmounts {
 	var total storage.ProbeCostTotal
 	for _, row := range rows {
-		total.Calls += row.Calls
-		total.Unpriced += row.Unpriced
-		total.Reference += row.Reference
-		total.Charged += row.Charged
-		total.Cash += row.Cash
+		total.Add(row)
 	}
 	return amounts(total)
 }
@@ -232,10 +237,25 @@ func (s *Service) CostSummary(days int) (*CostSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	totals, err := s.Costs.TargetTotals(now)
+	if err != nil {
+		return nil, err
+	}
 	result := &CostSummary{
 		Days: days, Today: totalCosts(current), Period: totalCosts(rows),
 		UnpricedModels: models, Targets: make([]CostAmounts, 0, len(rows)),
+		TargetTotals: make([]TargetCostTotals, 0, len(totals)),
 	}
+	var recent, total storage.ProbeCostTotal
+	for _, row := range totals {
+		recent.Add(row.Last24h)
+		total.Add(row.Total)
+		result.TargetTotals = append(result.TargetTotals, TargetCostTotals{
+			TargetID: row.TargetID, Last24h: amounts(row.Last24h), Total: amounts(row.Total),
+		})
+	}
+	result.Last24h = amounts(recent)
+	result.Total = amounts(total)
 	for _, row := range rows {
 		result.Targets = append(result.Targets, amounts(row))
 	}

@@ -11,6 +11,7 @@ import (
 
 func registerIntelligenceCost(g *gin.RouterGroup, s *intelligence.Service) {
 	g.GET("/cost/summary", func(c *gin.Context) {
+		// days 仅控制自然日统计周期，滚动 24 小时与历史累计始终按全部目标汇总。
 		days := queryInt(c, "days", 7)
 		if days < 1 || days > 365 {
 			fail(c, http.StatusBadRequest, errors.New("统计天数须在 1 到 365 之间"))

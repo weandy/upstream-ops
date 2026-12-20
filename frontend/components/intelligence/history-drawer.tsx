@@ -72,11 +72,14 @@ import {
 import { PerformanceTrendChart } from "@/components/intelligence/performance-trend-chart"
 import { cn } from "@/lib/utils"
 
+export type HistoryJob = Pick<ManualRunJob, "target_id" | "status" | "completed" | "total">
+
 interface HistoryDrawerProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   target: ProbeTarget | null
   initialTab?: string
+  onJobChange: (job: HistoryJob | null) => void
   onChanged: () => void
 }
 
@@ -120,6 +123,7 @@ export function HistoryDrawer({
   onOpenChange,
   target,
   initialTab = "liveness",
+  onJobChange,
   onChanged,
 }: HistoryDrawerProps) {
   const [tab, setTab] = useState(initialTab)
@@ -201,6 +205,7 @@ export function HistoryDrawer({
     if (!target) return
     const seq = requestSeq.current
     setRunningKey("speed")
+    onJobChange({ target_id: target.id, status: "running", completed: 0, total: 1 })
     try {
       const sample = await apiFetch<ProbeLivenessSample>(
         `/intelligence/targets/${target.id}/speed`,
@@ -217,11 +222,12 @@ export function HistoryDrawer({
         setTrendRefreshKey((key) => key + 1)
         await loadData()
       }
-      onChanged()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "标准测速失败")
     } finally {
       setRunningKey(null)
+      onJobChange(null)
+      onChanged()
     }
   }
 
@@ -240,7 +246,10 @@ export function HistoryDrawer({
         detectorKey,
         retestOf,
         signal: controller.signal,
-        onProgress: (nextJob) => setRunningJob(nextJob),
+        onProgress: (nextJob) => {
+          setRunningJob(nextJob)
+          onJobChange(nextJob)
+        },
       })
       const res = job.result
       if (!res) {
@@ -258,7 +267,6 @@ export function HistoryDrawer({
       }
       await loadData()
       if (!retestOf) setTrendRefreshKey((k) => k + 1)
-      onChanged()
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return
@@ -270,6 +278,8 @@ export function HistoryDrawer({
         setRunningKey(null)
         setRunningRetest(null)
         setRunningJob(null)
+        onJobChange(null)
+        onChanged()
       }
     }
   }

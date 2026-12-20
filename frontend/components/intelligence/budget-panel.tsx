@@ -10,10 +10,14 @@ import { Input } from "@/components/ui/input"
 import { Progress } from "@/components/ui/progress"
 import { apiFetch } from "@/lib/api"
 import type { DetectorMeta, TargetOverview } from "@/lib/api-types"
-import type { BudgetSettings, CostAmounts, CostEstimate } from "@/lib/intelligence-cost-types"
-import { useIntelligenceBudget, useIntelligenceCosts } from "@/lib/queries"
+import type { BudgetSettings, CostAmounts, CostEstimate, CostSummary } from "@/lib/intelligence-cost-types"
+import type { QueryState } from "@/lib/queries"
 
 type Props = { overviews: TargetOverview[]; detectors: DetectorMeta[] }
+type BudgetPanelProps = Props & {
+  costs: QueryState<CostSummary>
+  budget: QueryState<BudgetSettings>
+}
 
 const money = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 6 })
 const selectClass = "h-9 w-full min-w-0 rounded-md border bg-background px-2 text-sm"
@@ -83,9 +87,7 @@ function EstimatePicker({ overviews, detectors }: Props) {
   )
 }
 
-function BudgetContent(props: Props) {
-  const costs = useIntelligenceCosts()
-  const budget = useIntelligenceBudget()
+function BudgetContent({ costs, budget, ...props }: BudgetPanelProps) {
   const [saving, setSaving] = useState(false)
   const summary = costs.data
   const settings = budget.data
@@ -181,9 +183,14 @@ function BudgetContent(props: Props) {
   )
 }
 
-export function BudgetPanel(props: Props) {
+export function BudgetPanel(props: BudgetPanelProps) {
   return (
-    <Dialog>
+    <Dialog onOpenChange={(open) => {
+      if (open) {
+        props.costs.refetch()
+        props.budget.refetch()
+      }
+    }}>
       <DialogTrigger asChild>
         <Button size="sm" variant="outline" className="gap-1.5"><Wallet className="size-3.5" />费用与预算</Button>
       </DialogTrigger>

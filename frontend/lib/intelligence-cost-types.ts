@@ -6,11 +6,17 @@ export interface CostAmounts {
   cash_cost_cny: number
 }
 
-export interface CostSummary {
+export interface CostTotals {
+  last_24h: CostAmounts
+  total: CostAmounts
+}
+
+export interface CostSummary extends CostTotals {
   days: number
   today: CostAmounts
   period: CostAmounts
   targets: (CostAmounts & { target_id: number })[]
+  target_totals: (CostTotals & { target_id: number })[]
   unpriced_models: string[]
 }
 

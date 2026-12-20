@@ -14,10 +14,12 @@ import {
   PencilLine,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   SlidersHorizontal,
   Trash2,
+  Wallet,
 } from "lucide-react"
 import { Card, CardContent } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -33,6 +35,13 @@ import {
 } from "@/lib/intelligence-run"
 import { formatDurationMS, relativeTime } from "@/lib/format"
 import {
+  emptyCostTotals,
+  formatCost,
+  formatCostDetails,
+  targetTaskStatus,
+} from "@/lib/intelligence-cost-format"
+import type { CostTotals } from "@/lib/intelligence-cost-types"
+import {
   compareTargetPricing,
   effectiveMultiplier,
   formatMultiplierBadge,
@@ -40,6 +49,8 @@ import {
 } from "@/lib/target-pricing"
 import {
   useChannels,
+  useIntelligenceBudget,
+  useIntelligenceCosts,
   useIntelligenceDetectors,
   useIntelligenceOverviews,
 } from "@/lib/queries"
@@ -65,13 +76,19 @@ import {
 import { MultiModelDialog } from "@/components/intelligence/multi-model-dialog"
 import { TargetFormDialog } from "@/components/intelligence/target-form-dialog"
 import { DetectorsDrawer } from "@/components/intelligence/detectors-drawer"
-import { HistoryDrawer } from "@/components/intelligence/history-drawer"
+import { HistoryDrawer, type HistoryJob } from "@/components/intelligence/history-drawer"
 import { BudgetPanel } from "@/components/intelligence/budget-panel"
 import { ComparePanel } from "@/components/intelligence/compare-panel"
 import { cn } from "@/lib/utils"
 
 export default function IntelligencePage() {
   const overviewsQuery = useIntelligenceOverviews()
+  const costs = useIntelligenceCosts()
+  const budget = useIntelligenceBudget()
+  const costsByTarget = useMemo(() => {
+    const totals = costs.data?.target_totals
+    return totals && new Map(totals.map((row) => [row.target_id, row]))
+  }, [costs.data])
   const detectorsQuery = useIntelligenceDetectors()
   const channelsQuery = useChannels()
   const { confirm, dialog: confirmDialog } = useConfirm()
@@ -97,6 +114,7 @@ export default function IntelligencePage() {
   const [runningJobs, setRunningJobs] = useState<
     Record<number, ManualRunJob | null>
   >({})
+  const [historyJob, setHistoryJob] = useState<HistoryJob | null>(null)
   const pollControllersRef = useRef<Map<number, AbortController>>(new Map())
   const [togglingTargetIDs, setTogglingTargetIDs] = useState<Set<number>>(
     () => new Set(),
@@ -147,6 +165,26 @@ export default function IntelligencePage() {
     }
     return map
   }, [channelsQuery.data])
+
+  const tasks = useMemo(() => {
+    const counts = { 监测中: 0, 执行中: 0, 已停用: 0, 未启插件: 0, 预算暂停: 0, 退避冷却中: 0 }
+    const byTarget = new Map(overviewList.map((ov) => {
+      const { id, enabled } = ov.target
+      const enabledCfgs = (ov.detector_configs ?? []).filter((cfg) => cfg.enabled)
+      const activeBackoffs = getActiveBackoffs(enabledCfgs, nowMs)
+      const localJob = runningJobs[id]
+      const job = localJob === null
+        ? { status: "running" as const, completed: 0, total: enabledCfgs.length }
+        : localJob ?? (historyJob?.target_id === id ? historyJob : ov.manual_job)
+      const status = targetTaskStatus({
+        enabled, enabledCount: enabledCfgs.length, hasBackoff: activeBackoffs.length > 0,
+        job, budget: budget.data,
+      })
+      counts[status]++
+      return [id, { enabledCfgs, activeBackoffs, status, job }] as const
+    }))
+    return { byTarget, counts }
+  }, [overviewList, runningJobs, historyJob, nowMs, budget.data])
 
   const kpi = useMemo(() => {
     let enabledCount = 0
@@ -305,7 +343,6 @@ export default function IntelligencePage() {
           toast.success(`${target.name} 全部 ${keys.length} 项检测通过`)
         }
       }
-      overviewsQuery.refetch()
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return
@@ -314,13 +351,13 @@ export default function IntelligencePage() {
     } finally {
       if (pollControllersRef.current.get(target.id) === controller) {
         pollControllersRef.current.delete(target.id)
+        setRunningJobs((prev) => {
+          const next = { ...prev }
+          delete next[target.id]
+          return next
+        })
+        handleRefreshAll()
       }
-      setRunningJobs((prev) => {
-        if (!(target.id in prev)) return prev
-        const next = { ...prev }
-        delete next[target.id]
-        return next
-      })
     }
   }
 
@@ -346,6 +383,8 @@ export default function IntelligencePage() {
 
   function handleRefreshAll() {
     overviewsQuery.refetch()
+    costs.refetch()
+    budget.refetch()
   }
 
   return (
@@ -391,7 +430,7 @@ export default function IntelligencePage() {
               横向对比
             </Button>
           </div>
-          <BudgetPanel overviews={overviewList} detectors={detectors} />
+          <BudgetPanel overviews={overviewList} detectors={detectors} costs={costs} budget={budget} />
           <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setMultiOpen(true)}>
             <Layers className="size-3.5" />
             一站多模型
@@ -423,13 +462,27 @@ export default function IntelligencePage() {
       </header>
 
       {/* KPI 总览条 */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <KpiCard
           icon={<BrainCircuit className="size-4 text-emerald-600 dark:text-emerald-400" />}
           label="监测目标"
           value={`${kpi.enabledCount} / ${kpi.total}`}
           hint="已启用 / 总计"
         />
+        <KpiCard
+          icon={<Radio className="size-4 text-sky-600 dark:text-sky-400" />}
+          label="监测任务状态"
+          value={`${tasks.counts.监测中} 监测中`}
+          hint={`执行中 ${tasks.counts.执行中} · 预算暂停 ${tasks.counts.预算暂停} · 冷却 ${tasks.counts.退避冷却中}`}
+        />
+        <CostTooltip totals={costs.data}>
+          <KpiCard
+            icon={<Wallet className="size-4 text-teal-600 dark:text-teal-400" />}
+            label="24h / 累计消耗（估）"
+            value={formatCost(costs.data?.last_24h?.charged_cost_usd)}
+            hint={`累计 ${formatCost(costs.data?.total?.charged_cost_usd)} · 估`}
+          />
+        </CostTooltip>
         <KpiCard
           icon={<Activity className="size-4 text-sky-600 dark:text-sky-400" />}
           label="24h 平均可用率"
@@ -588,10 +641,8 @@ export default function IntelligencePage() {
             const latestLive = ov?.recent_samples?.find((sample) => sample.probe_kind !== "speed")
             const multiplier = effectiveMultiplier(target.price_multiplier, target.recharge_rate)
             const family = FAMILY_META[target.family] ?? FAMILY_META.other
-            const enabledCfgs = (ov?.detector_configs ?? []).filter(
-              (c) => c.enabled,
-            )
-            const activeBackoffs = getActiveBackoffs(enabledCfgs, nowMs)
+            const { enabledCfgs, activeBackoffs, status, job } = tasks.byTarget.get(target.id)!
+            const totals = costsByTarget && (costsByTarget.get(target.id) ?? emptyCostTotals)
             const enabledKeys = new Set(enabledCfgs.map((cfg) => cfg.detector_key))
             const candyRun = ov?.latest_runs?.candy
             const lmfpdRun = ov?.latest_runs?.lmfpd
@@ -655,11 +706,12 @@ export default function IntelligencePage() {
                             <span className="truncate">共享连接：{target.connection_name}</span>
                           </Badge>
                         )}
-                        {!target.enabled ? (
-                          <Badge variant="secondary" className="text-[10px]">
-                            已停用
-                          </Badge>
-                        ) : null}
+                        <Badge variant="outline" className={cn("gap-1 text-[11px]", taskStyles[status])}>
+                          {status === "执行中" && <Loader2 className="size-3 animate-spin" />}
+                          {status === "监测中" && <span className="size-1.5 rounded-full bg-emerald-500" />}
+                          {status}
+                          {status === "执行中" && job && job.total > 0 && ` ${job.completed}/${job.total}`}
+                        </Badge>
                         {target.embed_visible ? (
                           <Badge
                             variant="outline"
@@ -716,8 +768,8 @@ export default function IntelligencePage() {
                       )}
                     </div>
 
-                    {/* 中部：4 项性能指标 + 略加宽的等高 60 分钟胶囊条 */}
-                    <div className="flex flex-1 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between xl:justify-start xl:gap-5">
+                    {/* 中部：性能、费用与可用率趋势 */}
+                    <div className="flex min-w-0 flex-1 flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center xl:gap-x-5">
                       <div className="grid grid-cols-4 gap-3 sm:w-[270px] sm:shrink-0">
                         <TPSMetric stats={ov?.performance} compact />
                         <div>
@@ -754,9 +806,13 @@ export default function IntelligencePage() {
                               : "—"}
                           </p>
                         </div>
+                        <CostTooltip totals={totals} className="col-span-4 grid grid-cols-2 gap-3 border-t pt-2">
+                          <CostMetric label="24h 消耗（估）" value={totals?.last_24h.charged_cost_usd} />
+                          <CostMetric label="累计消耗（估）" value={totals?.total.charged_cost_usd} />
+                        </CostTooltip>
                       </div>
 
-                      <div className="min-w-0 flex-1">
+                      <div className="min-w-0 flex-1 sm:min-w-[240px]">
                         <div className="mb-1 flex items-center justify-between text-[10px] text-muted-foreground">
                           <span>{trendWindowLabel(ov?.trend_window_minutes)}</span>
                           <span>
@@ -1064,13 +1120,53 @@ export default function IntelligencePage() {
         }}
         target={historyState.target}
         initialTab={historyState.tab}
-        onChanged={() => {
-          overviewsQuery.refetch()
-        }}
+        onJobChange={setHistoryJob}
+        onChanged={handleRefreshAll}
       />
 
       {confirmDialog}
     </section>
+  )
+}
+
+const taskStyles = {
+  执行中: "border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+  已停用: "border-border bg-muted text-muted-foreground",
+  未启插件: "border-border text-muted-foreground",
+  预算暂停: "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
+  退避冷却中: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  监测中: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+}
+
+function CostMetric({ label, value }: { label: string; value?: number }) {
+  return (
+    <div>
+      <p className="text-[10px] text-muted-foreground">{label}</p>
+      <p className="break-all font-mono text-sm font-semibold tabular-nums">{formatCost(value)}</p>
+    </div>
+  )
+}
+
+function CostTooltip({ totals, className, children }: {
+  totals?: CostTotals | null
+  className?: string
+  children: React.ReactNode
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <div tabIndex={0} className={cn("min-w-0 cursor-help", className)}>{children}</div>
+      </TooltipTrigger>
+      <TooltipContent sideOffset={5} className="max-w-[calc(100vw-2rem)] space-y-1 py-2 tabular-nums">
+        {totals?.last_24h && totals.total ? (
+          <>
+            <p>24h：{formatCostDetails(totals.last_24h)}</p>
+            <p>累计：{formatCostDetails(totals.total)}</p>
+            <p className="opacity-80">基于上游回报 Token、单价表与配置倍率/汇率估算</p>
+          </>
+        ) : "暂无费用数据"}
+      </TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -1088,7 +1184,7 @@ function KpiCard({
   valueClass?: string
 }) {
   return (
-    <Card className="border-border shadow-none">
+    <Card className="h-full min-w-0 border-border shadow-none">
       <CardContent className="p-4">
         <div className="flex items-center justify-between">
           <span className="text-xs text-muted-foreground">{label}</span>
@@ -1096,13 +1192,13 @@ function KpiCard({
         </div>
         <p
           className={cn(
-            "mt-2 font-mono text-2xl font-semibold tracking-tight text-foreground",
+            "mt-2 break-all font-mono text-xl font-semibold tracking-tight text-foreground sm:text-2xl",
             valueClass,
           )}
         >
           {value}
         </p>
-        <p className="mt-1 truncate text-[11px] text-muted-foreground">
+        <p className="mt-1 text-[11px] text-muted-foreground">
           {hint}
         </p>
       </CardContent>
