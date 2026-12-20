@@ -244,7 +244,7 @@ func TestIntelligencePluginWorkflowAndArtifactSandboxAPI(t *testing.T) {
 		t.Fatalf("GET artifact status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	csp := rec.Header().Get("Content-Security-Policy")
-	if !strings.Contains(csp, "default-src 'none'") || !strings.Contains(csp, "sandbox") {
+	if csp != "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts" {
 		t.Fatalf("expected strict sandbox CSP, got %q", csp)
 	}
 	if !strings.Contains(rec.Body.String(), "<svg") {

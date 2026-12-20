@@ -8,12 +8,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bejix/upstream-ops/backend/embed"
 	"github.com/bejix/upstream-ops/backend/intelligence"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
-
-const pelicanArtifactSandboxCSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; sandbox"
 
 func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 	if d.Intelligence == nil {
@@ -361,7 +360,8 @@ func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 			return
 		}
 		c.Header("Cache-Control", "no-store")
-		c.Header("Content-Security-Policy", pelicanArtifactSandboxCSP)
+		c.Header("Content-Security-Policy", embed.PelicanSandboxCSP)
+		c.Header("Referrer-Policy", "no-referrer")
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(run.ArtifactSVG))
 	})

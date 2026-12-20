@@ -352,7 +352,7 @@ export function TrendStrip({
 /**
  * 管理台安全 Pelican SVG 沙箱预览组件：
  * 使用携带 Authorization 头的 fetch 获取受鉴权保护的 artifact HTML，
- * 再注入空 sandbox="" 的 iframe srcDoc 中彻底隔离脚本与源。
+ * srcDoc 需要单独设置 CSP，iframe 仅授予脚本执行权限。
  */
 export function PelicanSandboxFrame({
   runUUID,
@@ -382,8 +382,9 @@ export function PelicanSandboxFrame({
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         return res.text()
       })
-      .then((html) => {
-        if (!cancelled) setDoc(html)
+      .then(async (html) => {
+        const { pelicanDocument } = await import("@/lib/pelican-document")
+        if (!cancelled) setDoc(pelicanDocument(html))
       })
       .catch(() => {
         if (!cancelled) setFailed(true)
@@ -403,7 +404,8 @@ export function PelicanSandboxFrame({
       >
         {doc ? (
           <iframe
-            sandbox=""
+            sandbox="allow-scripts"
+            referrerPolicy="no-referrer"
             srcDoc={doc}
             title={`Pelican ${runUUID}`}
             tabIndex={-1}
@@ -427,7 +429,8 @@ export function PelicanSandboxFrame({
     >
       {doc ? (
         <iframe
-          sandbox=""
+          sandbox="allow-scripts"
+          referrerPolicy="no-referrer"
           srcDoc={doc}
           title={`Pelican ${runUUID}`}
           className="block h-full w-full border-0"

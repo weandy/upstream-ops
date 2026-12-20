@@ -148,7 +148,7 @@ func TestEmbedSSROverviewSubpagesXSSAndZeroScript(t *testing.T) {
 	if !strings.Contains(ovBody, `<meta http-equiv="refresh" content="15">`) {
 		t.Fatalf("overview missing meta refresh")
 	}
-	if !strings.Contains(ovBody, `<iframe sandbox=""`) || !strings.Contains(ovBody, pelicanRun.RunUUID) {
+	if !strings.Contains(ovBody, `<iframe sandbox="allow-scripts"`) || !strings.Contains(ovBody, pelicanRun.RunUUID) {
 		t.Fatalf("overview missing sandboxed pelican thumbnail iframe")
 	}
 
@@ -158,7 +158,7 @@ func TestEmbedSSROverviewSubpagesXSSAndZeroScript(t *testing.T) {
 	if recPelican.Code != http.StatusOK {
 		t.Fatalf("pelican artifact status=%d", recPelican.Code)
 	}
-	wantPelicanCSP := BuildPelicanSandboxCSP([]string{"https://portal.example.com"})
+	wantPelicanCSP := "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts; frame-ancestors 'self' https://portal.example.com"
 	if recPelican.Header().Get("Content-Security-Policy") != wantPelicanCSP {
 		t.Fatalf("unexpected pelican CSP: got %q want %q", recPelican.Header().Get("Content-Security-Policy"), wantPelicanCSP)
 	}
@@ -291,7 +291,7 @@ func TestPelicanGalleryMultiRowAndDayGroupingHTML(t *testing.T) {
 		`>今天<`,
 		`>昨天<`,
 		`class="gallery-grid"`,
-		`<iframe class="gallery-frame" sandbox=""`,
+		`<iframe class="gallery-frame" sandbox="allow-scripts"`,
 		`共 2 幅 · 2 天`,
 	} {
 		if !strings.Contains(body, want) {

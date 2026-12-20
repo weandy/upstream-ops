@@ -1254,7 +1254,7 @@ const tplOverview = `<!doctype html>
                 <div class="checks">
                   {{- if and .Pelican .Pelican.LatestRunUUID }}
                   <a class="pelican-thumb" href="/embed/pelican?site={{ queryEscape $.Site.Slug }}&amp;target={{ queryEscape .Slug }}" title="查看最近的画鹈鹕 SVG 画廊{{ if gt .Pelican.LatestOutputTokens 0 }} · {{ .Pelican.LatestOutputTokens }} tok{{ end }}">
-                    <iframe sandbox="" loading="lazy" referrerpolicy="no-referrer" tabindex="-1" title="Pelican Preview" src="/embed/pelican/{{ queryEscape .Pelican.LatestRunUUID }}?site={{ queryEscape $.Site.Slug }}"></iframe>
+                    <iframe sandbox="allow-scripts" loading="lazy" referrerpolicy="no-referrer" tabindex="-1" title="Pelican Preview" src="/embed/pelican/{{ queryEscape .Pelican.LatestRunUUID }}?site={{ queryEscape $.Site.Slug }}"></iframe>
                   </a>
                   {{- end }}
                   <div class="check-lines">
@@ -1501,7 +1501,7 @@ const tplPelican = `<!doctype html>
 <div class="wrap">
   <a class="back-link" href="/embed?site={{ queryEscape .Site.Slug }}">&#8592; 返回 {{ .Site.Title }}</a>
   <div class="notice">
-    安全隔离：所有模型生成的 SVG 均通过独立端点严格 CSP + 双层空 sandbox iframe 渲染，完全禁止脚本执行与外部资源加载。
+    画面在独立沙箱中播放，仅允许内联动画脚本和内嵌资源。
   </div>
 
   <div class="sub-panel">
@@ -1562,7 +1562,7 @@ const tplPelican = `<!doctype html>
             <div class="gallery-grid">
               {{- range .Items }}
               <article class="gallery-card">
-                <iframe class="gallery-frame" sandbox="" loading="lazy" referrerpolicy="no-referrer" title="Pelican SVG {{ .RunUUID }}" src="/embed/pelican/{{ queryEscape .RunUUID }}?site={{ queryEscape $.Site.Slug }}"></iframe>
+                <iframe class="gallery-frame" sandbox="allow-scripts" loading="lazy" referrerpolicy="no-referrer" title="Pelican SVG {{ .RunUUID }}" src="/embed/pelican/{{ queryEscape .RunUUID }}?site={{ queryEscape $.Site.Slug }}"></iframe>
                 <div class="gallery-meta">
                   <span class="gallery-meta-left num" title="{{ .ModelName }} · {{ fmtMS .LatencyMS }}{{ if gt .OutputTokens 0 }} · {{ .OutputTokens }} tok{{ end }}">{{ .ModelName }} · {{ fmtMS .LatencyMS }}{{ if gt .OutputTokens 0 }} · {{ .OutputTokens }} tok{{ end }}</span>
                   <span class="gallery-meta-right">

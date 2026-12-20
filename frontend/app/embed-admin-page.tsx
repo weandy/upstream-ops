@@ -265,7 +265,7 @@ export default function EmbedAdminPage() {
   const previewPath = `/embed?site=${encodeURIComponent(effectiveSlug)}`
   const fullEmbedURL = `${origin}${previewPath}`
   const fullPublicAPIURL = `${origin}/api/public/status?site=${encodeURIComponent(effectiveSlug)}`
-  const iframeSnippet = `<iframe\n  src="${fullEmbedURL}"\n  title="${form.title || "渠道性能"}"\n  sandbox="allow-same-origin"\n  loading="lazy"\n  referrerpolicy="no-referrer"\n  style="width:100%;min-height:560px;border:0;border-radius:12px;overflow:hidden"\n></iframe>`
+  const iframeSnippet = `<iframe\n  src="${fullEmbedURL}"\n  title="${form.title || "渠道性能"}"\n  sandbox="allow-scripts"\n  loading="lazy"\n  referrerpolicy="no-referrer"\n  style="width:100%;min-height:560px;border:0;border-radius:12px;overflow:hidden"\n></iframe>`
 
   return (
     <section className="space-y-5">
@@ -279,7 +279,7 @@ export default function EmbedAdminPage() {
               variant="outline"
               className="border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
             >
-              零 JS SSR · 动态 CSP 白名单
+              服务端渲染 · 动态 CSP 白名单
             </Badge>
           </div>
           <p className="max-w-3xl text-xs leading-5 text-muted-foreground sm:text-sm">
@@ -639,7 +639,7 @@ export default function EmbedAdminPage() {
             <CardHeader className="flex flex-col gap-2 border-b border-border px-5 py-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="space-y-0.5">
                 <CardTitle className="text-sm font-semibold">
-                  实时零 JS 嵌入预览
+                  实时嵌入预览
                 </CardTitle>
                 <p className="font-mono text-[11px] text-muted-foreground">
                   {previewPath}
@@ -708,7 +708,7 @@ export default function EmbedAdminPage() {
             <CardContent className="bg-muted/25 p-4">
               {selectedID === "new" && sites.length > 0 ? (
                 <div className="flex h-[460px] items-center justify-center rounded-lg border border-dashed border-border bg-background text-xs text-muted-foreground">
-                  保存新站点后即可在此实时预览零 JS 服务端渲染效果。
+                  保存新站点后即可在此实时预览服务端渲染效果。
                 </div>
               ) : (
                 <div className="flex justify-center">
@@ -716,7 +716,7 @@ export default function EmbedAdminPage() {
                     key={`${effectiveSlug}-${previewKey}`}
                     src={previewPath}
                     title={`Embed Preview ${effectiveSlug}`}
-                    sandbox="allow-same-origin"
+                    sandbox="allow-scripts"
                     className={cn(
                       "h-[480px] rounded-xl border border-border bg-background shadow-xs transition-all",
                       viewport === "desktop" && "w-full",

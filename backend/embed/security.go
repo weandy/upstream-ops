@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	// PelicanSandboxCSP 单张 AI 生成 SVG 端点的严格沙箱 CSP（与外层 <iframe sandbox=""> 形成双层隔离）。
-	PelicanSandboxCSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; sandbox"
+	// PelicanSandboxCSP 单张 AI 生成 SVG 端点的严格沙箱 CSP（与外层 <iframe sandbox="allow-scripts"> 形成双层隔离）。
+	PelicanSandboxCSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts"
 )
 
 var (
