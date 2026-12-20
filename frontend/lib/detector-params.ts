@@ -19,7 +19,7 @@ export function serializeDetectorFields(
         continue
       }
       const n = Number(val)
-      if (Number.isFinite(n) && n !== 0) {
+      if (Number.isFinite(n) && (n !== 0 || field.key === "speed_interval_seconds")) {
         out[field.key] = n
       }
       continue

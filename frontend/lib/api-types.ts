@@ -1241,6 +1241,16 @@ export interface DetectorConfigInput {
 }
 
 export interface ProbeLivenessSample {
+  probe_kind?: "liveness" | "speed"
+  metrics_version?: number
+  visible_span_us?: number
+  visible_chunk_count?: number
+  visible_tokens?: number
+  sub5ms_burst_ratio?: number
+  itl_p50_ms?: number
+  max_gap_us?: number
+  stream_verdict?: "genuine_sse" | "suspect_buffered" | "buffered" | ""
+  tps_quality?: "high" | "normal" | "low" | ""
   id: number
   target_id: number
   model_name: string
@@ -1257,15 +1267,24 @@ export interface ProbeLivenessSample {
   observed_at: string
 }
 
-export interface ProbePerformanceSummary {
+export interface TPSStats {
+  tps: number
+  tps_p50?: number
+  tps_weighted?: number
+  tps_source?: "speed" | "liveness" | "legacy"
+  tps_valid_samples?: number
+  tps_total_samples?: number
+  suspect_buffered_count?: number
+  tps_invalid_reason?: string
+}
+
+export interface ProbePerformanceSummary extends TPSStats {
   window: string
   sample_count: number
   success_count: number
   success_rate: number
   avg_first_token_ms: number
   avg_latency_ms: number
-  tps: number
-  tps_invalid_reason?: string
 }
 
 export interface AvailabilityBucket {
@@ -1374,7 +1393,7 @@ export interface EmbedSiteInput {
 
 export type PerformanceTrendWindow = "6h" | "24h" | "7d"
 
-export interface PerformanceTrendPoint {
+export interface PerformanceTrendPoint extends TPSStats {
   timestamp: string
   sample_count: number
   success_count: number
@@ -1382,8 +1401,6 @@ export interface PerformanceTrendPoint {
   avg_first_token_ms: number
   p95_first_token_ms: number
   avg_latency_ms: number
-  tps: number
-  tps_invalid_reason?: string
 }
 
 export interface PerformanceTrendSeries {

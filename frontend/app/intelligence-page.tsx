@@ -60,7 +60,7 @@ import {
   statusBadgeProps,
   TrendStrip,
   trendWindowLabel,
-  tpsReason,
+  TPSMetric,
 } from "@/components/intelligence/shared"
 import { MultiModelDialog } from "@/components/intelligence/multi-model-dialog"
 import { TargetFormDialog } from "@/components/intelligence/target-form-dialog"
@@ -585,6 +585,7 @@ export default function IntelligencePage() {
         <div className="space-y-3">
           {filteredTargets.map((target) => {
             const ov = overviews[target.id]
+            const latestLive = ov?.recent_samples?.find((sample) => sample.probe_kind !== "speed")
             const multiplier = effectiveMultiplier(target.price_multiplier, target.recharge_rate)
             const family = FAMILY_META[target.family] ?? FAMILY_META.other
             const enabledCfgs = (ov?.detector_configs ?? []).filter(
@@ -718,22 +719,7 @@ export default function IntelligencePage() {
                     {/* 中部：4 项性能指标 + 略加宽的等高 60 分钟胶囊条 */}
                     <div className="flex flex-1 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between xl:justify-start xl:gap-5">
                       <div className="grid grid-cols-4 gap-3 sm:w-[270px] sm:shrink-0">
-                        <div
-                          title={
-                            ov?.performance.tps_invalid_reason
-                              ? "最近一次 TPS 缺测原因：" + tpsReason(ov.performance.tps_invalid_reason)
-                              : undefined
-                          }
-                        >
-                          <p className="text-[10px] text-muted-foreground">TPS</p>
-                          <p className="font-mono text-sm font-semibold tabular-nums">
-                            {ov && ov.performance.tps > 0
-                              ? ov.performance.tps.toFixed(1)
-                              : ov?.performance.tps_invalid_reason
-                                ? "缺测"
-                                : "—"}
-                          </p>
-                        </div>
+                        <TPSMetric stats={ov?.performance} compact />
                         <div>
                           <p className="text-[10px] text-muted-foreground">首字</p>
                           <p className="font-mono text-sm font-semibold tabular-nums">
@@ -774,8 +760,8 @@ export default function IntelligencePage() {
                         <div className="mb-1 flex items-center justify-between text-[10px] text-muted-foreground">
                           <span>{trendWindowLabel(ov?.trend_window_minutes)}</span>
                           <span>
-                            {ov?.recent_samples?.[0]
-                              ? relativeTime(ov.recent_samples[0].observed_at)
+                            {latestLive
+                              ? relativeTime(latestLive.observed_at)
                               : "待采样"}
                           </span>
                         </div>

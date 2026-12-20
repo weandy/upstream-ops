@@ -10,7 +10,7 @@ import {
 } from "recharts"
 import { Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { tpsReason } from "@/components/intelligence/shared"
+import { TPSDetails, typicalTPS } from "@/components/intelligence/shared"
 import { apiFetch } from "@/lib/api"
 import { formatDurationMS } from "@/lib/format"
 import type {
@@ -64,12 +64,12 @@ function TrendTooltip({
   return (
     <div className="rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-md">
       <p className="font-mono font-medium text-foreground">{timeText}</p>
-      {p.sample_count === 0 ? (
+      {p.sample_count === 0 && !p.tps_total_samples ? (
         <p className="mt-1 text-muted-foreground">该时段无采样</p>
       ) : (
         <div className="mt-1.5 space-y-1 font-mono">
           <p className="text-muted-foreground">
-            可用率：{p.success_rate.toFixed(1)}% ({p.success_count}/{p.sample_count})
+            可用率：{p.sample_count > 0 ? `${p.success_rate.toFixed(1)}% (${p.success_count}/${p.sample_count})` : "—"}
           </p>
           <p className="text-sky-600 dark:text-sky-400">
             平均首字：{p.avg_first_token_ms > 0 ? formatDurationMS(p.avg_first_token_ms) : "—"}
@@ -77,9 +77,9 @@ function TrendTooltip({
           <p className="text-amber-600 dark:text-amber-400">
             P95 首字：{p.p95_first_token_ms > 0 ? formatDurationMS(p.p95_first_token_ms) : "—"}
           </p>
-          <p className="text-emerald-600 dark:text-emerald-400">
-            生成速率：{p.tps > 0 ? `${p.tps.toFixed(1)} tok/s` : tpsReason(p.tps_invalid_reason)}
-          </p>
+          <div className="border-t border-border pt-1 text-emerald-600 dark:text-emerald-400">
+            <TPSDetails stats={p} />
+          </div>
         </div>
       )}
     </div>
@@ -125,7 +125,7 @@ export function PerformanceTrendChart({
         raw: pt,
         avgTTFT: hasSuccess && pt.avg_first_token_ms > 0 ? pt.avg_first_token_ms : null,
         p95TTFT: hasSuccess && pt.p95_first_token_ms > 0 ? pt.p95_first_token_ms : null,
-        tps: hasSuccess && pt.tps > 0 ? pt.tps : null,
+        tps: typicalTPS(pt) > 0 ? typicalTPS(pt) : null,
       }
     })
   }, [series, windowVal])
@@ -153,7 +153,7 @@ export function PerformanceTrendChart({
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="size-2 rounded-full bg-emerald-500" />
-              TPS (tok/s)
+              TPS P50 (tok/s)
             </span>
           </div>
         </div>
@@ -251,7 +251,7 @@ export function PerformanceTrendChart({
                 dataKey="tps"
                 stroke="#10b981"
                 strokeWidth={2}
-                dot={false}
+                dot={{ r: 2 }}
                 activeDot={{ r: 4 }}
                 connectNulls={false}
               />

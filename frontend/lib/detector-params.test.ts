@@ -21,3 +21,13 @@ test("提示词缓存修改其他参数时保留每轮输出上限，兼容旧�
     }
   }
 })
+
+test("标准测速间隔区分留空、显式关闭与自定义秒数", () => {
+  const interval: DetectorParamField = { key: "speed_interval_seconds", type: "number", label: "测速间隔" }
+  const meta = { key: "liveness", params_schema: [interval] }
+  for (const value of [0, "0", 900]) {
+    const { out } = serializeDetectorFields(meta, { speed_interval_seconds: value })
+    assert.deepEqual(out, { speed_interval_seconds: Number(value) })
+  }
+  assert.deepEqual(serializeDetectorFields(meta, { speed_interval_seconds: "" }).out, {})
+})

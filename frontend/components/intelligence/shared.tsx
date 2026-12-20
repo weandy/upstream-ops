@@ -6,7 +6,9 @@ import type {
   IntelligenceStatus,
   ProbeFamily,
   ProbeProtocol,
+  TPSStats,
 } from "@/lib/api-types"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
 
 export {
@@ -31,7 +33,9 @@ export {
 
 const tpsReasons: Record<string, string> = {
   buffered: "单包返回",
-  span_too_short: "流式跨度过短（不足 120 毫秒）",
+  span_too_short: "正文到达跨度过短，采样不足",
+  suspect_buffered: "疑似假流式攒包",
+  chunk_concentrated: "正文集中在单批到达",
   too_few_chunks: "正文到达不足 3 批",
   too_few_tokens: "正文 token 过少",
   estimated_usage: "用量估算",
@@ -40,6 +44,51 @@ const tpsReasons: Record<string, string> = {
 
 export function tpsReason(reason?: string) {
   return reason ? tpsReasons[reason] ?? "采样质量不足" : "—"
+}
+
+export function typicalTPS(stats: TPSStats) {
+  return stats.tps_p50 ?? stats.tps
+}
+
+export function TPSDetails({ stats }: { stats: TPSStats }) {
+  const total = stats.tps_total_samples ?? 0
+  const valid = stats.tps_valid_samples ?? 0
+  const source = stats.tps_source === "speed" ? "标准长输出测速"
+    : stats.tps_source === "liveness" ? "轻量测活回退" : "历史测活"
+  const rate = typicalTPS(stats)
+  return (
+    <div className="space-y-1 text-xs tabular-nums">
+      <p>{stats.tps_source ? source : "正文生成速率"} · {rate > 0 ? `P50 ${rate.toFixed(1)} tok/s` : tpsReason(stats.tps_invalid_reason)}</p>
+      <p>时长加权均值 {stats.tps_weighted ? `${stats.tps_weighted.toFixed(1)} tok/s` : "—"}</p>
+      <p>有效测速覆盖率 {total ? `${valid}/${total}（${Math.round(100 * valid / total)}%）` : "—"}</p>
+      <p>测活与测速合计疑似假流式 {stats.suspect_buffered_count ?? 0} 次</p>
+    </div>
+  )
+}
+
+export function TPSMetric({ stats, compact = false }: { stats?: TPSStats; compact?: boolean }) {
+  const total = stats?.tps_total_samples ?? 0
+  const lowCoverage = (stats?.tps_valid_samples ?? 0) * 2 < total
+  const rate = stats ? typicalTPS(stats) : 0
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          className={cn("cursor-help text-left", !compact && "rounded-lg border border-border bg-muted/30 px-3 py-2")}
+        >
+          <span className="block text-[10px] text-muted-foreground">{compact ? "TPS P50" : "24h TPS P50"}</span>
+          <span className="block font-mono text-sm font-semibold tabular-nums">
+            {rate > 0 ? rate.toFixed(1) : total || stats?.tps_invalid_reason ? "缺测" : "—"}
+          </span>
+          {lowCoverage && <span className="block text-[10px] text-amber-700 dark:text-amber-300">覆盖率低</span>}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent sideOffset={5}>
+        {stats && (total || rate || stats.tps_invalid_reason) ? <TPSDetails stats={stats} /> : "近 24 小时暂无测速样本"}
+      </TooltipContent>
+    </Tooltip>
+  )
 }
 
 export const FAMILY_META: Record<

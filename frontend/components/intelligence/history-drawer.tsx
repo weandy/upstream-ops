@@ -38,6 +38,7 @@ import {
 import type {
   ManualRunJob,
   ProbeIntelligenceRun,
+  ProbeLivenessSample,
   ProbeProtocol,
   ProbeTarget,
   TargetOverview,
@@ -65,6 +66,7 @@ import {
   statusBadgeProps,
   TrendStrip,
   trendWindowLabel,
+  TPSMetric,
   tpsReason,
 } from "@/components/intelligence/shared"
 import { PerformanceTrendChart } from "@/components/intelligence/performance-trend-chart"
@@ -195,6 +197,34 @@ export function HistoryDrawer({
     prompt_cache: "提示词缓存",
   }
 
+  async function handleSpeed() {
+    if (!target) return
+    const seq = requestSeq.current
+    setRunningKey("speed")
+    try {
+      const sample = await apiFetch<ProbeLivenessSample>(
+        `/intelligence/targets/${target.id}/speed`,
+        { method: "POST" },
+      )
+      if (!sample.success) {
+        toast.error(sample.error_message || "标准测速失败")
+      } else if (sample.tps > 0) {
+        toast.success(`${target.name} 标准测速 ${sample.tps.toFixed(1)} tok/s`)
+      } else {
+        toast.warning(`${target.name} 测速缺测，${tpsReason(sample.tps_invalid_reason)}`)
+      }
+      if (seq === requestSeq.current) {
+        setTrendRefreshKey((key) => key + 1)
+        await loadData()
+      }
+      onChanged()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "标准测速失败")
+    } finally {
+      setRunningKey(null)
+    }
+  }
+
   async function handleRunDetector(detectorKey: string, retestOf?: string) {
     if (!target) return
     runPollCtrlRef.current?.abort()
@@ -283,16 +313,13 @@ export function HistoryDrawer({
             ) : null}
           </div>
           <SheetDescription>
-            查看近 24 小时性能聚合、60 分钟趋势与各插拔检测项历史记录，支持即时手动单测。
+            轻量测活统计可用率与延迟。标准测速单独请求 105–120 词英文段落，按可见正文计算 TPS。
           </SheetDescription>
 
           {perf ? (
             <div className="mt-2 space-y-2">
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                <MetricTile
-                  label="24h TPS"
-                  value={perf.tps > 0 ? perf.tps.toFixed(1) : tpsReason(perf.tps_invalid_reason)}
-                />
+                <TPSMetric stats={perf} />
                 <MetricTile
                   label="平均首字 TTFT"
                   value={
@@ -370,25 +397,40 @@ export function HistoryDrawer({
                 </TabsTrigger>
               </TabsList>
 
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={runningKey !== null || !target}
-                onClick={() => handleRunDetector(tab)}
-                className="h-8 gap-1.5 text-xs"
-              >
-                {runningKey === tab ? (
-                  <Loader2 className="size-3.5 animate-spin" />
-                ) : (
-                  <Play className="size-3.5" />
+              <div className="flex items-center gap-2">
+                {tab === "liveness" && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={runningKey !== null || !target}
+                    onClick={handleSpeed}
+                    className="h-8 gap-1.5 text-xs"
+                  >
+                    {runningKey === "speed" && <Loader2 className="size-3.5 animate-spin" />}
+                    {runningKey === "speed" ? "测速中..." : "立即测速"}
+                  </Button>
                 )}
-                {runningKey === tab
-                  ? runningJob && runningJob.elapsed_ms >= 1000
-                    ? `探测中 ${formatRunElapsed(runningJob.elapsed_ms)}`
-                    : "探测中..."
-                  : "立即测本项"}
-              </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={runningKey !== null || !target}
+                  onClick={() => handleRunDetector(tab)}
+                  className="h-8 gap-1.5 text-xs"
+                >
+                  {runningKey === tab ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Play className="size-3.5" />
+                  )}
+                  {runningKey === tab
+                    ? runningJob && runningJob.elapsed_ms >= 1000
+                      ? `探测中 ${formatRunElapsed(runningJob.elapsed_ms)}`
+                      : "探测中..."
+                    : tab === "liveness" ? "立即测活" : "立即测本项"}
+                </Button>
+              </div>
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto pr-1">
@@ -402,12 +444,13 @@ export function HistoryDrawer({
                 {!overviewReady ? (
                   <PendingHint />
                 ) : recentSamples.length === 0 ? (
-                  <EmptyHint text="暂无主动测活记录。请先在插件配置中为 liveness 设置模型并开启，或点右上角立即测本项。" />
+                  <EmptyHint text="暂无记录。请在主动测活配置中设置模型，再点击立即测活或立即测速。" />
                 ) : (
                   <div className="overflow-x-auto rounded-lg border border-border">
                     <table className="w-full text-left text-xs">
                       <thead className="border-b border-border bg-muted/40 text-muted-foreground">
                         <tr>
+                          <th className="px-3 py-2 font-medium">类型</th>
                           <th className="px-3 py-2 font-medium">状态</th>
                           <th className="px-3 py-2 font-medium">模型</th>
                           <th className="px-3 py-2 font-medium">首字</th>
@@ -419,6 +462,11 @@ export function HistoryDrawer({
                       <tbody className="divide-y divide-border">
                         {recentSamples.map((s) => (
                           <tr key={s.id} className="hover:bg-muted/20">
+                            <td className="px-3 py-2">
+                              <Badge variant={s.probe_kind === "speed" ? "default" : "secondary"} className="whitespace-nowrap text-[10px]">
+                                {s.probe_kind === "speed" ? "测速" : "测活"}
+                              </Badge>
+                            </td>
                             <td className="px-3 py-2">
                               <Badge
                                 variant="outline"
@@ -439,7 +487,12 @@ export function HistoryDrawer({
                                 </p>
                               ) : null}
                             </td>
-                            <td className="px-3 py-2 font-mono">{s.model_name}</td>
+                            <td className="px-3 py-2 font-mono">
+                              {s.model_name}
+                              {(s.reasoning_tokens ?? 0) > 0 && (
+                                <p className="whitespace-nowrap text-[11px] text-muted-foreground">思考 {s.reasoning_tokens} token</p>
+                              )}
+                            </td>
                             <td className="px-3 py-2 font-mono">
                               {s.first_token_ms > 0
                                 ? formatDurationMS(s.first_token_ms)
@@ -449,7 +502,7 @@ export function HistoryDrawer({
                               {formatDurationMS(s.latency_ms)}
                             </td>
                             <td className="px-3 py-2 font-mono">
-                              {s.tps > 0 ? s.tps.toFixed(1) : tpsReason(s.tps_invalid_reason)}
+                              <SampleTPS sample={s} />
                             </td>
                             <td className="px-3 py-2 font-mono text-muted-foreground">
                               {dateTime(s.observed_at)}
@@ -671,6 +724,22 @@ export function HistoryDrawer({
         </div>
       </SheetContent>
     </Sheet>
+  )
+}
+
+function SampleTPS({ sample }: { sample: ProbeLivenessSample }) {
+  const suspect = sample.stream_verdict === "suspect_buffered" || sample.tps_invalid_reason === "suspect_buffered"
+  const details = sample.visible_chunk_count ? [
+    `正文 ${sample.visible_tokens ?? 0} token · ${sample.visible_chunk_count} 批`,
+    `跨度 ${((sample.visible_span_us ?? 0) / 1000).toFixed(2)} ms`,
+    `批间隔 P50 ${(sample.itl_p50_ms ?? 0).toFixed(2)} ms · 小于 5 ms 占比 ${Math.round((sample.sub5ms_burst_ratio ?? 0) * 100)}%`,
+  ].join("\n") : undefined
+  return (
+    <span title={details} className={cn(details && "cursor-help")}>
+      {suspect ? (
+        <Badge variant="destructive" className="whitespace-nowrap text-[10px]">疑似假流式攒包</Badge>
+      ) : sample.tps > 0 ? sample.tps.toFixed(1) : tpsReason(sample.tps_invalid_reason)}
+    </span>
   )
 }
 

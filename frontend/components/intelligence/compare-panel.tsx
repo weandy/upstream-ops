@@ -24,6 +24,7 @@ import {
   FAMILY_META,
   formatSuccessRateClass,
   statusBadgeProps,
+  typicalTPS,
 } from "@/components/intelligence/shared"
 import { cn } from "@/lib/utils"
 
@@ -53,7 +54,7 @@ const METRIC_META: Record<
     lowerBetter: true,
   },
   tps: {
-    label: "生成速率 TPS",
+    label: "生成速率 TPS P50",
     format: (v) => `${v.toFixed(1)} tok/s`,
   },
   success_rate: {
@@ -150,11 +151,13 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
       for (const item of items) {
         const p = item.trend?.[idx]
         const key = `t_${item.target.id}`
-        if (!p || p.sample_count === 0) {
+        if (!p || (metric !== "tps" && p.sample_count === 0)) {
           row[key] = null
           continue
         }
-        if (metric === "success_rate") {
+        if (metric === "tps") {
+          row[key] = typicalTPS(p) || null
+        } else if (metric === "success_rate") {
           row[key] = p.success_rate
         } else {
           const val = p[metric]
@@ -174,7 +177,7 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
   )
 
   const bestTPS = useMemo(() => {
-    const vals = items.map((i) => i.performance.tps).filter((v) => v > 0)
+    const vals = items.map((i) => typicalTPS(i.performance)).filter((v) => v > 0)
     return vals.length > 1 ? Math.max(...vals) : 0
   }, [items])
 
@@ -387,7 +390,7 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
                 <thead className="border-b border-border bg-muted/40 text-muted-foreground">
                   <tr>
                     <th className="px-3 py-2 font-medium">渠道目标</th>
-                    <th className="px-3 py-2 font-medium">24h TPS</th>
+                    <th className="px-3 py-2 font-medium">24h TPS P50</th>
                     <th className="px-3 py-2 font-medium">平均首字</th>
                     <th className="px-3 py-2 font-medium">平均延迟</th>
                     <th className="px-3 py-2 font-medium">24h 成功率</th>
@@ -402,7 +405,7 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
                     const fam =
                       FAMILY_META[item.target.family] ?? FAMILY_META.other
                     const isBestTPS =
-                      bestTPS > 0 && item.performance.tps === bestTPS
+                      bestTPS > 0 && typicalTPS(item.performance) === bestTPS
                     const isBestTTFT =
                       bestTTFT > 0 &&
                       item.performance.avg_first_token_ms === bestTTFT
@@ -433,8 +436,8 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
                               "font-semibold text-emerald-600 dark:text-emerald-400",
                           )}
                         >
-                          {item.performance.tps > 0
-                            ? `${item.performance.tps.toFixed(1)}`
+                          {typicalTPS(item.performance) > 0
+                            ? `${typicalTPS(item.performance).toFixed(1)}`
                             : "—"}
                         </td>
                         <td
