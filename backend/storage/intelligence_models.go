@@ -7,6 +7,9 @@ const (
 	ProbeSourceChannel = "channel"
 	ProbeSourceDirect  = "direct"
 
+	RechargeRateAuto   = "auto"
+	RechargeRateManual = "manual"
+
 	ProbeAPIKeyManual         = "manual"
 	ProbeAPIKeyAutoChannelKey = "auto_channel_key"
 
@@ -56,6 +59,13 @@ type ProbeTarget struct {
 	Notes            string    `gorm:"type:text;not null;default:''" json:"notes,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
+
+	PriceMultiplier      float64    `gorm:"not null;default:0" json:"price_multiplier,omitempty"`
+	RechargeRate         float64    `gorm:"not null;default:1" json:"recharge_rate,omitempty"`
+	RechargeRateMode     string     `gorm:"size:16;not null;default:'auto'" json:"recharge_rate_mode,omitempty"`
+	RechargeRateSyncedAt *time.Time `json:"recharge_rate_synced_at,omitempty"`
+	TagsJSON             string     `gorm:"type:text;not null;default:''" json:"-"`
+	Tags                 []string   `gorm:"-" json:"tags,omitempty"`
 }
 
 func (ProbeTarget) TableName() string { return "probe_targets" }

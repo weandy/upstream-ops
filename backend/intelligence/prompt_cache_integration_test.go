@@ -176,6 +176,10 @@ func TestPromptCacheRunnerUsesEffectiveDefaultUserAgent(t *testing.T) {
 			svc.UpdateUpstreamConfig(config.UpstreamConfig{UserAgent: tc.globalUA})
 			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/status" {
+					http.NotFound(w, r)
+					return
+				}
 				if got := r.UserAgent(); got != tc.wantUA {
 					t.Errorf("wire User-Agent %q, want %q", got, tc.wantUA)
 				}

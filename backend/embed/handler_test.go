@@ -25,15 +25,20 @@ func TestEmbedSSROverviewSubpagesXSSAndZeroScript(t *testing.T) {
 
 	xssPayload := `<script>alert("xss")</script><img src=x onerror=alert(1)>`
 	target, err := intel.CreateTarget(intelligence.TargetInput{
-		Name:         "codex-" + xssPayload,
-		Slug:         "codex-xss",
-		Family:       storage.ProbeFamilyCodex,
-		SourceKind:   storage.ProbeSourceDirect,
-		BaseURL:      "https://secret-upstream-host.local",
-		APIKey:       "sk-never-leak-this-key-123456",
-		Protocol:     storage.ProbeProtocolOpenAIChat,
-		Enabled:      true,
-		EmbedVisible: true,
+		Name:             "codex-" + xssPayload,
+		Slug:             "codex-xss",
+		PriceMultiplier:  0.123789,
+		RechargeRate:     6.7038,
+		RechargeRateMode: "manual",
+		Tags:             []string{"private-tag"},
+		Notes:            "private-note",
+		Family:           storage.ProbeFamilyCodex,
+		SourceKind:       storage.ProbeSourceDirect,
+		BaseURL:          "https://secret-upstream-host.local",
+		APIKey:           "sk-never-leak-this-key-123456",
+		Protocol:         storage.ProbeProtocolOpenAIChat,
+		Enabled:          true,
+		EmbedVisible:     true,
 	})
 	if err != nil {
 		t.Fatalf("create target: %v", err)
@@ -107,6 +112,14 @@ func TestEmbedSSROverviewSubpagesXSSAndZeroScript(t *testing.T) {
 	router := gin.New()
 	svc.RegisterPublic(router)
 
+	assertPublic := func(body string) {
+		t.Helper()
+		for _, private := range []string{"price_multiplier", "recharge_rate", `"tags"`, `"notes"`, "0.123789", "6.7038", "private-tag", "private-note"} {
+			if strings.Contains(body, private) {
+				t.Errorf("公开响应包含管理字段或值 %q", private)
+			}
+		}
+	}
 	pages := []string{
 		"/embed?site=portal",
 		"/embed/candy?site=portal&target=codex-xss",
@@ -122,6 +135,7 @@ func TestEmbedSSROverviewSubpagesXSSAndZeroScript(t *testing.T) {
 			t.Fatalf("GET %s status=%d body=%s", u, rec.Code, rec.Body.String())
 		}
 		body := rec.Body.String()
+		assertPublic(body)
 		lower := strings.ToLower(body)
 		if strings.Contains(lower, "<script") {
 			t.Fatalf("GET %s must contain zero <script> tags, body snippet found script", u)
@@ -155,6 +169,7 @@ func TestEmbedSSROverviewSubpagesXSSAndZeroScript(t *testing.T) {
 	// 验证单张 Pelican 隔离端点强沙箱 CSP。
 	recPelican := httptest.NewRecorder()
 	router.ServeHTTP(recPelican, httptest.NewRequest(http.MethodGet, "/embed/pelican/"+pelicanRun.RunUUID+"?site=portal", nil))
+	assertPublic(recPelican.Body.String())
 	if recPelican.Code != http.StatusOK {
 		t.Fatalf("pelican artifact status=%d", recPelican.Code)
 	}
@@ -178,6 +193,7 @@ func TestEmbedSSROverviewSubpagesXSSAndZeroScript(t *testing.T) {
 		t.Fatalf("expected CORS allow origin https://portal.example.com, got %q", recJSON.Header().Get("Access-Control-Allow-Origin"))
 	}
 	rawJSON := recJSON.Body.String()
+	assertPublic(rawJSON)
 	if strings.Contains(rawJSON, "sk-never-leak") || strings.Contains(rawJSON, "secret-upstream-host.local") {
 		t.Fatalf("public status JSON leaked internal fields: %s", rawJSON)
 	}

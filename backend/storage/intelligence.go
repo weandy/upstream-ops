@@ -3,6 +3,7 @@ package storage
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,13 +12,74 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+func normalizeTargetTags(tags []string) []string {
+	out := make([]string, 0, min(len(tags), 8))
+	for _, tag := range tags {
+		runes := []rune(strings.TrimSpace(tag))
+		tag = strings.TrimSpace(string(runes[:min(len(runes), 32)]))
+		if tag == "" || slices.Contains(out, tag) {
+			continue
+		}
+		out = append(out, tag)
+		if len(out) == 8 {
+			break
+		}
+	}
+	return out
+}
+
+func (t *ProbeTarget) BeforeSave(_ *gorm.DB) error {
+	t.Tags = normalizeTargetTags(t.Tags)
+	raw, err := json.Marshal(t.Tags)
+	t.TagsJSON = string(raw)
+	return err
+}
+
+func (t *ProbeTarget) AfterFind(_ *gorm.DB) error {
+	var tags []string
+	if t.TagsJSON != "" && json.Unmarshal([]byte(t.TagsJSON), &tags) != nil {
+		tags = nil
+	}
+	t.Tags = normalizeTargetTags(tags)
+	return nil
+}
+
 // ProbeTargets 监测目标仓储。
 type ProbeTargets struct{ db *gorm.DB }
 
 func NewProbeTargets(db *gorm.DB) *ProbeTargets { return &ProbeTargets{db: db} }
 
-func (r *ProbeTargets) Create(t *ProbeTarget) error { return r.db.Create(t).Error }
+func (r *ProbeTargets) Create(t *ProbeTarget) error {
+	if t.Enabled {
+		return r.db.Create(t).Error
+	}
+	// GORM 会将 false 替换为列默认值 true，需在调度器可见之前恢复停用状态。
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(t).Error; err != nil {
+			return err
+		}
+		t.Enabled = false
+		return tx.Model(t).Update("enabled", false).Error
+	})
+}
+
 func (r *ProbeTargets) Update(t *ProbeTarget) error { return r.db.Save(t).Error }
+
+func (r *ProbeTargets) ListAutoRechargeTargets() ([]ProbeTarget, error) {
+	var targets []ProbeTarget
+	err := r.db.Select("id", "base_url", "source_kind", "channel_id", "proxy_enabled", "recharge_rate").
+		Where("enabled = ? AND recharge_rate_mode = ?", true, RechargeRateAuto).Order("id").Find(&targets).Error
+	return targets, err
+}
+
+// 请求期间可能已停用、切换上游或手动修改汇率，仅更新仍符合条件的原记录。
+func (r *ProbeTargets) SyncRechargeRate(t ProbeTarget, rate float64, at time.Time) error {
+	return r.db.Model(&ProbeTarget{}).
+		Where("id = ? AND enabled = ? AND recharge_rate_mode = ?", t.ID, true, RechargeRateAuto).
+		Where("base_url = ? AND channel_id = ? AND proxy_enabled = ?", t.BaseURL, t.ChannelID, t.ProxyEnabled).
+		Where("recharge_rate = ?", t.RechargeRate).
+		Updates(map[string]any{"recharge_rate": rate, "recharge_rate_synced_at": at}).Error
+}
 
 func (r *ProbeTargets) SetEnabled(id uint, enabled bool) error {
 	return r.db.Model(&ProbeTarget{}).Where("id = ?", id).Updates(map[string]any{

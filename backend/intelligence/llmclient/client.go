@@ -192,7 +192,8 @@ func (c *Client) CloseIdleConnections() {
 	c.baseTransport.CloseIdleConnections()
 }
 
-func (c *Client) httpClient(proxyURL string, timeout time.Duration) (*http.Client, error) {
+// HTTPClient 复用监测请求的代理与连接配置，由调用方负责关闭空闲连接。
+func (c *Client) HTTPClient(proxyURL string, timeout time.Duration) (*http.Client, error) {
 	tr := c.baseTransport
 	if !c.scoped {
 		var err error
@@ -215,7 +216,7 @@ func (c *Client) ListModels(ctx context.Context, ep Endpoint) ([]string, error) 
 	if timeout <= 0 {
 		timeout = 20 * time.Second
 	}
-	hc, err := c.httpClient(ep.ProxyURL, timeout)
+	hc, err := c.HTTPClient(ep.ProxyURL, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +287,7 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
-	hc, err := c.httpClient(req.ProxyURL, timeout)
+	hc, err := c.HTTPClient(req.ProxyURL, timeout)
 	if err != nil {
 		return &Response{ErrorClass: ErrorClassConfig, ErrorMessage: err.Error()}, err
 	}

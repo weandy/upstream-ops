@@ -2,9 +2,41 @@ package storage
 
 import (
 	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestProbeTargetPricingAndTags(t *testing.T) {
+	repo := NewProbeTargets(openTestDB(t))
+	long := strings.Repeat("测", 32)
+	target := &ProbeTarget{Name: "pricing", Slug: "pricing", PriceMultiplier: 0.02,
+		Tags: []string{"  自用  ", "", "自用", long + "试", long, "a", "b", "c", "d", "e", "f", "g"}}
+	if err := repo.Create(target); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := repo.FindByID(target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"自用", long, "a", "b", "c", "d", "e", "f"}
+	if !slices.Equal(saved.Tags, want) || saved.PriceMultiplier != 0.02 || saved.RechargeRate != 1 || saved.RechargeRateMode != "auto" {
+		t.Fatalf("unexpected defaults or tags: %+v", saved)
+	}
+	raw, err := json.Marshal(saved)
+	if err != nil || !strings.Contains(string(raw), `"tags":[`) || strings.Contains(string(raw), "TagsJSON") {
+		t.Fatalf("unexpected projection: %s, %v", raw, err)
+	}
+	saved.Tags = nil
+	if err := repo.Update(saved); err != nil {
+		t.Fatal(err)
+	}
+	saved, err = repo.FindBySlug("pricing")
+	if err != nil || len(saved.Tags) != 0 {
+		t.Fatalf("clear tags: %+v %v", saved, err)
+	}
+}
 
 func TestIntelligenceRunHistoryFilters(t *testing.T) {
 	repo := NewProbeIntelligenceRuns(openTestDB(t))

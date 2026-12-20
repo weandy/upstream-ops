@@ -658,6 +658,8 @@ func (s *Service) Start(tickInterval time.Duration, concurrency int) {
 
 	s.shutdownCtx, s.shutdownCancel = context.WithCancel(context.Background())
 	s.runnerRunning = true
+	s.jobWG.Add(1)
+	go s.runRechargeRateSync(s.shutdownCtx)
 	s.startTickerLocked(tickInterval, concurrency)
 }
 

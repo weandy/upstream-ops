@@ -72,7 +72,14 @@ func TestIntelligenceTargetsHTTPAPI(t *testing.T) {
 	})
 
 	// 1. 创建目标
-	body := `{"name":"codex-plus","family":"codex","source_kind":"direct","base_url":"https://api.example.com","api_key":"sk-secret123456","protocol":"openai_chat","enabled":true,"embed_visible":true}`
+	status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/api/status" || req.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected status request: %s", req.URL.Path)
+		}
+		fmt.Fprint(w, `{"data":{"payment_fx_rate_cny_per_usd":"6.7038"}}`)
+	}))
+	defer status.Close()
+	body := fmt.Sprintf(`{"name":"codex-plus","family":"codex","source_kind":"direct","base_url":%q,"api_key":"sk-secret123456","protocol":"openai_chat","enabled":true,"embed_visible":true,"price_multiplier":0.02,"tags":[" a ","a"],"notes":"internal"}`, status.URL)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/intelligence/targets", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -88,6 +95,22 @@ func TestIntelligenceTargetsHTTPAPI(t *testing.T) {
 	}
 	if created.Data.ID == 0 || created.Data.Slug != "codex-plus" {
 		t.Fatalf("unexpected created target: %+v", created.Data)
+	}
+
+	if created.Data.PriceMultiplier != 0.02 || created.Data.RechargeRate != 6.7038 || created.Data.RechargeRateSyncedAt == nil || len(created.Data.Tags) != 1 || created.Data.Tags[0] != "a" {
+		t.Fatalf("unexpected pricing: %s", rec.Body.String())
+	}
+	for _, input := range []string{`{"target_id":1}`, fmt.Sprintf(`{"base_url":%q,"proxy_enabled":false}`, status.URL)} {
+		rec = httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/intelligence/targets/detect-recharge-rate", strings.NewReader(input)))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"rate":6.7038`) {
+			t.Fatalf("detect: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/intelligence/targets/detect-recharge-rate", strings.NewReader(`{"base_url":"file:///tmp"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid URL: %d", rec.Code)
 	}
 
 	// 2. 拉取模型列表
@@ -111,6 +134,12 @@ func TestIntelligenceTargetsHTTPAPI(t *testing.T) {
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intelligence/targets/1/overview", nil))
 	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"sample_count":1`)) {
 		t.Fatalf("GET overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	for _, field := range []string{`"price_multiplier":0.02`, `"recharge_rate":6.7038`, `"tags":["a"]`, `"notes":"internal"`} {
+		if !strings.Contains(rec.Body.String(), field) {
+			t.Errorf("overview missing %s", field)
+		}
 	}
 
 	// 4.5 停用与重新启用目标

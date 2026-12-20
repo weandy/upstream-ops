@@ -51,6 +51,11 @@ type TargetInput struct {
 	Enabled          bool   `json:"enabled"`
 	EmbedVisible     bool   `json:"embed_visible"`
 	Notes            string `json:"notes"`
+
+	PriceMultiplier  float64  `json:"price_multiplier"`
+	RechargeRate     float64  `json:"recharge_rate"`
+	RechargeRateMode string   `json:"recharge_rate_mode"`
+	Tags             []string `json:"tags"`
 }
 
 // TargetOverview 单目标实时总览（24h 性能 + 60 分钟趋势 + 最近采样 + 检测器配置与最新智力检测结果）。
@@ -232,6 +237,7 @@ func (s *Service) CreateTarget(in TargetInput) (*storage.ProbeTarget, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.refreshTargetRate(target)
 	if err := s.Targets.Create(target); err != nil {
 		return nil, friendlyTargetSaveError(err, target.Slug)
 	}
@@ -249,6 +255,7 @@ func (s *Service) UpdateTarget(id uint, in TargetInput) (*storage.ProbeTarget, e
 	if err != nil {
 		return nil, err
 	}
+	s.refreshTargetRate(updated)
 	if err := s.Targets.Update(updated); err != nil {
 		return nil, friendlyTargetSaveError(err, updated.Slug)
 	}
@@ -323,6 +330,11 @@ func (s *Service) normalizeTargetInput(existing *storage.ProbeTarget, in TargetI
 		}
 	}
 
+	if baseURL != "" {
+		if err := validateTargetBaseURL(baseURL); err != nil {
+			return nil, err
+		}
+	}
 	slug, err := s.resolveUniqueTargetSlug(existing, name, in.Slug, baseURL, channelHint)
 	if err != nil {
 		return nil, err
@@ -357,6 +369,26 @@ func (s *Service) normalizeTargetInput(existing *storage.ProbeTarget, in TargetI
 	target.Enabled = in.Enabled
 	target.EmbedVisible = in.EmbedVisible
 	target.Notes = strings.TrimSpace(in.Notes)
+	if in.PriceMultiplier < 0 {
+		return nil, errors.New("站内倍率不能为负数")
+	}
+	target.PriceMultiplier = in.PriceMultiplier
+	target.Tags = in.Tags
+	switch strings.TrimSpace(in.RechargeRateMode) {
+	case "", storage.RechargeRateAuto:
+		target.RechargeRateMode = storage.RechargeRateAuto
+		if target.RechargeRate <= 0 {
+			target.RechargeRate = 1
+		}
+	case storage.RechargeRateManual:
+		if in.RechargeRate <= 0 {
+			return nil, errors.New("手动充值汇率必须大于 0")
+		}
+		target.RechargeRateMode = storage.RechargeRateManual
+		target.RechargeRate = in.RechargeRate
+	default:
+		return nil, errors.New("充值汇率模式必须为 auto 或 manual")
+	}
 
 	if plainKey := strings.TrimSpace(in.APIKey); plainKey != "" {
 		if s.Cipher == nil {
@@ -479,20 +511,28 @@ type resolvedEndpoint struct {
 	userAgentInherited bool
 }
 
-func (s *Service) resolveEndpoint(target *storage.ProbeTarget) (*resolvedEndpoint, error) {
+func (s *Service) targetBaseURL(target *storage.ProbeTarget) (string, error) {
 	if target == nil {
-		return nil, errors.New("nil probe target")
+		return "", errors.New("nil probe target")
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(target.BaseURL), "/")
 	if baseURL == "" && target.SourceKind == storage.ProbeSourceChannel && target.ChannelID > 0 && s.Channels != nil {
 		ch, err := s.Channels.FindByID(target.ChannelID)
 		if err != nil {
-			return nil, fmt.Errorf("load channel %d: %w", target.ChannelID, err)
+			return "", fmt.Errorf("load channel %d: %w", target.ChannelID, err)
 		}
 		baseURL = strings.TrimRight(strings.TrimSpace(ch.SiteURL), "/")
 	}
 	if baseURL == "" {
-		return nil, errors.New("target base_url is empty")
+		return "", errors.New("target base_url is empty")
+	}
+	return baseURL, nil
+}
+
+func (s *Service) resolveEndpoint(target *storage.ProbeTarget) (*resolvedEndpoint, error) {
+	baseURL, err := s.targetBaseURL(target)
+	if err != nil {
+		return nil, err
 	}
 
 	var apiKey string

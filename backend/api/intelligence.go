@@ -68,8 +68,26 @@ func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": list})
 	})
 
+	ig.POST("/targets/detect-recharge-rate", func(c *gin.Context) {
+		var in struct {
+			TargetID     uint   `json:"target_id"`
+			BaseURL      string `json:"base_url"`
+			ProxyEnabled bool   `json:"proxy_enabled"`
+		}
+		if err := c.ShouldBindJSON(&in); err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		result, err := d.Intelligence.DetectRechargeRate(c.Request.Context(), in.TargetID, in.BaseURL, in.ProxyEnabled)
+		if err != nil {
+			failLookupOrBadRequest(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": result})
+	})
+
 	ig.POST("/targets", func(c *gin.Context) {
-		var in intelligence.TargetInput
+		in := intelligence.TargetInput{Enabled: true}
 		if err := c.ShouldBindJSON(&in); err != nil {
 			fail(c, http.StatusBadRequest, err)
 			return
