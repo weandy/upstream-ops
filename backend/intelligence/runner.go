@@ -312,6 +312,23 @@ func (s *Service) saveTargetDetectors(tx *gorm.DB, targetID uint, items []Detect
 				return err
 			}
 		}
+		if cfg.DetectorKey == DetectorKeyLiveness {
+			prev := existingMap[cfg.DetectorKey]
+			previous, _ := parseLivenessParams(prev.ParamsJSON)
+			current, _ := parseLivenessParams(cfg.ParamsJSON)
+			if prev.Enabled != cfg.Enabled || previous.SpeedIntervalSeconds != current.SpeedIntervalSeconds {
+				var next *time.Time
+				if cfg.Enabled && current.SpeedIntervalSeconds > 0 {
+					at := now.Add(time.Duration(current.SpeedIntervalSeconds) * time.Second)
+					next = &at
+				}
+				if err := tx.Model(&storage.ProbeDetectorConfig{}).
+					Where("target_id = ? AND detector_key = ?", targetID, cfg.DetectorKey).
+					UpdateColumns(map[string]any{"next_speed_at": next}).Error; err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -793,12 +810,13 @@ func (s *Service) Stop() {
 }
 
 type runnerSlots struct {
-	liveness, regular, long chan struct{}
+	liveness, speed, regular, long chan struct{}
 }
 
 func newRunnerSlots(concurrency int) runnerSlots {
 	return runnerSlots{
 		liveness: make(chan struct{}, concurrency),
+		speed:    make(chan struct{}, concurrency),
 		regular:  make(chan struct{}, max(1, concurrency-1)),
 		long:     make(chan struct{}, 1),
 	}
@@ -811,9 +829,6 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, slots runnerS
 		if s.Log != nil {
 			s.Log.Warn("list due probe detector configs failed", "err", err)
 		}
-		return
-	}
-	if len(dueList) == 0 {
 		return
 	}
 
@@ -983,6 +998,56 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, slots runnerS
 					"next_run_at", decision.NextRunAt.Format(time.RFC3339),
 					"err", execErr,
 				)
+			}
+		}()
+	}
+	s.dispatchSpeedJobs(tickCtx, jobCtx, slots.speed, now)
+}
+
+// 测速使用独立的并发槽、目标锁和排期，手动触发也不改变测活退避与告警状态。
+func (s *Service) dispatchSpeedJobs(tickCtx, jobCtx context.Context, slots chan struct{}, now time.Time) {
+	due, err := s.Configs.ListDueSpeed(now)
+	if err != nil {
+		if s.Log != nil {
+			s.Log.Warn("读取测速排期失败", "err", err)
+		}
+		return
+	}
+	for _, cfg := range due {
+		if tickCtx.Err() != nil {
+			return
+		}
+		params, err := parseLivenessParams(cfg.ParamsJSON)
+		if err != nil || params.SpeedIntervalSeconds == 0 {
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			return
+		}
+		lock := s.targetDetectorMutex(cfg.TargetID, storage.ProbeKindSpeed)
+		if !lock.TryLock() {
+			<-slots
+			continue
+		}
+		next := now.Add(time.Duration(params.SpeedIntervalSeconds) * time.Second)
+		claimed, err := s.Configs.ClaimSpeed(cfg, now, next)
+		if err != nil || !claimed {
+			lock.Unlock()
+			<-slots
+			if err != nil && s.Log != nil {
+				s.Log.Warn("推进测速排期失败", "target_id", cfg.TargetID, "err", err)
+			}
+			continue
+		}
+		s.jobWG.Add(1)
+		go func() {
+			defer s.jobWG.Done()
+			defer func() { <-slots }()
+			defer lock.Unlock()
+			if _, err := s.runProbeNow(jobCtx, cfg.TargetID, "", storage.ProbeKindSpeed, false); err != nil && s.Log != nil {
+				s.Log.Warn("定时测速失败", "target_id", cfg.TargetID, "err", err)
 			}
 		}()
 	}

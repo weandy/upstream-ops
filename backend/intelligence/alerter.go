@@ -134,7 +134,7 @@ func (a *Alerter) handleLivenessAlert(
 		a.mu.Unlock()
 		// 进程重启后内存 downSet 为空，通过检查本次成功前紧邻的 threshold 条历史样本推导是否刚从掉线恢复。
 		if !wasDown && a.liveness != nil {
-			recent, err := a.liveness.ListRecentByTarget(target.ID, threshold+1)
+			recent, err := a.liveness.ListRecentLiveness(target.ID, threshold+1)
 			if err == nil && len(recent) >= threshold+1 && recent[0].Success {
 				prevAllFailed := true
 				for _, s := range recent[1 : threshold+1] {
@@ -165,7 +165,7 @@ func (a *Alerter) handleLivenessAlert(
 		return
 	}
 
-	recent, err := a.liveness.ListRecentByTarget(target.ID, threshold)
+	recent, err := a.liveness.ListRecentLiveness(target.ID, threshold)
 	if err != nil || len(recent) < threshold {
 		return
 	}

@@ -10,10 +10,12 @@ import (
 )
 
 const (
-	// DefaultLivenessPrompt 轻量级主动测活提示词：控制输出在 ~20 个词，兼顾低成本与稳定测量 TPS。
+	// DefaultLivenessPrompt 轻量级主动测活提示词：控制输出在 ~20 个词，用于可用率与延迟采样。
 	DefaultLivenessPrompt = "Write one short sentence of 16 to 24 words describing a calm sunrise over the ocean. Output plain text only."
 	// DefaultLivenessIntervalSec 主动测活默认周期：1 分钟（60 秒），与近 60 分钟逐分钟热力条 1:1 对齐。
 	DefaultLivenessIntervalSec = 60
+	DefaultSpeedIntervalSec    = 600
+	DefaultSpeedPrompt         = "Write one continuous paragraph of 105 to 120 English words describing a calm sunrise over the ocean. Use simple declarative sentences in the present tense. Return only the paragraph in plain text, without a title, markdown, or lists."
 	// DefaultLivenessTimeoutSec 主动测活默认超时：30 秒。
 	DefaultLivenessTimeoutSec = 30
 )
@@ -42,9 +44,11 @@ func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclie
 	}
 	retryAfter := 0
 	sample := &storage.ProbeLivenessSample{
-		TargetID:   targetID,
-		ModelName:  req.Model,
-		ObservedAt: now,
+		TargetID:       targetID,
+		ProbeKind:      storage.ProbeKindLiveness,
+		MetricsVersion: 2,
+		ModelName:      req.Model,
+		ObservedAt:     now,
 	}
 	if resp != nil {
 		sample.HTTPStatus = resp.HTTPStatus
@@ -55,6 +59,15 @@ func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclie
 		sample.GenerationMS = resp.GenerationMS
 		sample.OutputTokens = resp.OutputTokens
 		sample.TPS = resp.TPS
+		sample.VisibleSpanUS = resp.VisibleSpanUS
+		sample.VisibleChunkCount = resp.VisibleChunkCount
+		sample.ReasoningTokens = resp.ReasoningTokens
+		sample.VisibleTokens = resp.VisibleTokens
+		sample.Sub5msBurstRatio = resp.Sub5msBurstRatio
+		sample.ITLP50MS = resp.ITLP50MS
+		sample.MaxGapUS = resp.MaxGapUS
+		sample.StreamVerdict = resp.StreamVerdict
+		sample.TPSQuality = resp.TPSQuality
 		sample.TPSInvalidReason = resp.TPSInvalidReason
 		retryAfter = resp.RetryAfterSec
 	}

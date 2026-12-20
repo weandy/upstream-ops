@@ -138,8 +138,9 @@ func (r *Registry) ListMeta() []DetectorMeta {
 
 // livenessParams 主动测活可选自定义参数。
 type livenessParams struct {
-	Prompt    string `json:"prompt,omitempty"`
-	MaxTokens int    `json:"max_tokens,omitempty"`
+	SpeedIntervalSeconds int    `json:"speed_interval_seconds"`
+	Prompt               string `json:"prompt,omitempty"`
+	MaxTokens            int    `json:"max_tokens,omitempty"`
 }
 
 // LivenessDetector 将主动测活包装为标准可插拔 Detector。
@@ -154,7 +155,7 @@ func (LivenessDetector) Meta() DetectorMeta {
 		Key:                DetectorKeyLiveness,
 		Name:               "主动测活与性能",
 		Category:           DetectorCategoryLiveness,
-		Description:        "定期发起轻量流式请求，采集首字延迟（TTFT）、平均延迟、TPS、24 小时成功率与近 60 分钟可用率趋势。",
+		Description:        "轻量测活统计可用率、首字与总延迟，另用独立长输出请求测量正文生成速率。",
 		DefaultIntervalSec: DefaultLivenessIntervalSec,
 		DefaultTimeoutSec:  DefaultLivenessTimeoutSec,
 		TimeoutRange:       detectorTimeoutRange("从请求发起到读取响应。"),
@@ -168,6 +169,13 @@ func (LivenessDetector) Meta() DetectorMeta {
 				Type:        "textarea",
 				Description: "留空使用内置轻量英文短句提示词（约 20 词）。",
 			},
+			{
+				Key:         "speed_interval_seconds",
+				Label:       "标准测速间隔（秒）",
+				Type:        "number",
+				Default:     DefaultSpeedIntervalSec,
+				Description: "留空每 600 秒单独请求一次 105–120 词英文段落，设为 0 关闭自动测速。",
+			},
 			detectorBudgetField("最大输出 Token", defaultLivenessMaxTokens, "限制单次测活输出。"),
 		},
 	}
@@ -179,9 +187,12 @@ func (LivenessDetector) ValidateParams(rawJSON string) error {
 }
 
 func parseLivenessParams(rawJSON string) (livenessParams, error) {
-	var p livenessParams
+	p := livenessParams{SpeedIntervalSeconds: DefaultSpeedIntervalSec}
 	if err := decodeDetectorParams(DetectorKeyLiveness, rawJSON, &p); err != nil {
 		return p, err
+	}
+	if p.SpeedIntervalSeconds < 0 || int64(p.SpeedIntervalSeconds) > maxDurationSeconds {
+		return p, fmt.Errorf("speed_interval_seconds 须为可表示的非负整数秒")
 	}
 	return p, validateDetectorBudget(DetectorKeyLiveness, p.MaxTokens)
 }

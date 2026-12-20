@@ -278,6 +278,26 @@ func (r *ProbeDetectorConfigs) ListDue(now time.Time) ([]ProbeDetectorConfig, er
 	return list, nil
 }
 
+// ListDueSpeed 也选择尚未排期的旧配置，避免迁移时改写已有记录。
+func (r *ProbeDetectorConfigs) ListDueSpeed(now time.Time) ([]ProbeDetectorConfig, error) {
+	var list []ProbeDetectorConfig
+	err := r.db.Model(&ProbeDetectorConfig{}).
+		Joins("JOIN probe_targets ON probe_targets.id = probe_detector_configs.target_id").
+		Where("probe_targets.enabled = ? AND probe_detector_configs.enabled = ? AND detector_key = ?", true, true, ProbeKindLiveness).
+		Where("backoff_until IS NULL OR backoff_until <= ?", now).
+		Where("next_speed_at IS NULL OR next_speed_at <= ?", now).
+		Order("next_speed_at ASC, probe_detector_configs.id ASC").Find(&list).Error
+	return list, err
+}
+
+func (r *ProbeDetectorConfigs) ClaimSpeed(cfg ProbeDetectorConfig, now, next time.Time) (bool, error) {
+	result := r.db.Model(&ProbeDetectorConfig{}).
+		Where("id = ? AND enabled = ? AND params_json = ?", cfg.ID, true, cfg.ParamsJSON).
+		Where("next_speed_at IS NULL OR next_speed_at <= ?", now).
+		UpdateColumns(map[string]any{"next_speed_at": next})
+	return result.RowsAffected > 0, result.Error
+}
+
 // AdvanceDueSchedule claims a config that is still enabled and due at the scan time.
 func (r *ProbeDetectorConfigs) AdvanceDueSchedule(id uint, now, next time.Time) (bool, error) {
 	result := r.db.Model(&ProbeDetectorConfig{}).
@@ -385,12 +405,23 @@ func (r *ProbeLivenessSamples) ListByTargetsSince(targetIDs []uint, since time.T
 }
 
 func (r *ProbeLivenessSamples) ListRecentByTarget(targetID uint, limit int) ([]ProbeLivenessSample, error) {
+	return r.listRecent(targetID, limit, false)
+}
+
+func (r *ProbeLivenessSamples) ListRecentLiveness(targetID uint, limit int) ([]ProbeLivenessSample, error) {
+	return r.listRecent(targetID, limit, true)
+}
+
+func (r *ProbeLivenessSamples) listRecent(targetID uint, limit int, livenessOnly bool) ([]ProbeLivenessSample, error) {
 	if limit <= 0 {
 		limit = 20
 	}
 	var list []ProbeLivenessSample
-	if err := r.db.Where("target_id = ?", targetID).
-		Order("observed_at DESC").Limit(limit).Find(&list).Error; err != nil {
+	query := r.db.Where("target_id = ?", targetID)
+	if livenessOnly {
+		query = query.Where("probe_kind <> ?", ProbeKindSpeed)
+	}
+	if err := query.Order("observed_at DESC").Limit(limit).Find(&list).Error; err != nil {
 		return nil, err
 	}
 	return list, nil

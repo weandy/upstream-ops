@@ -193,6 +193,19 @@ func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": models})
 	})
 
+	ig.POST("/targets/:id/speed", func(c *gin.Context) {
+		id, ok := parseRequiredUintParam(c, "id")
+		if !ok {
+			return
+		}
+		sample, err := d.Intelligence.RunSpeedNow(c.Request.Context(), id, "")
+		if err != nil {
+			failLookupOrBadRequest(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": sample})
+	})
+
 	ig.POST("/targets/:id/liveness", func(c *gin.Context) {
 		id, ok := parseRequiredUintParam(c, "id")
 		if !ok {

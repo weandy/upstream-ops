@@ -260,10 +260,14 @@ func (s *Service) Estimate(targetID uint, key string, opts RunOptions) (*CostEst
 	if key == "" {
 		key = DetectorKeyLiveness
 	}
-	if _, ok := s.Registry.Get(key); !ok {
+	configKey := key
+	if key == storage.ProbeKindSpeed {
+		configKey = DetectorKeyLiveness
+	}
+	if _, ok := s.Registry.Get(configKey); !ok {
 		return nil, errors.New("未知监测插件")
 	}
-	cfg, err := s.Configs.Find(targetID, key)
+	cfg, err := s.Configs.Find(targetID, configKey)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, err
 	}
@@ -320,6 +324,11 @@ func (s *Service) previewRequests(req llmclient.Request, key, params string, man
 	}
 	req.ExplicitMaxTokens = budget > 0
 	switch key {
+	case storage.ProbeKindSpeed:
+		req.Prompt = DefaultSpeedPrompt
+		req.ReasoningEffort = ""
+		req.ExplicitMaxTokens = false
+		req.MaxTokens = defaultLivenessMaxTokens
 	case DetectorKeyLiveness:
 		p, err := parseLivenessParams(params)
 		if err != nil {

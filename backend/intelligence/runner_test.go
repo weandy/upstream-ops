@@ -1092,3 +1092,86 @@ func TestSharedDetectorKeyPreservesLegacyBudgetPrecision(t *testing.T) {
 		t.Fatal("cache key shared between different effective budgets")
 	}
 }
+
+func TestIndependentSpeedSchedule(t *testing.T) {
+	db := openIntelTestDB(t)
+	cipher, _ := crypto.NewCipher("bg-runner-secret-32-bytes!!!!!!!!")
+	stub := &stubLLMClient{resp: &llmclient.Response{
+		Content: "paragraph", Complete: true, VisibleTokens: 140, ReasoningTokens: 20, OutputTokens: 160,
+		VisibleSpanUS: 345000, TPS: 400, TPSQuality: "high", StreamVerdict: "genuine_sse",
+	}}
+	svc := NewService(db, cipher, nil, stub, nil)
+	ctx := context.Background()
+	slots := newRunnerSlots(3)
+	start := time.Now().UTC()
+	var ids []uint
+	for _, name := range []string{"first", "second", "off"} {
+		target, err := svc.CreateTarget(TargetInput{Name: name, SourceKind: storage.ProbeSourceDirect, BaseURL: "https://speed.example.com", APIKey: "sk-test", Protocol: storage.ProbeProtocolOpenAIChat, Enabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, target.ID)
+		params := `{"prompt":"custom","max_tokens":32}`
+		if name == "off" {
+			params = `{"speed_interval_seconds":0}`
+		}
+		cfgs, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{{DetectorKey: DetectorKeyLiveness, Enabled: true, ModelName: "test", ParamsJSON: params, IntervalSeconds: 3600}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := cfgs[0]
+		if name != "off" && (cfg.NextSpeedAt == nil || cfg.NextSpeedAt.Before(start.Add(600*time.Second))) {
+			t.Fatalf("initial schedule %+v", cfg)
+		}
+	}
+	now := start.Add(11 * time.Minute)
+	for i := 0; i < 2; i++ {
+		svc.dispatchSpeedJobs(ctx, ctx, slots.speed, now)
+		svc.jobWG.Wait()
+	}
+	if len(stub.reqs) != 2 {
+		t.Fatalf("want two independent requests, got %d", len(stub.reqs))
+	}
+	for _, req := range stub.reqs {
+		if req.Prompt != DefaultSpeedPrompt || req.MaxTokens != defaultLivenessMaxTokens {
+			t.Fatal("unexpected speed request")
+		}
+	}
+	for _, id := range ids[:2] {
+		cfg, err := svc.Configs.Find(id, DetectorKeyLiveness)
+		if err != nil || cfg.LastRunAt != nil || cfg.NextSpeedAt == nil || !cfg.NextSpeedAt.Equal(now.Add(600*time.Second)) {
+			t.Fatalf("schedule %+v %v", cfg, err)
+		}
+		rows, err := svc.Liveness.ListRecentByTarget(id, 3)
+		if err != nil || len(rows) != 1 || rows[0].ProbeKind != "speed" || rows[0].MetricsVersion != 2 || rows[0].VisibleSpanUS != 345000 || rows[0].ReasoningTokens != 20 || rows[0].TPSQuality != "high" {
+			t.Fatalf("samples %+v %v", rows, err)
+		}
+		alerts, err := svc.Liveness.ListRecentLiveness(id, 1)
+		if err != nil || len(alerts) != 0 {
+			t.Fatalf("alert history %+v %v", alerts, err)
+		}
+	}
+	sample, err := svc.RunSpeedNow(ctx, ids[2], "")
+	if err != nil || sample.ProbeKind != "speed" || len(stub.reqs) != 3 {
+		t.Fatalf("manual %+v %v", sample, err)
+	}
+	cfgs, err := svc.SaveTargetDetectors(ids[2], []DetectorConfigInput{{
+		DetectorKey: DetectorKeyLiveness, Enabled: true, ModelName: "test", IntervalSeconds: 3600,
+		ParamsJSON: `{"speed_interval_seconds":90}`,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := cfgs[0].NextSpeedAt
+	if next == nil || next.Before(start.Add(90*time.Second)) || next.After(time.Now().Add(90*time.Second)) {
+		t.Fatalf("custom interval: %v", next)
+	}
+	svc.dispatchSpeedJobs(ctx, ctx, slots.speed, *next)
+	svc.jobWG.Wait()
+	if len(stub.reqs) != 4 {
+		t.Fatalf("want a speed job after 90 seconds, got %d calls", len(stub.reqs))
+	}
+	if _, err := parseLivenessParams(`{"speed_interval_seconds":-1}`); err == nil {
+		t.Fatal("accepted negative speed interval")
+	}
+}

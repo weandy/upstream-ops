@@ -280,3 +280,38 @@ func TestAggregateUsesVisibleRateAndSkipsBurst(t *testing.T) {
 		t.Fatal(perf)
 	}
 }
+
+func TestSpeedSummaryAndTrendIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 2, 10, 9, 0, 0, time.UTC)
+	live := now.Add(-time.Minute)
+	samples := []storage.ProbeLivenessSample{
+		{ObservedAt: live, Success: true, GenerationMS: 9, TPS: 2888.89},
+		{ObservedAt: live, Success: true, MetricsVersion: 2, VisibleSpanUS: 48000, GenerationMS: 48, TPS: 458.33, FirstTokenMS: 120, LatencyMS: 170},
+		{ObservedAt: now, Success: true, MetricsVersion: 2, ProbeKind: "speed", StreamVerdict: "suspect_buffered", TPS: 2888.89},
+		{ObservedAt: now, Success: true, MetricsVersion: 2, ProbeKind: "speed", VisibleSpanUS: 345000, TPS: 400, FirstTokenMS: 800, LatencyMS: 1200},
+		{ObservedAt: now, Success: true, MetricsVersion: 2, ProbeKind: "speed", VisibleSpanUS: 690000, TPS: 200},
+		{ObservedAt: now, MetricsVersion: 2, ProbeKind: "speed"},
+	}
+	for _, n := range []int{2, 3} {
+		perf, _ := AggregateLiveness(samples[:n], now, time.Minute)
+		if perf.TPS != 458.33 || perf.TPSSource != "liveness" || perf.TPSTotalSamples != 1 || perf.SuspectBufferedCount != n-2 {
+			t.Fatalf("fallback %+v", perf)
+		}
+	}
+	perf, strip := AggregateLiveness(samples, now, time.Minute)
+	if perf.TPS != 300 || perf.TPSP50 != 300 || perf.TPSWeighted != 266.67 || perf.TPSSource != "speed" || perf.TPSTotalSamples != 4 || perf.TPSValidSamples != 2 || perf.SuspectBufferedCount != 1 {
+		t.Fatalf("summary %+v", perf)
+	}
+	if perf.SampleCount != 2 || perf.SuccessCount != 2 || perf.AvgFirstTokenMS != 120 || perf.AvgLatencyMS != 170 || len(strip) != 60 || strip[59].SampleCount != 2 || !strip[59].Timestamp.Equal(live) {
+		t.Fatalf("liveness %+v last %+v", perf, strip[59])
+	}
+	_, _, trend := AggregatePerformanceTrend(samples, "6h", now)
+	last := trend[len(trend)-1]
+	if last.TPSStats != perf.TPSStats || last.SampleCount != 2 || last.P95FirstTokenMS != 120 {
+		t.Fatalf("trend %+v", last)
+	}
+	_, _, trend = AggregatePerformanceTrend(samples[2:], "6h", now)
+	if last := trend[len(trend)-1]; last.SampleCount != 0 || last.TPS != 300 {
+		t.Fatalf("speed-only %+v", last)
+	}
+}

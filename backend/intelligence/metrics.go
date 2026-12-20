@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bejix/upstream-ops/backend/intelligence/llmclient"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -53,14 +52,13 @@ func alignBucket(ts time.Time, bucket time.Duration) time.Time {
 
 // PerformanceSummary 24 小时主动测活性能汇总。
 type PerformanceSummary struct {
-	Window           string  `json:"window"`
-	SampleCount      int     `json:"sample_count"`
-	SuccessCount     int     `json:"success_count"`
-	SuccessRate      float64 `json:"success_rate"`
-	AvgFirstTokenMS  int64   `json:"avg_first_token_ms"`
-	AvgLatencyMS     int64   `json:"avg_latency_ms"`
-	TPS              float64 `json:"tps"`
-	TPSInvalidReason string  `json:"tps_invalid_reason,omitempty"`
+	Window          string  `json:"window"`
+	SampleCount     int     `json:"sample_count"`
+	SuccessCount    int     `json:"success_count"`
+	SuccessRate     float64 `json:"success_rate"`
+	AvgFirstTokenMS int64   `json:"avg_first_token_ms"`
+	AvgLatencyMS    int64   `json:"avg_latency_ms"`
+	TPSStats
 }
 
 // AvailabilityBucket 单分钟可用率趋势桶。
@@ -72,43 +70,101 @@ type AvailabilityBucket struct {
 	Tone         string    `json:"tone"` // ok | warn | down | none
 }
 
+// TPSStats 的覆盖率按选用的测速来源计算，攒包次数包含两种探测。
+type TPSStats struct {
+	TPS                  float64 `json:"tps"`
+	TPSP50               float64 `json:"tps_p50"`
+	TPSWeighted          float64 `json:"tps_weighted"`
+	TPSSource            string  `json:"tps_source,omitempty"`
+	TPSValidSamples      int     `json:"tps_valid_samples"`
+	TPSTotalSamples      int     `json:"tps_total_samples"`
+	SuspectBufferedCount int     `json:"suspect_buffered_count"`
+	TPSInvalidReason     string  `json:"tps_invalid_reason,omitempty"`
+}
+
+type throughputGroup struct {
+	total                   int
+	rates                   []float64
+	weightedSum, durationUS float64
+	lastInvalid             time.Time
+	reason                  string
+}
+
 type livenessThroughput struct {
-	tokens, milliseconds float64
-	lastInvalid          time.Time
-	reason               string
+	speed, live, legacy throughputGroup
+	suspect             int
 }
 
 func (t *livenessThroughput) add(s storage.ProbeLivenessSample) {
+	group := &t.live
+	if s.MetricsVersion < 2 {
+		group = &t.legacy
+	} else if s.ProbeKind == storage.ProbeKindSpeed {
+		group = &t.speed
+	}
+	group.total++
 	reason := s.TPSInvalidReason
-	if reason == "" && s.GenerationMS > 0 && s.GenerationMS < llmclient.MinGenerationSpan.Milliseconds() {
+	if s.StreamVerdict == "suspect_buffered" || reason == "suspect_buffered" {
+		t.suspect++
+		reason = "suspect_buffered"
+	} else if s.StreamVerdict == "buffered" {
+		reason = "buffered"
+	}
+	if s.LegacyShortSpan() && reason == "" {
 		reason = "span_too_short"
 	}
 	if reason != "" {
-		if !s.ObservedAt.Before(t.lastInvalid) {
-			t.reason, t.lastInvalid = reason, s.ObservedAt
+		if !s.ObservedAt.Before(group.lastInvalid) {
+			group.reason, group.lastInvalid = reason, s.ObservedAt
 		}
 		return
 	}
-	if s.TPS <= 0 || math.IsInf(s.TPS, 0) || math.IsNaN(s.TPS) {
+	if !s.Success || s.TPSQuality == "low" || s.TPS <= 0 || math.IsInf(s.TPS, 0) || math.IsNaN(s.TPS) {
 		return
 	}
-	if s.GenerationMS > 0 {
-		// 样本 TPS 已扣除首批正文和推理，按可见生成时长加权。
-		t.tokens += s.TPS * float64(s.GenerationMS) / 1000
-		t.milliseconds += float64(s.GenerationMS)
-	} else if s.OutputTokens > 0 && s.FirstTokenMS > 0 && s.LatencyMS > s.FirstTokenMS {
-		// Legacy rows use the original token count and their saved TPS as an estimate.
-		// A legacy JSON response recorded the same first-token and total latency.
-		t.tokens += float64(s.OutputTokens)
-		t.milliseconds += float64(s.OutputTokens) * 1000 / s.TPS
+	duration := float64(s.VisibleSpanUS)
+	if duration <= 0 {
+		duration = float64(s.GenerationMS) * 1000
 	}
+	if s.MetricsVersion < 2 && duration <= 0 && s.OutputTokens > 0 && s.FirstTokenMS > 0 && s.LatencyMS > s.FirstTokenMS {
+		duration = float64(s.OutputTokens) * 1e6 / s.TPS
+		if duration < 120000 {
+			return
+		}
+	}
+	if duration <= 0 {
+		return
+	}
+	group.rates = append(group.rates, s.TPS)
+	group.weightedSum += s.TPS * duration
+	group.durationUS += duration
 }
 
-func (t livenessThroughput) rate() float64 {
-	if t.milliseconds <= 0 {
-		return 0
+func (t *livenessThroughput) stats() TPSStats {
+	group, source := &t.live, storage.ProbeKindLiveness
+	switch {
+	case len(t.speed.rates) > 0 || (t.speed.total > 0 && len(t.live.rates) == 0):
+		group, source = &t.speed, storage.ProbeKindSpeed
+	case t.live.total == 0 && t.legacy.total > 0:
+		group, source = &t.legacy, "legacy"
+	case t.live.total == 0:
+		return TPSStats{}
 	}
-	return round2(t.tokens * 1000 / t.milliseconds)
+	n := len(group.rates)
+	stats := TPSStats{TPSSource: source, TPSValidSamples: n, TPSTotalSamples: group.total, SuspectBufferedCount: t.suspect}
+	if n == 0 {
+		stats.TPSInvalidReason = group.reason
+		return stats
+	}
+	sort.Float64s(group.rates)
+	stats.TPSP50 = round2((group.rates[(n-1)/2] + group.rates[n/2]) / 2)
+	stats.TPSWeighted = round2(group.weightedSum / group.durationUS)
+	stats.TPS = stats.TPSP50
+	// 仅有历史样本时保留旧接口的加权值。
+	if source == "legacy" {
+		stats.TPS = stats.TPSWeighted
+	}
+	return stats
 }
 
 // AggregateLiveness 根据样本计算 24h 性能汇总，并按测活间隔把最近 60 格铺成可用率条。
@@ -126,6 +182,9 @@ func AggregateLiveness(samples []storage.ProbeLivenessSample, now time.Time, int
 	hasRecentSample := false
 	recentCutoff := currentStart.Add(-time.Duration(TrendBucketCount) * bucket)
 	for _, s := range samples {
+		if s.ProbeKind == storage.ProbeKindSpeed || s.ObservedAt.After(nowUTC) {
+			continue
+		}
 		ts := s.ObservedAt.UTC()
 		if !ts.Before(currentStart) && ts.Before(currentStart.Add(bucket)) {
 			hasCurrentSample = true
@@ -161,7 +220,16 @@ func AggregateLiveness(samples []storage.ProbeLivenessSample, now time.Time, int
 
 	for _, s := range samples {
 		ts := s.ObservedAt.UTC()
-		if !ts.Before(cutoff24h) && !ts.After(nowUTC.Add(bucket)) {
+		if ts.After(nowUTC) {
+			continue
+		}
+		if !ts.Before(cutoff24h) {
+			throughput.add(s)
+		}
+		if s.ProbeKind == storage.ProbeKindSpeed {
+			continue
+		}
+		if !ts.Before(cutoff24h) {
 			total24h++
 			if s.Success {
 				success24h++
@@ -173,10 +241,12 @@ func AggregateLiveness(samples []storage.ProbeLivenessSample, now time.Time, int
 					latencySum += s.LatencyMS
 					latencyCount++
 				}
-				throughput.add(s)
 			}
 		}
 
+		if ts.Before(start) {
+			continue
+		}
 		idx := int(ts.Sub(start) / bucket)
 		if idx >= 0 && idx < TrendBucketCount {
 			buckets[idx].SampleCount++
@@ -200,10 +270,7 @@ func AggregateLiveness(samples []storage.ProbeLivenessSample, now time.Time, int
 	if latencyCount > 0 {
 		perf.AvgLatencyMS = latencySum / latencyCount
 	}
-	perf.TPS = throughput.rate()
-	if perf.TPS == 0 {
-		perf.TPSInvalidReason = throughput.reason
-	}
+	perf.TPSStats = throughput.stats()
 
 	for i := range buckets {
 		if buckets[i].SampleCount == 0 {
@@ -231,15 +298,14 @@ func round2(v float64) float64 {
 
 // PerformanceTrendPoint 分桶性能趋势单点（用于 6h / 24h / 7d 折线图与多目标对比）。
 type PerformanceTrendPoint struct {
-	Timestamp        time.Time `json:"timestamp"`
-	SampleCount      int       `json:"sample_count"`
-	SuccessCount     int       `json:"success_count"`
-	SuccessRate      float64   `json:"success_rate"`
-	AvgFirstTokenMS  int64     `json:"avg_first_token_ms"`
-	P95FirstTokenMS  int64     `json:"p95_first_token_ms"`
-	AvgLatencyMS     int64     `json:"avg_latency_ms"`
-	TPS              float64   `json:"tps"`
-	TPSInvalidReason string    `json:"tps_invalid_reason,omitempty"`
+	Timestamp       time.Time `json:"timestamp"`
+	SampleCount     int       `json:"sample_count"`
+	SuccessCount    int       `json:"success_count"`
+	SuccessRate     float64   `json:"success_rate"`
+	AvgFirstTokenMS int64     `json:"avg_first_token_ms"`
+	P95FirstTokenMS int64     `json:"p95_first_token_ms"`
+	AvgLatencyMS    int64     `json:"avg_latency_ms"`
+	TPSStats
 }
 
 // PerformanceTrendSeries 单目标分桶性能趋势响应。
@@ -287,6 +353,13 @@ func AggregatePerformanceTrend(samples []storage.ProbeLivenessSample, windowRaw 
 			continue
 		}
 		b := &buckets[idx]
+		if s.ObservedAt.After(nowUTC) {
+			continue
+		}
+		b.throughput.add(s)
+		if s.ProbeKind == storage.ProbeKindSpeed {
+			continue
+		}
 		b.samples++
 		if !s.Success {
 			continue
@@ -300,7 +373,6 @@ func AggregatePerformanceTrend(samples []storage.ProbeLivenessSample, windowRaw 
 			b.latencySum += s.LatencyMS
 			b.latencyCount++
 		}
-		b.throughput.add(s)
 	}
 
 	points := make([]PerformanceTrendPoint, count)
@@ -321,10 +393,7 @@ func AggregatePerformanceTrend(samples []storage.ProbeLivenessSample, windowRaw 
 		if b.latencyCount > 0 {
 			pt.AvgLatencyMS = b.latencySum / b.latencyCount
 		}
-		pt.TPS = b.throughput.rate()
-		if pt.TPS == 0 {
-			pt.TPSInvalidReason = b.throughput.reason
-		}
+		pt.TPSStats = b.throughput.stats()
 		points[i] = pt
 	}
 	return window, int(bucketDur / time.Minute), points

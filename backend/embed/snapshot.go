@@ -755,6 +755,9 @@ func buildTargetRowFromBatch(
 		trendStart, trendEnd := trend[0].Timestamp, trend[len(trend)-1].Timestamp.Add(bucket)
 		for i := range samples {
 			sample := &samples[i]
+			if sample.ProbeKind == storage.ProbeKindSpeed {
+				continue
+			}
 			if sample.ObservedAt.Before(cutoff) {
 				if !sample.ObservedAt.Before(trendStart) && sample.ObservedAt.Before(trendEnd) {
 					updateTime(sample.ObservedAt)
@@ -771,6 +774,9 @@ func buildTargetRowFromBatch(
 				Success: latest.Success, HTTPStatus: latest.HTTPStatus,
 				FirstTokenMS: latest.FirstTokenMS, LatencyMS: latest.LatencyMS,
 				OutputTokens: latest.OutputTokens, TPS: latest.TPS, ObservedAt: latest.ObservedAt.UTC(),
+			}
+			if latest.LegacyShortSpan() {
+				row.LatestLiveness.TPS = 0
 			}
 			if !latest.Success {
 				row.LatestLiveness.ErrorClass = publicLivenessErrorClass(latest.ErrorClass)

@@ -617,6 +617,19 @@ func (s *Service) fetchModels(ctx context.Context, target *storage.ProbeTarget) 
 
 // RunLivenessNow 立即对指定目标执行一次主动测活并将结果落库。
 func (s *Service) RunLivenessNow(ctx context.Context, targetID uint, modelOverride string) (*storage.ProbeLivenessSample, error) {
+	return s.runProbeNow(ctx, targetID, modelOverride, storage.ProbeKindLiveness, true)
+}
+
+func (s *Service) RunSpeedNow(ctx context.Context, targetID uint, modelOverride string) (*storage.ProbeLivenessSample, error) {
+	lock := s.targetDetectorMutex(targetID, storage.ProbeKindSpeed)
+	if !lock.TryLock() {
+		return nil, errors.New("该目标正在测速")
+	}
+	defer lock.Unlock()
+	return s.runProbeNow(ctx, targetID, modelOverride, storage.ProbeKindSpeed, true)
+}
+
+func (s *Service) runProbeNow(ctx context.Context, targetID uint, modelOverride, kind string, manual bool) (*storage.ProbeLivenessSample, error) {
 	target, err := s.GetTarget(targetID)
 	if err != nil {
 		return nil, err
@@ -654,12 +667,27 @@ func (s *Service) RunLivenessNow(ctx context.Context, targetID uint, modelOverri
 		return nil, errors.New("model_name is required for liveness probe")
 	}
 
-	opts := RunOptions{Manual: true, ModelOverride: model}
-	if err := s.preflight(target.ID, []string{DetectorKeyLiveness}, opts); err != nil {
+	prompt := DefaultLivenessPrompt
+	if kind == storage.ProbeKindSpeed {
+		if !manual {
+			if !target.Enabled || cfg == nil || !cfg.Enabled {
+				return nil, nil
+			}
+			params, err := parseLivenessParams(cfg.ParamsJSON)
+			if err != nil || params.SpeedIntervalSeconds == 0 {
+				return nil, err
+			}
+		}
+		prompt = DefaultSpeedPrompt
+		maxTokens = defaultLivenessMaxTokens
+	}
+	opts := RunOptions{Manual: manual, ModelOverride: model}
+	if err := s.preflight(target.ID, []string{kind}, opts); err != nil {
 		return nil, err
 	}
-	ctx, _ = s.meterContext(ctx, target, DetectorKeyLiveness, opts)
+	ctx, _ = s.meterContext(ctx, target, kind, opts)
 	sample, _, err := runLivenessProbeDetailed(ctx, s.Client, llmclient.Request{
+		Prompt:       prompt,
 		BaseURL:      ep.BaseURL,
 		APIKey:       ep.APIKey,
 		Protocol:     ep.Protocol,
@@ -675,6 +703,7 @@ func (s *Service) RunLivenessNow(ctx context.Context, targetID uint, modelOverri
 	if err != nil {
 		return nil, err
 	}
+	sample.ProbeKind = kind
 	if err := s.Liveness.Append(sample); err != nil {
 		return sample, err
 	}
@@ -985,6 +1014,12 @@ func (s *Service) assembleTargetOverview(
 		}
 	}
 
+	for i := range recent {
+		if recent[i].LegacyShortSpan() && recent[i].TPSInvalidReason == "" {
+			recent[i].TPS = 0
+			recent[i].TPSInvalidReason = "span_too_short"
+		}
+	}
 	latestRuns := make(map[string]storage.ProbeIntelligenceRun, len(latestByDet))
 	for detKey, runs := range latestByDet {
 		if len(runs) > 0 {

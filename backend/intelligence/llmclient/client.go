@@ -119,7 +119,15 @@ type Response struct {
 	LatencyMS              int64     `json:"latency_ms"`
 	FirstVisibleAt         time.Time `json:"-"`
 	LastVisibleAt          time.Time `json:"-"`
-	VisibleChunkCount      int       `json:"-"`
+	VisibleChunkCount      int       `json:"visible_chunk_count"`
+	VisibleBytes           int       `json:"visible_bytes"`
+	VisibleTokens          int       `json:"visible_tokens"`
+	VisibleSpanUS          int64     `json:"visible_span_us"`
+	Sub5msBurstRatio       float64   `json:"sub5ms_burst_ratio"`
+	MaxGapUS               int64     `json:"max_gap_us"`
+	ITLP50MS               float64   `json:"itl_p50_ms"`
+	StreamVerdict          string    `json:"stream_verdict,omitempty"`
+	TPSQuality             string    `json:"tps_quality,omitempty"`
 	FirstVisibleBytes      int       `json:"-"`
 	MaxVisibleChunkBytes   int       `json:"-"`
 	TPSInvalidReason       string    `json:"tps_invalid_reason,omitempty"`

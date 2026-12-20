@@ -845,7 +845,7 @@ func TestVisibleStreamThroughput(t *testing.T) {
 		}
 
 		finalizeResponseMetrics(res)
-		if res.GenerationMS < 120 || res.TPS != 12000/float64(res.GenerationMS) || res.TPSInvalidReason != "" {
+		if res.GenerationMS < 120 || res.TPS != 12e6/float64(res.VisibleSpanUS) || res.VisibleBytes != 20 || res.MaxGapUS < 70000 || res.ITLP50MS < 70 || res.Sub5msBurstRatio != 0 || res.TPSInvalidReason != "" {
 			t.Fatalf("visible TPS %+v", res)
 		}
 	}
@@ -857,11 +857,11 @@ func TestRejectUnreliableThroughput(t *testing.T) {
 		spanMS, chunks, output, reasoning int
 		buffered                          bool
 	}{
-		{"span_too_short", 9, 3, 27, 0, false},
+		{"suspect_buffered", 9, 3, 27, 0, false},
 		{"span_too_short", 119, 3, 27, 0, false},
 		{"buffered", 150, 3, 27, 0, true},
 		{"buffered", 0, 1, 27, 0, false},
-		{"too_few_chunks", 200, 2, 27, 0, false},
+		{"too_few_chunks", 50, 2, 27, 0, false},
 		{"too_few_tokens", 200, 3, 87, 80, false},
 		{"estimated_usage", 200, 3, 0, 0, false},
 		{"hidden_reasoning_unsplit", 200, 3, 27, 27, false},
@@ -873,5 +873,47 @@ func TestRejectUnreliableThroughput(t *testing.T) {
 		if res.TPS != 0 || res.TPSInvalidReason != tc.reason {
 			t.Errorf("want %s got %+v", tc.reason, res)
 		}
+	}
+}
+
+func TestVisibleCadence(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		tokens, chunks, first, largest int
+		spanUS, ttft                   int64
+		wantRate                       float64
+		quality, reason                string
+	}{
+		{"fast", 25, 8, 3, 4, 48000, 200, 22e6 / 48000, "normal", ""},
+		{"fractional ms", 25, 8, 3, 4, 48512, 200, 22e6 / 48512, "normal", ""},
+		{"short flush", 27, 3, 1, 13, 9000, 100, 0, "low", "suspect_buffered"},
+		{"two reads", 25, 2, 1, 24, 50000, 100, 0, "low", "too_few_chunks"},
+		{"delayed burst", 25, 8, 3, 4, 40000, 1200, 0, "low", "suspect_buffered"},
+		{"dominant read", 25, 6, 1, 20, 60000, 200, 0, "low", "suspect_buffered"},
+		{"benchmark", 140, 70, 2, 2, 345000, 1200, 400, "high", ""},
+		{"insufficient after first", 10, 6, 3, 3, 200000, 100, 0, "low", "too_few_tokens"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			res := &Response{
+				Complete: true, OutputTokens: tc.tokens + 5, ReasoningTokens: 5,
+				Content: strings.Repeat("x", tc.tokens), FirstTokenMS: tc.ttft,
+				FirstVisibleAt: start, LastVisibleAt: start.Add(time.Duration(tc.spanUS) * time.Microsecond),
+				VisibleChunkCount: tc.chunks, FirstVisibleBytes: tc.first, MaxVisibleChunkBytes: tc.largest,
+			}
+			if tc.name == "delayed burst" {
+				res.summarizeGaps([]int64{4000, 4000, 16000, 4000, 4000, 4000, 4000})
+				if res.Sub5msBurstRatio != 6.0/7 || res.ITLP50MS != 4 || res.MaxGapUS != 16000 {
+					t.Fatal(res)
+				}
+			}
+			finalizeResponseMetrics(res)
+			if res.VisibleSpanUS != tc.spanUS || res.VisibleTokens != tc.tokens || res.TPS != tc.wantRate || res.TPSQuality != tc.quality || res.TPSInvalidReason != tc.reason {
+				t.Fatalf("unexpected measurement: %+v", res)
+			}
+			if tc.wantRate > 0 && res.StreamVerdict != "genuine_sse" || tc.reason == "suspect_buffered" && res.StreamVerdict != tc.reason {
+				t.Fatalf("verdict: %s", res.StreamVerdict)
+			}
+		})
 	}
 }

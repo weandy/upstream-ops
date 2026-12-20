@@ -129,6 +129,15 @@ func TestIntelligenceTargetsHTTPAPI(t *testing.T) {
 		t.Fatalf("POST liveness status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
+	if _, err := intelSvc.SaveTargetDetectors(1, []intelligence.DetectorConfigInput{{DetectorKey: "liveness", Enabled: true, ModelName: "gpt-6.2-sol", ParamsJSON: `{"speed_interval_seconds":0}`}}); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/intelligence/targets/1/speed", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"probe_kind":"speed"`) || !strings.Contains(rec.Body.String(), `"metrics_version":2`) {
+		t.Fatalf("POST speed status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
 	// 4. 读取单目标总览
 	rec = httptest.NewRecorder()
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intelligence/targets/1/overview", nil))

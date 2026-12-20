@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -35,7 +36,19 @@ func (r *timedSSEReader) Read(buf []byte) (int, error) {
 	return n, err
 }
 
-const MinGenerationSpan = 120 * time.Millisecond
+// 同一底层读取批次内的事件共享时间戳，只有不同正文批次之间才计入 ITL。
+func (res *Response) summarizeGaps(gaps []int64) {
+	if len(gaps) == 0 {
+		return
+	}
+	res.VisibleSpanUS = res.LastVisibleAt.Sub(res.FirstVisibleAt).Microseconds()
+	sort.Slice(gaps, func(i, j int) bool { return gaps[i] < gaps[j] })
+	n := len(gaps)
+	res.MaxGapUS = gaps[n-1]
+	res.ITLP50MS = float64(gaps[(n-1)/2]+gaps[n/2]) / 2000
+	bursts := sort.Search(n, func(i int) bool { return gaps[i] >= 5000 })
+	res.Sub5msBurstRatio = float64(bursts) / float64(n)
+}
 
 func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) (*Response, error) {
 	reader := &timedSSEReader{Reader: r}
@@ -56,6 +69,7 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 		firstOutput                  time.Time
 		res                          Response
 		chunkBytes                   int
+		gaps                         []int64
 		deltaCount                   int
 		terminalOK                   bool
 		finishReason                 string
@@ -84,12 +98,16 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 			return
 		}
 		if lastVisibleBatch != eventBatch {
+			if res.VisibleChunkCount > 0 {
+				gaps = append(gaps, eventAt.Sub(res.LastVisibleAt).Microseconds())
+			}
 			lastVisibleBatch = eventBatch
 			res.VisibleChunkCount++
 			res.LastVisibleAt = eventAt
 			chunkBytes = 0
 		}
 		chunkBytes += len(text)
+		res.VisibleBytes += len(text)
 		if res.VisibleChunkCount == 1 {
 			res.FirstVisibleAt = eventAt
 			res.FirstVisibleBytes = chunkBytes
@@ -293,18 +311,17 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 	// A body delivered in one read has no observable text-to-end interval.
 	// Keep the established TTFT and TPS fields for the other detectors.
 	streamBuffered := buffered || (deltaCount > 0 && firstOutput.Equal(eventAt))
+	res.summarizeGaps(gaps)
 	if readErr != nil {
-		res := &Response{
-			Content:        contentBuf.String(),
-			Reasoning:      reasoningBuf.String(),
-			LatencyMS:      time.Since(started).Milliseconds(),
-			FirstTokenMS:   firstTokenMS,
-			StreamBuffered: streamBuffered,
-			ErrorClass:     classifyTransportError(readErr),
-			ErrorMessage:   truncateString(readErr.Error(), 500),
-		}
+		res.Content = contentBuf.String()
+		res.Reasoning = reasoningBuf.String()
+		res.LatencyMS = time.Since(started).Milliseconds()
+		res.FirstTokenMS = firstTokenMS
+		res.StreamBuffered = streamBuffered
+		res.ErrorClass = classifyTransportError(readErr)
+		res.ErrorMessage = truncateString(readErr.Error(), 500)
 		res.setUsage(usage, usageReported)
-		return res, readErr
+		return &res, readErr
 	}
 
 	content, inlineReasoning := stripThinkTags(contentBuf.String())
@@ -449,33 +466,61 @@ func finalizeResponseMetrics(res *Response) {
 		res.OutputTokens = max(1, size/4)
 		res.UsageEstimated = true
 	}
+	res.VisibleTokens = max(0, res.OutputTokens-res.ReasoningTokens)
+	if !res.FirstVisibleAt.IsZero() && !res.LastVisibleAt.IsZero() {
+		res.VisibleSpanUS = max(0, res.LastVisibleAt.Sub(res.FirstVisibleAt).Microseconds())
+	}
+	if res.VisibleBytes == 0 {
+		res.VisibleBytes = len(res.Content)
+	}
 	if !res.Complete {
 		return
 	}
-	span := res.LastVisibleAt.Sub(res.FirstVisibleAt)
-	visibleTokens := res.OutputTokens - res.ReasoningTokens
-	switch {
-	case res.StreamBuffered || res.VisibleChunkCount <= 1 || res.Content == "":
+	res.TPSQuality = "low"
+	if res.StreamBuffered || res.VisibleChunkCount <= 1 || res.Content == "" {
+		res.StreamVerdict = "buffered"
 		res.TPSInvalidReason = "buffered"
+		return
+	}
+	span := res.VisibleSpanUS
+	fraction := float64(res.MaxVisibleChunkBytes) / float64(res.VisibleBytes)
+	// 超短突吐、长等待后的密集到达和单批倾泻都无法代表解码节奏。
+	burst := res.FirstTokenMS >= 800 && res.VisibleChunkCount >= 6 && res.Sub5msBurstRatio >= 0.80
+	var cadenceReason string
+	switch {
+	case res.VisibleChunkCount < 3:
+		cadenceReason = "too_few_chunks"
+	case span < 25000 || (span < 80000 && (burst || fraction > 0.75)):
+		res.StreamVerdict = "suspect_buffered"
+		cadenceReason = "suspect_buffered"
+	case span < 30000 || (span < 120000 && (res.VisibleChunkCount < 5 || fraction > 0.45)):
+		cadenceReason = "span_too_short"
+	case fraction > 0.75:
+		cadenceReason = "chunk_concentrated"
+	default:
+		res.StreamVerdict = "genuine_sse"
+	}
+	switch {
 	case res.UsageEstimated:
 		res.TPSInvalidReason = "estimated_usage"
-	case res.TPSInvalidReason != "" || (res.ReasoningTokens > 0 && visibleTokens <= 0) || (res.Reasoning != "" && res.ReasoningTokens == 0):
+	case res.TPSInvalidReason != "" || res.VisibleTokens <= 0 || (res.Reasoning != "" && res.ReasoningTokens == 0):
 		res.TPSInvalidReason = "hidden_reasoning_unsplit"
-	case span < MinGenerationSpan:
-		res.TPSInvalidReason = "span_too_short"
-	case res.VisibleChunkCount < 3:
-		res.TPSInvalidReason = "too_few_chunks"
-	case visibleTokens < 8:
-		res.TPSInvalidReason = "too_few_tokens"
+	case cadenceReason != "":
+		res.TPSInvalidReason = cadenceReason
 	default:
-		// 首批内容在计时开始时已经到达，按其字节占比估算并扣除。
-		first := max(1, int(math.Round(float64(visibleTokens)*float64(res.FirstVisibleBytes)/float64(len(res.Content)))))
-		if first >= visibleTokens {
+		// 首批正文在计时起点已经到达，按字节占比估算该批 token。
+		first := max(1, int(math.Round(float64(res.VisibleTokens)*float64(res.FirstVisibleBytes)/float64(res.VisibleBytes))))
+		measured := res.VisibleTokens - first
+		if measured < 8 {
 			res.TPSInvalidReason = "too_few_tokens"
 			return
 		}
-		res.GenerationMS = span.Milliseconds()
-		res.TPS = float64(visibleTokens-first) * 1000 / float64(res.GenerationMS)
+		res.GenerationMS = span / 1000
+		res.TPS = float64(measured) * 1e6 / float64(span)
+		res.TPSQuality = "normal"
+		if measured >= 100 && span >= 120000 && res.VisibleChunkCount >= 6 && fraction <= 0.45 {
+			res.TPSQuality = "high"
+		}
 	}
 }
 
