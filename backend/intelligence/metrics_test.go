@@ -263,3 +263,20 @@ func TestLivenessTPSWeightsOnlyMeasuredStreamsAndUsableLegacyRows(t *testing.T) 
 		t.Fatalf("unexpected trend bucket %+v", last)
 	}
 }
+
+func TestAggregateUsesVisibleRateAndSkipsBurst(t *testing.T) {
+	now := time.Now().UTC()
+	samples := []storage.ProbeLivenessSample{
+		{ObservedAt: now, Success: true, OutputTokens: 27, GenerationMS: 9, TPS: 2888.89},
+		{ObservedAt: now.Add(-time.Second), Success: true, TPSInvalidReason: "estimated_usage", OutputTokens: 100, GenerationMS: 500},
+	}
+	perf, _ := AggregateLiveness(samples, now, time.Minute)
+	if perf.TPS != 0 || perf.TPSInvalidReason != "span_too_short" {
+		t.Fatal(perf)
+	}
+	samples = append(samples, storage.ProbeLivenessSample{ObservedAt: now, Success: true, OutputTokens: 100, GenerationMS: 200, TPS: 60})
+	perf, _ = AggregateLiveness(samples, now, time.Minute)
+	if perf.TPS != 60 || perf.TPSInvalidReason != "" || perf.SuccessCount != 3 {
+		t.Fatal(perf)
+	}
+}

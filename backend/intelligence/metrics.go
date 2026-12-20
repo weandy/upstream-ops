@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/intelligence/llmclient"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -52,13 +53,14 @@ func alignBucket(ts time.Time, bucket time.Duration) time.Time {
 
 // PerformanceSummary 24 小时主动测活性能汇总。
 type PerformanceSummary struct {
-	Window          string  `json:"window"`
-	SampleCount     int     `json:"sample_count"`
-	SuccessCount    int     `json:"success_count"`
-	SuccessRate     float64 `json:"success_rate"`
-	AvgFirstTokenMS int64   `json:"avg_first_token_ms"`
-	AvgLatencyMS    int64   `json:"avg_latency_ms"`
-	TPS             float64 `json:"tps"`
+	Window           string  `json:"window"`
+	SampleCount      int     `json:"sample_count"`
+	SuccessCount     int     `json:"success_count"`
+	SuccessRate      float64 `json:"success_rate"`
+	AvgFirstTokenMS  int64   `json:"avg_first_token_ms"`
+	AvgLatencyMS     int64   `json:"avg_latency_ms"`
+	TPS              float64 `json:"tps"`
+	TPSInvalidReason string  `json:"tps_invalid_reason,omitempty"`
 }
 
 // AvailabilityBucket 单分钟可用率趋势桶。
@@ -72,14 +74,29 @@ type AvailabilityBucket struct {
 
 type livenessThroughput struct {
 	tokens, milliseconds float64
+	lastInvalid          time.Time
+	reason               string
 }
 
 func (t *livenessThroughput) add(s storage.ProbeLivenessSample) {
-	if s.GenerationMS > 0 && s.OutputTokens > 1 {
-		t.tokens += float64(s.OutputTokens - 1)
+	reason := s.TPSInvalidReason
+	if reason == "" && s.GenerationMS > 0 && s.GenerationMS < llmclient.MinGenerationSpan.Milliseconds() {
+		reason = "span_too_short"
+	}
+	if reason != "" {
+		if !s.ObservedAt.Before(t.lastInvalid) {
+			t.reason, t.lastInvalid = reason, s.ObservedAt
+		}
+		return
+	}
+	if s.TPS <= 0 || math.IsInf(s.TPS, 0) || math.IsNaN(s.TPS) {
+		return
+	}
+	if s.GenerationMS > 0 {
+		// 样本 TPS 已扣除首批正文和推理，按可见生成时长加权。
+		t.tokens += s.TPS * float64(s.GenerationMS) / 1000
 		t.milliseconds += float64(s.GenerationMS)
-	} else if s.GenerationMS == 0 && s.OutputTokens > 0 && s.TPS > 0 && !math.IsInf(s.TPS, 0) &&
-		s.FirstTokenMS > 0 && s.LatencyMS > s.FirstTokenMS {
+	} else if s.OutputTokens > 0 && s.FirstTokenMS > 0 && s.LatencyMS > s.FirstTokenMS {
 		// Legacy rows use the original token count and their saved TPS as an estimate.
 		// A legacy JSON response recorded the same first-token and total latency.
 		t.tokens += float64(s.OutputTokens)
@@ -184,6 +201,9 @@ func AggregateLiveness(samples []storage.ProbeLivenessSample, now time.Time, int
 		perf.AvgLatencyMS = latencySum / latencyCount
 	}
 	perf.TPS = throughput.rate()
+	if perf.TPS == 0 {
+		perf.TPSInvalidReason = throughput.reason
+	}
 
 	for i := range buckets {
 		if buckets[i].SampleCount == 0 {
@@ -211,14 +231,15 @@ func round2(v float64) float64 {
 
 // PerformanceTrendPoint 分桶性能趋势单点（用于 6h / 24h / 7d 折线图与多目标对比）。
 type PerformanceTrendPoint struct {
-	Timestamp       time.Time `json:"timestamp"`
-	SampleCount     int       `json:"sample_count"`
-	SuccessCount    int       `json:"success_count"`
-	SuccessRate     float64   `json:"success_rate"`
-	AvgFirstTokenMS int64     `json:"avg_first_token_ms"`
-	P95FirstTokenMS int64     `json:"p95_first_token_ms"`
-	AvgLatencyMS    int64     `json:"avg_latency_ms"`
-	TPS             float64   `json:"tps"`
+	Timestamp        time.Time `json:"timestamp"`
+	SampleCount      int       `json:"sample_count"`
+	SuccessCount     int       `json:"success_count"`
+	SuccessRate      float64   `json:"success_rate"`
+	AvgFirstTokenMS  int64     `json:"avg_first_token_ms"`
+	P95FirstTokenMS  int64     `json:"p95_first_token_ms"`
+	AvgLatencyMS     int64     `json:"avg_latency_ms"`
+	TPS              float64   `json:"tps"`
+	TPSInvalidReason string    `json:"tps_invalid_reason,omitempty"`
 }
 
 // PerformanceTrendSeries 单目标分桶性能趋势响应。
@@ -301,6 +322,9 @@ func AggregatePerformanceTrend(samples []storage.ProbeLivenessSample, windowRaw 
 			pt.AvgLatencyMS = b.latencySum / b.latencyCount
 		}
 		pt.TPS = b.throughput.rate()
+		if pt.TPS == 0 {
+			pt.TPSInvalidReason = b.throughput.reason
+		}
 		points[i] = pt
 	}
 	return window, int(bucketDur / time.Minute), points

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -84,8 +85,8 @@ func TestOpenAIChatStreamSuccessAndReasoningStripping(t *testing.T) {
 	if resp.FirstTokenMS <= 0 || resp.LatencyMS < resp.FirstTokenMS {
 		t.Fatalf("invalid timings: ttft=%d latency=%d", resp.FirstTokenMS, resp.LatencyMS)
 	}
-	if resp.TPS <= 0 {
-		t.Fatalf("expected TPS > 0, got %v", resp.TPS)
+	if resp.TPS != 0 || resp.TPSInvalidReason != "buffered" {
+		t.Fatalf("unexpected single-batch TPS: %+v", resp)
 	}
 }
 
@@ -121,7 +122,7 @@ func TestOpenAIChatStripInlineThinkTagAndNonStreamFallback(t *testing.T) {
 	}
 }
 
-func TestStreamThroughputIncludesReasoningAndExcludesTrailer(t *testing.T) {
+func TestSingleVisibleBatchExcludesReasoningAndTrailer(t *testing.T) {
 	for _, tc := range []struct {
 		protocol  string
 		reasoning string
@@ -167,8 +168,7 @@ func TestStreamThroughputIncludesReasoningAndExcludesTrailer(t *testing.T) {
 			if err != nil || !res.Complete || res.Content != "done" || res.Reasoning != "thinking" || res.OutputTokens != 25 {
 				t.Fatalf("unexpected completion: %+v, %v", res, err)
 			}
-			if res.FirstTokenMS <= 0 || res.GenerationMS < minGenerationSpan.Milliseconds() ||
-				res.LatencyMS-res.FirstTokenMS-res.GenerationMS < 140 || res.TPS != 24000/float64(res.GenerationMS) {
+			if res.FirstTokenMS <= 0 || res.VisibleChunkCount != 1 || res.TPS != 0 || res.TPSInvalidReason != "buffered" {
 				t.Fatalf("unexpected timing: %+v", res)
 			}
 		})
@@ -823,5 +823,55 @@ func TestCompleteHonorsTimeoutAndParentCancellationDuringStreamRead(t *testing.T
 				t.Fatalf("expected request timeout, got %+v err=%v", resp, err)
 			}
 		})
+	}
+}
+
+func TestVisibleStreamThroughput(t *testing.T) {
+	const delta = `data: {"choices":[{"delta":{"content":"abcd"}}]}` + "\n\n"
+	for _, reasoning := range []int{0, 80} {
+		end := fmt.Sprintf(`data: {"choices":[{"finish_reason":"stop"}],"usage":{"completion_tokens":%d,"completion_tokens_details":{"reasoning_tokens":%d}}}`, 20+reasoning, reasoning) + "\n\n"
+		body, writer := io.Pipe()
+		go func() {
+			defer writer.Close()
+			io.WriteString(writer, delta+delta)
+			time.Sleep(75 * time.Millisecond)
+			io.WriteString(writer, delta)
+			time.Sleep(75 * time.Millisecond)
+			io.WriteString(writer, delta+delta+end)
+		}()
+		res, err := readSSEStream(body, storage.ProbeProtocolOpenAIChat, time.Now(), false)
+		if err != nil || !res.Complete || res.VisibleChunkCount != 3 || res.FirstVisibleBytes != 8 || res.MaxVisibleChunkBytes != 8 || res.FirstVisibleAt.IsZero() || res.LastVisibleAt.Before(res.FirstVisibleAt) || res.ReasoningTokens != reasoning {
+			t.Fatalf("timeline %+v err=%v", res, err)
+		}
+
+		finalizeResponseMetrics(res)
+		if res.GenerationMS < 120 || res.TPS != 12000/float64(res.GenerationMS) || res.TPSInvalidReason != "" {
+			t.Fatalf("visible TPS %+v", res)
+		}
+	}
+}
+
+func TestRejectUnreliableThroughput(t *testing.T) {
+	for _, tc := range []struct {
+		reason                            string
+		spanMS, chunks, output, reasoning int
+		buffered                          bool
+	}{
+		{"span_too_short", 9, 3, 27, 0, false},
+		{"span_too_short", 119, 3, 27, 0, false},
+		{"buffered", 150, 3, 27, 0, true},
+		{"buffered", 0, 1, 27, 0, false},
+		{"too_few_chunks", 200, 2, 27, 0, false},
+		{"too_few_tokens", 200, 3, 87, 80, false},
+		{"estimated_usage", 200, 3, 0, 0, false},
+		{"hidden_reasoning_unsplit", 200, 3, 27, 27, false},
+	} {
+		start := time.Now()
+		res := &Response{Complete: true, Content: "some streamed text", OutputTokens: tc.output, ReasoningTokens: tc.reasoning,
+			StreamBuffered: tc.buffered, FirstVisibleAt: start, LastVisibleAt: start.Add(time.Duration(tc.spanMS) * time.Millisecond), VisibleChunkCount: tc.chunks, FirstVisibleBytes: 4}
+		finalizeResponseMetrics(res)
+		if res.TPS != 0 || res.TPSInvalidReason != tc.reason {
+			t.Errorf("want %s got %+v", tc.reason, res)
+		}
 	}
 }

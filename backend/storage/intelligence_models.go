@@ -87,19 +87,20 @@ func (ProbeDetectorConfig) TableName() string { return "probe_detector_configs" 
 
 // ProbeLivenessSample 主动测活与性能采样时间序列（用于 24h 指标与 60 分钟趋势条）。
 type ProbeLivenessSample struct {
-	ID           uint      `gorm:"primaryKey" json:"id"`
-	TargetID     uint      `gorm:"not null;index:idx_liveness_target_observed" json:"target_id"`
-	ModelName    string    `gorm:"size:256;not null;default:''" json:"model_name"`
-	Success      bool      `gorm:"not null;default:false" json:"success"`
-	HTTPStatus   int       `gorm:"not null;default:0" json:"http_status"`
-	ErrorClass   string    `gorm:"size:32;not null;default:'ok'" json:"error_class"`
-	ErrorMessage string    `gorm:"type:text;not null;default:''" json:"error_message,omitempty"`
-	FirstTokenMS int64     `gorm:"not null;default:0" json:"first_token_ms"`
-	LatencyMS    int64     `gorm:"not null;default:0" json:"latency_ms"`
-	GenerationMS int64     `gorm:"not null;default:0" json:"generation_ms"`
-	OutputTokens int       `gorm:"not null;default:0" json:"output_tokens"`
-	TPS          float64   `gorm:"not null;default:0" json:"tps"`
-	ObservedAt   time.Time `gorm:"not null;index:idx_liveness_target_observed;index" json:"observed_at"`
+	ID               uint      `gorm:"primaryKey" json:"id"`
+	TargetID         uint      `gorm:"not null;index:idx_liveness_target_observed" json:"target_id"`
+	ModelName        string    `gorm:"size:256;not null;default:''" json:"model_name"`
+	Success          bool      `gorm:"not null;default:false" json:"success"`
+	HTTPStatus       int       `gorm:"not null;default:0" json:"http_status"`
+	ErrorClass       string    `gorm:"size:32;not null;default:'ok'" json:"error_class"`
+	ErrorMessage     string    `gorm:"type:text;not null;default:''" json:"error_message,omitempty"`
+	FirstTokenMS     int64     `gorm:"not null;default:0" json:"first_token_ms"`
+	LatencyMS        int64     `gorm:"not null;default:0" json:"latency_ms"`
+	TPSInvalidReason string    `gorm:"size:40;not null;default:''" json:"tps_invalid_reason,omitempty"`
+	GenerationMS     int64     `gorm:"not null;default:0" json:"generation_ms"`
+	OutputTokens     int       `gorm:"not null;default:0" json:"output_tokens"`
+	TPS              float64   `gorm:"not null;default:0" json:"tps"`
+	ObservedAt       time.Time `gorm:"not null;index:idx_liveness_target_observed;index" json:"observed_at"`
 }
 
 func (ProbeLivenessSample) TableName() string { return "probe_liveness_samples" }

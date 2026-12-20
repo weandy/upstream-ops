@@ -109,33 +109,39 @@ type Turn struct {
 
 // Response 一次探测的结构化结果（含延迟、首字、速率与思考分离文本）。
 type Response struct {
-	Content                string  `json:"content"`
-	Reasoning              string  `json:"reasoning,omitempty"`
-	Complete               bool    `json:"complete"`
-	FinishReason           string  `json:"finish_reason,omitempty"`
-	HTTPStatus             int     `json:"http_status"`
-	FirstTokenMS           int64   `json:"first_token_ms"`
-	FirstVisibleTextMS     int64   `json:"first_visible_text_ms,omitempty"`
-	LatencyMS              int64   `json:"latency_ms"`
-	GenerationMS           int64   `json:"generation_ms"`
-	InputTokens            int     `json:"input_tokens"`
-	OutputTokens           int     `json:"output_tokens"`
-	UsageEstimated         bool    `json:"usage_estimated,omitempty"`
-	UsageReported          bool    `json:"usage_reported"`
-	CacheReadFieldPresent  bool    `json:"cache_read_field_present"`
-	CacheWriteFieldPresent bool    `json:"cache_write_field_present"`
-	CacheReadTokens        int     `json:"cache_read_tokens"`
-	CacheCreationTokens    int     `json:"cache_creation_tokens"`
-	CacheCreation5mTokens  int     `json:"cache_creation_5m_tokens"`
-	CacheCreation1hTokens  int     `json:"cache_creation_1h_tokens"`
-	ReasoningTokens        int     `json:"reasoning_tokens"`
-	StreamBuffered         bool    `json:"stream_buffered"`
-	TPS                    float64 `json:"tps"`
-	ErrorClass             string  `json:"error_class"`
-	ErrorMessage           string  `json:"error_message,omitempty"`
-	ErrorParam             string  `json:"-"`
-	ErrorCode              string  `json:"-"`
-	RetryAfterSec          int     `json:"retry_after_sec,omitempty"`
+	Content                string    `json:"content"`
+	Reasoning              string    `json:"reasoning,omitempty"`
+	Complete               bool      `json:"complete"`
+	FinishReason           string    `json:"finish_reason,omitempty"`
+	HTTPStatus             int       `json:"http_status"`
+	FirstTokenMS           int64     `json:"first_token_ms"`
+	FirstVisibleTextMS     int64     `json:"first_visible_text_ms,omitempty"`
+	LatencyMS              int64     `json:"latency_ms"`
+	FirstVisibleAt         time.Time `json:"-"`
+	LastVisibleAt          time.Time `json:"-"`
+	VisibleChunkCount      int       `json:"-"`
+	FirstVisibleBytes      int       `json:"-"`
+	MaxVisibleChunkBytes   int       `json:"-"`
+	TPSInvalidReason       string    `json:"tps_invalid_reason,omitempty"`
+	GenerationMS           int64     `json:"generation_ms"`
+	InputTokens            int       `json:"input_tokens"`
+	OutputTokens           int       `json:"output_tokens"`
+	UsageEstimated         bool      `json:"usage_estimated,omitempty"`
+	UsageReported          bool      `json:"usage_reported"`
+	CacheReadFieldPresent  bool      `json:"cache_read_field_present"`
+	CacheWriteFieldPresent bool      `json:"cache_write_field_present"`
+	CacheReadTokens        int       `json:"cache_read_tokens"`
+	CacheCreationTokens    int       `json:"cache_creation_tokens"`
+	CacheCreation5mTokens  int       `json:"cache_creation_5m_tokens"`
+	CacheCreation1hTokens  int       `json:"cache_creation_1h_tokens"`
+	ReasoningTokens        int       `json:"reasoning_tokens"`
+	StreamBuffered         bool      `json:"stream_buffered"`
+	TPS                    float64   `json:"tps"`
+	ErrorClass             string    `json:"error_class"`
+	ErrorMessage           string    `json:"error_message,omitempty"`
+	ErrorParam             string    `json:"-"`
+	ErrorCode              string    `json:"-"`
+	RetryAfterSec          int       `json:"retry_after_sec,omitempty"`
 }
 
 // Client 三协议流式客户端。

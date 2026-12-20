@@ -10,6 +10,7 @@ import {
 } from "recharts"
 import { Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { tpsReason } from "@/components/intelligence/shared"
 import { apiFetch } from "@/lib/api"
 import { formatDurationMS } from "@/lib/format"
 import type {
@@ -77,7 +78,7 @@ function TrendTooltip({
             P95 首字：{p.p95_first_token_ms > 0 ? formatDurationMS(p.p95_first_token_ms) : "—"}
           </p>
           <p className="text-emerald-600 dark:text-emerald-400">
-            生成速率：{p.tps > 0 ? `${p.tps.toFixed(1)} tok/s` : "—"}
+            生成速率：{p.tps > 0 ? `${p.tps.toFixed(1)} tok/s` : tpsReason(p.tps_invalid_reason)}
           </p>
         </div>
       )}

@@ -29,6 +29,19 @@ export {
   PROMPT_CACHE_USAGE_SEMANTIC_LABELS,
 } from "@/lib/prompt-cache-format"
 
+const tpsReasons: Record<string, string> = {
+  buffered: "单包返回",
+  span_too_short: "流式跨度过短（不足 120 毫秒）",
+  too_few_chunks: "正文到达不足 3 批",
+  too_few_tokens: "正文 token 过少",
+  estimated_usage: "用量估算",
+  hidden_reasoning_unsplit: "隐藏推理未拆分",
+}
+
+export function tpsReason(reason?: string) {
+  return reason ? tpsReasons[reason] ?? "采样质量不足" : "—"
+}
+
 export const FAMILY_META: Record<
   ProbeFamily,
   { label: string; badgeClass: string; dotClass: string }

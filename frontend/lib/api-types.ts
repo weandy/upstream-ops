@@ -1241,6 +1241,7 @@ export interface ProbeLivenessSample {
   latency_ms: number
   output_tokens: number
   tps: number
+  tps_invalid_reason?: string
   observed_at: string
 }
 
@@ -1252,6 +1253,7 @@ export interface ProbePerformanceSummary {
   avg_first_token_ms: number
   avg_latency_ms: number
   tps: number
+  tps_invalid_reason?: string
 }
 
 export interface AvailabilityBucket {
@@ -1367,6 +1369,7 @@ export interface PerformanceTrendPoint {
   p95_first_token_ms: number
   avg_latency_ms: number
   tps: number
+  tps_invalid_reason?: string
 }
 
 export interface PerformanceTrendSeries {

@@ -61,6 +61,9 @@ func TestIntelligenceRunHistoryFilters(t *testing.T) {
 
 func TestLivenessGenerationDurationMigration(t *testing.T) {
 	db := openTestDB(t)
+	if err := db.Exec("ALTER TABLE probe_liveness_samples DROP COLUMN tps_invalid_reason").Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Exec("ALTER TABLE probe_liveness_samples DROP COLUMN generation_ms").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -80,9 +83,17 @@ func TestLivenessGenerationDurationMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	samples, err := repo.ListByTargetSince(1, at.Add(-time.Second))
-	if err != nil || len(samples) != 2 || samples[0].GenerationMS != 0 || samples[0].TPS != 50 ||
+	if err != nil || len(samples) != 2 || samples[0].GenerationMS != 0 || samples[0].TPS != 50 || samples[0].TPSInvalidReason != "" ||
 		samples[1].GenerationMS != 200 || samples[1].TPS != 100 {
 		t.Fatal(samples, err)
+	}
+	missing := &ProbeLivenessSample{TargetID: 1, Success: true, TPSInvalidReason: "buffered", ObservedAt: at.Add(2 * time.Minute)}
+	if err := repo.Append(missing); err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.ListRecentByTarget(1, 1)
+	if err != nil || len(got) != 1 || got[0].TPSInvalidReason != "buffered" {
+		t.Fatal(got, err)
 	}
 }
 

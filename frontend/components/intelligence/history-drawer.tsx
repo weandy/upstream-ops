@@ -65,6 +65,7 @@ import {
   statusBadgeProps,
   TrendStrip,
   trendWindowLabel,
+  tpsReason,
 } from "@/components/intelligence/shared"
 import { PerformanceTrendChart } from "@/components/intelligence/performance-trend-chart"
 import { cn } from "@/lib/utils"
@@ -290,7 +291,7 @@ export function HistoryDrawer({
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <MetricTile
                   label="24h TPS"
-                  value={perf.tps > 0 ? perf.tps.toFixed(1) : "—"}
+                  value={perf.tps > 0 ? perf.tps.toFixed(1) : tpsReason(perf.tps_invalid_reason)}
                 />
                 <MetricTile
                   label="平均首字 TTFT"
@@ -448,7 +449,7 @@ export function HistoryDrawer({
                               {formatDurationMS(s.latency_ms)}
                             </td>
                             <td className="px-3 py-2 font-mono">
-                              {s.tps > 0 ? s.tps.toFixed(1) : "—"}
+                              {s.tps > 0 ? s.tps.toFixed(1) : tpsReason(s.tps_invalid_reason)}
                             </td>
                             <td className="px-3 py-2 font-mono text-muted-foreground">
                               {dateTime(s.observed_at)}

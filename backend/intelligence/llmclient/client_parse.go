@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"regexp"
 	"strings"
@@ -22,17 +23,19 @@ var thinkTagRe = regexp.MustCompile(`(?is)<think>(.*?)</think>`)
 type timedSSEReader struct {
 	io.Reader
 	receivedAt time.Time
+	batch      int
 }
 
 func (r *timedSSEReader) Read(buf []byte) (int, error) {
 	n, err := r.Reader.Read(buf)
 	if n > 0 {
 		r.receivedAt = time.Now()
+		r.batch++
 	}
 	return n, err
 }
 
-const minGenerationSpan = 5 * time.Millisecond
+const MinGenerationSpan = 120 * time.Millisecond
 
 func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) (*Response, error) {
 	reader := &timedSSEReader{Reader: r}
@@ -40,23 +43,24 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 	sc.Buffer(make([]byte, 0, 64*1024), maxSSEEventBytes+2) // 留出 CRLF
 
 	var (
-		contentBuf    strings.Builder
-		reasoningBuf  strings.Builder
-		eventName     string
-		eventData     strings.Builder
-		eventBytes    int
-		readErr       error
-		usage         gateway.UsageTokens
-		usageReported bool
-		eventAt       time.Time
-		firstOutput   time.Time
-		firstVisible  time.Time
-		lastOutput    time.Time
-		deltaCount    int
-		terminalOK    bool
-		finishReason  string
-		streamErrMsg  string
-		sawDeltaText  bool
+		contentBuf                   strings.Builder
+		reasoningBuf                 strings.Builder
+		eventName                    string
+		eventData                    strings.Builder
+		eventBytes                   int
+		readErr                      error
+		usage                        gateway.UsageTokens
+		usageReported                bool
+		eventAt                      time.Time
+		eventBatch, lastVisibleBatch int
+		firstOutput                  time.Time
+		res                          Response
+		chunkBytes                   int
+		deltaCount                   int
+		terminalOK                   bool
+		finishReason                 string
+		streamErrMsg                 string
+		sawDeltaText                 bool
 	)
 
 	capture := func(dst *strings.Builder, text string) {
@@ -71,8 +75,27 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 		if deltaCount == 0 {
 			firstOutput = eventAt
 		}
-		lastOutput = eventAt
 		deltaCount++
+	}
+
+	// 同一次 Read 中的多条正文事件只计一个到达批次。
+	captureVisible := func(text string) {
+		if text == "" {
+			return
+		}
+		if lastVisibleBatch != eventBatch {
+			lastVisibleBatch = eventBatch
+			res.VisibleChunkCount++
+			res.LastVisibleAt = eventAt
+			chunkBytes = 0
+		}
+		chunkBytes += len(text)
+		if res.VisibleChunkCount == 1 {
+			res.FirstVisibleAt = eventAt
+			res.FirstVisibleBytes = chunkBytes
+		}
+		res.MaxVisibleChunkBytes = max(res.MaxVisibleChunkBytes, chunkBytes)
+		capture(&contentBuf, text)
 	}
 
 	flushEvent := func() {
@@ -114,11 +137,8 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 			case "response.output_text.delta":
 				if delta, _ := obj["delta"].(string); delta != "" {
 					markOutput()
-					if firstVisible.IsZero() {
-						firstVisible = eventAt
-					}
 					sawDeltaText = true
-					capture(&contentBuf, delta)
+					captureVisible(delta)
 				}
 			case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 				if delta, _ := obj["delta"].(string); delta != "" {
@@ -167,10 +187,7 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 					case "text_delta":
 						if txt := asString(deltaObj["text"]); txt != "" {
 							markOutput()
-							if firstVisible.IsZero() {
-								firstVisible = eventAt
-							}
-							capture(&contentBuf, txt)
+							captureVisible(txt)
 						}
 					case "thinking_delta":
 						if txt := asString(deltaObj["thinking"]); txt != "" {
@@ -218,10 +235,7 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 						content := asString(delta["content"])
 						if content != "" || reasoningContent != "" || reasoning != "" {
 							markOutput()
-							if content != "" && firstVisible.IsZero() {
-								firstVisible = eventAt
-							}
-							capture(&contentBuf, content)
+							captureVisible(content)
 							capture(&reasoningBuf, reasoningContent)
 							capture(&reasoningBuf, reasoning)
 						}
@@ -260,6 +274,7 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 			}
 			eventData.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 			eventAt = reader.receivedAt
+			eventBatch = reader.batch
 		}
 	}
 	if readErr == nil {
@@ -271,12 +286,9 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 	if readErr == nil {
 		flushEvent()
 	}
-	var firstTokenMS, generationMS int64
+	var firstTokenMS int64
 	if !buffered && deltaCount > 0 {
 		firstTokenMS = max(1, firstOutput.Sub(started).Milliseconds())
-		if span := lastOutput.Sub(firstOutput); deltaCount > 1 && span >= minGenerationSpan {
-			generationMS = span.Milliseconds()
-		}
 	}
 	// A body delivered in one read has no observable text-to-end interval.
 	// Keep the established TTFT and TPS fields for the other detectors.
@@ -302,10 +314,9 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 		}
 		reasoningBuf.WriteString(inlineReasoning)
 	}
-	// A terminal snapshot or hidden reasoning tokens can contain output outside the timed interval.
-	if (proto == storage.ProbeProtocolOpenAIResponses && !sawDeltaText && content != "") ||
-		(usage.ReasoningTokens > 0 && reasoningBuf.Len() == 0) {
-		generationMS = 0
+	// 内联思考与正文混在同一流中，无法从到达时间还原可见正文跨度。
+	if content != contentBuf.String() {
+		res.TPSInvalidReason = "hidden_reasoning_unsplit"
 	}
 
 	latency := time.Since(started).Milliseconds()
@@ -313,22 +324,19 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 		latency = 1
 	}
 	var firstVisibleTextMS int64
-	if !buffered && !firstVisible.IsZero() && inlineReasoning == "" {
-		firstVisibleTextMS = max(1, firstVisible.Sub(started).Milliseconds())
+	if !buffered && !res.FirstVisibleAt.IsZero() && inlineReasoning == "" {
+		firstVisibleTextMS = max(1, res.FirstVisibleAt.Sub(started).Milliseconds())
 	}
 
-	res := &Response{
-		Content:            content,
-		Reasoning:          reasoningBuf.String(),
-		Complete:           terminalOK && streamErrMsg == "",
-		FinishReason:       finishReason,
-		FirstTokenMS:       firstTokenMS,
-		FirstVisibleTextMS: firstVisibleTextMS,
-		LatencyMS:          latency,
-		GenerationMS:       generationMS,
-		StreamBuffered:     streamBuffered,
-		ErrorClass:         ErrorClassOK,
-	}
+	res.Content = content
+	res.Reasoning = reasoningBuf.String()
+	res.Complete = terminalOK && streamErrMsg == ""
+	res.FinishReason = finishReason
+	res.FirstTokenMS = firstTokenMS
+	res.FirstVisibleTextMS = firstVisibleTextMS
+	res.LatencyMS = latency
+	res.StreamBuffered = streamBuffered
+	res.ErrorClass = ErrorClassOK
 	res.setUsage(usage, usageReported)
 	if streamErrMsg != "" {
 		res.Complete = false
@@ -342,7 +350,7 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 			res.ErrorMessage = "stream ended before terminal event"
 		}
 	}
-	return res, nil
+	return &res, nil
 }
 
 func parseNonStreamJSON(raw []byte, proto string, started time.Time) *Response {
@@ -441,9 +449,33 @@ func finalizeResponseMetrics(res *Response) {
 		res.OutputTokens = max(1, size/4)
 		res.UsageEstimated = true
 	}
-	if res.Complete && res.OutputTokens > 1 && res.GenerationMS > 0 {
-		// Usage reports a total. The first token has already arrived at the start of this interval.
-		res.TPS = float64(res.OutputTokens-1) * 1000 / float64(res.GenerationMS)
+	if !res.Complete {
+		return
+	}
+	span := res.LastVisibleAt.Sub(res.FirstVisibleAt)
+	visibleTokens := res.OutputTokens - res.ReasoningTokens
+	switch {
+	case res.StreamBuffered || res.VisibleChunkCount <= 1 || res.Content == "":
+		res.TPSInvalidReason = "buffered"
+	case res.UsageEstimated:
+		res.TPSInvalidReason = "estimated_usage"
+	case res.TPSInvalidReason != "" || (res.ReasoningTokens > 0 && visibleTokens <= 0) || (res.Reasoning != "" && res.ReasoningTokens == 0):
+		res.TPSInvalidReason = "hidden_reasoning_unsplit"
+	case span < MinGenerationSpan:
+		res.TPSInvalidReason = "span_too_short"
+	case res.VisibleChunkCount < 3:
+		res.TPSInvalidReason = "too_few_chunks"
+	case visibleTokens < 8:
+		res.TPSInvalidReason = "too_few_tokens"
+	default:
+		// 首批内容在计时开始时已经到达，按其字节占比估算并扣除。
+		first := max(1, int(math.Round(float64(visibleTokens)*float64(res.FirstVisibleBytes)/float64(len(res.Content)))))
+		if first >= visibleTokens {
+			res.TPSInvalidReason = "too_few_tokens"
+			return
+		}
+		res.GenerationMS = span.Milliseconds()
+		res.TPS = float64(visibleTokens-first) * 1000 / float64(res.GenerationMS)
 	}
 }
 

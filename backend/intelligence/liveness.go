@@ -52,6 +52,7 @@ func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclie
 		sample.GenerationMS = resp.GenerationMS
 		sample.OutputTokens = resp.OutputTokens
 		sample.TPS = resp.TPS
+		sample.TPSInvalidReason = resp.TPSInvalidReason
 		retryAfter = resp.RetryAfterSec
 	}
 	if err != nil {

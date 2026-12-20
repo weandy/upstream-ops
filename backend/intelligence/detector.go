@@ -199,6 +199,9 @@ func (LivenessDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 	sample, retryAfter := runLivenessProbeDetailed(ctx, client, llmReq, req.TargetID)
 	status := storage.IntelligenceStatusNormal
 	summary := fmt.Sprintf("TTFT %dms · %.1f t/s", sample.FirstTokenMS, sample.TPS)
+	if sample.TPSInvalidReason != "" {
+		summary = fmt.Sprintf("TTFT %dms · TPS 缺测", sample.FirstTokenMS)
+	}
 	if !sample.Success {
 		status = storage.IntelligenceStatusError
 		summary = sample.ErrorClass
