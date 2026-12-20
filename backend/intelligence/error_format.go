@@ -43,6 +43,9 @@ func formatProbeFailure(resp *llmclient.Response, execErr error, req llmclient.R
 	}
 
 	rawCleaned := cleanRawProbeError(rawMsg, httpStatus)
+	if errClass == llmclient.ErrorClassLocalLimit {
+		return "探测端读取超限", rawCleaned
+	}
 	lowerRaw := strings.ToLower(rawMsg)
 	latencyStr := formatProbeDuration(latencyMS)
 	ttftStr := formatProbeDuration(firstTokenMS)

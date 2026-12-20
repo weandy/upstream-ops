@@ -10,6 +10,24 @@ import (
 	"github.com/bejix/upstream-ops/backend/intelligence/llmclient"
 )
 
+func TestLocalReadLimitDiagnosis(t *testing.T) {
+	resp := &llmclient.Response{
+		HTTPStatus:   200,
+		ErrorClass:   llmclient.ErrorClassLocalLimit,
+		ErrorMessage: "本地读取保护上限：SSE 单行或单个事件超过 8 MiB",
+	}
+	err := errors.New(resp.ErrorMessage)
+	summary, detail := formatProbeFailure(resp, err, llmclient.Request{})
+	if summary != "探测端读取超限" || detail != resp.ErrorMessage {
+		t.Fatalf("unexpected local limit diagnosis: %s / %s", summary, detail)
+	}
+	failure := promptCacheRoundFailure(resp, err)
+	_, reason, _, hint := new(PromptCacheRunDetail).verdict(failure)
+	if failure.class != resp.ErrorClass || reason != resp.ErrorClass || hint != summary {
+		t.Fatalf("unexpected prompt cache diagnosis: %+v / %s / %s", failure, reason, hint)
+	}
+}
+
 func TestFormatProbeFailure_TruncatedMaxTokens(t *testing.T) {
 	req := llmclient.Request{
 		Model:           "deepseek-v4.1-flash",

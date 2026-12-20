@@ -21,6 +21,7 @@ export const PROMPT_CACHE_REASON_LABELS: Record<string, string> = {
   cache_count_mismatch: "缓存计数异常",
   echo_mismatch: "回复核验不一致",
   unsupported_protocol: "不支持缓存",
+  local_limit: "探测端读取超限",
   upstream_error: "检测出错",
   // V1 旧历史记录兼容
   no_cache_hit: "未检测到缓存命中",

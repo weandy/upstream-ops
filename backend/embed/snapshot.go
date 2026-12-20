@@ -832,7 +832,7 @@ func buildTargetRowFromBatch(
 func publicLivenessErrorClass(class string) string {
 	switch class {
 	case llmclient.ErrorClassTimeout, llmclient.ErrorClassRateLimit, llmclient.ErrorClassAuth,
-		llmclient.ErrorClassConfig, llmclient.ErrorClassUpstream, llmclient.ErrorClassNetwork, llmclient.ErrorClassTruncated:
+		llmclient.ErrorClassConfig, llmclient.ErrorClassUpstream, llmclient.ErrorClassNetwork, llmclient.ErrorClassTruncated, llmclient.ErrorClassLocalLimit:
 		return class
 	default:
 		return ""

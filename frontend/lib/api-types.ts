@@ -1068,6 +1068,7 @@ export type PromptCacheReasonCode =
   | "cache_count_mismatch"
   | "echo_mismatch"
   | "unsupported_protocol"
+  | "local_limit"
   | "upstream_error"
   | string
 

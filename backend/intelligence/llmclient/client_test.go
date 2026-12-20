@@ -204,6 +204,90 @@ func TestBufferedStreamHasNoThroughput(t *testing.T) {
 	}
 }
 
+func TestCompleteLongSSE(t *testing.T) {
+	// 单个 delta 很小，累计协议开销超过旧的 2 MiB 读取上限，usage 和结束标记都在其后。
+	const count = 8000
+	padding := strings.Repeat("p", 256)
+	chat := `data: {"id":"` + padding + `","choices":[{"delta":{"content":"x"}}]}` + "\n\n"
+	chatEnd := `data: {"choices":[],"usage":{"completion_tokens":8001}}` + "\n\ndata: [DONE]\n\n"
+	responses := `data: {"type":"response.output_text.delta","item_id":"` + padding + `","delta":"x"}` + "\n\n"
+	responsesEnd := `data: {"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":8001}}}`
+	for _, tc := range []struct {
+		name, protocol, contentType, delta, end string
+	}{
+		{"chat", storage.ProbeProtocolOpenAIChat, "text/event-stream", chat, chatEnd},
+		{"responses", storage.ProbeProtocolOpenAIResponses, "text/event-stream", responses, responsesEnd},
+		{"mislabelled", storage.ProbeProtocolOpenAIChat, "application/json", chat, chatEnd},
+		{"comment first", storage.ProbeProtocolOpenAIResponses, "text/plain", ": ping\n" + responses, responsesEnd},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				fmt.Fprint(w, strings.Repeat(tc.delta, count), tc.end)
+			}))
+			defer srv.Close()
+			resp, err := New().Complete(context.Background(), Request{BaseURL: srv.URL, Protocol: tc.protocol, Model: "test"})
+			if err != nil || !resp.Complete || resp.ErrorClass != ErrorClassOK || resp.Content != strings.Repeat("x", count) ||
+				!resp.UsageReported || resp.OutputTokens != 8001 {
+				t.Fatalf("got %d bytes, complete=%t tokens=%d class=%s message=%q err=%v",
+					len(resp.Content), resp.Complete, resp.OutputTokens, resp.ErrorClass, resp.ErrorMessage, err)
+			}
+		})
+	}
+}
+
+func TestResponsesLargeTerminalEvent(t *testing.T) {
+	stream := `data: {"type":"response.completed","response":{"status":"completed","output_text":"ok","output":[{"type":"reasoning","encrypted_content":"` +
+		strings.Repeat("x", 3<<20) + `"}],"usage":{"output_tokens":99}}}` + "\r\n\r\n"
+	resp, err := readSSEStream(strings.NewReader(stream), storage.ProbeProtocolOpenAIResponses, time.Now(), false)
+	if err != nil || !resp.Complete || resp.Content != "ok" || resp.Reasoning != "" || resp.OutputTokens != 99 {
+		t.Fatalf("large terminal event: %+v err=%v", resp, err)
+	}
+}
+
+func TestCompleteLocalReadLimits(t *testing.T) {
+	const jsonBody = " \r\n" + `{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`
+	exactJSON := jsonBody + strings.Repeat(" ", maxJSONBytes-len(jsonBody))
+	half := strings.Repeat("a", MaxCaptureBytes/2)
+	exactText := `data: {"choices":[{"delta":{"content":"` + half + `","reasoning_content":"` + half + `"}}]}` + "\n\n"
+	const done = "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		name, protocol, contentType, body string
+		wantErr                           error
+	}{
+		{"exact JSON", "openai_chat", "application/json", exactJSON, nil},
+		{"oversized JSON", "openai_chat", "application/json", exactJSON + " ", errJSONLimit},
+		{"exact capture", "openai_chat", "text/event-stream", exactText + done, nil},
+		{"combined capture", "openai_chat", "text/event-stream",
+			exactText + `data: {"choices":[{"delta":{"reasoning":"x"}}]}` + "\n\n" + done, errCaptureLimit},
+		{"terminal snapshot", "openai_responses", "text/event-stream",
+			`data: {"type":"response.completed","response":{"output_text":"` + half + half + `x"}}`, errCaptureLimit},
+		{"thinking", "anthropic", "text/event-stream",
+			`data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"` + half + half + `x"}}` + "\n\n", errCaptureLimit},
+		{"single line", "openai_chat", "text/event-stream", "data: " + strings.Repeat("a", maxSSEEventBytes) + "\n\n" + done, errSSELimit},
+		{"multiline event", "openai_chat", "text/plain", strings.Repeat("data: "+half+"\n", maxSSEEventBytes/len(half)) + "\n" + done, errSSELimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			resp, err := New().Complete(context.Background(), Request{BaseURL: srv.URL, Model: "test", Protocol: tc.protocol})
+			if !errors.Is(err, tc.wantErr) || resp.HTTPStatus != http.StatusOK || len(resp.Content)+len(resp.Reasoning) > MaxCaptureBytes {
+				t.Fatalf("status=%d captured=%d err=%v want=%v", resp.HTTPStatus, len(resp.Content)+len(resp.Reasoning), err, tc.wantErr)
+			}
+			if tc.wantErr == nil {
+				if !resp.Complete || resp.ErrorClass != ErrorClassOK || resp.Content == "" {
+					t.Fatalf("exact limit failed: %s %s", resp.ErrorClass, resp.ErrorMessage)
+				}
+			} else if resp.Complete || resp.ErrorClass != ErrorClassLocalLimit || resp.ErrorMessage != tc.wantErr.Error() {
+				t.Fatalf("complete=%t class=%s message=%q", resp.Complete, resp.ErrorClass, resp.ErrorMessage)
+			}
+		})
+	}
+}
+
 func TestOpenAIResponsesStreamNoDuplicateOutput(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/responses" {

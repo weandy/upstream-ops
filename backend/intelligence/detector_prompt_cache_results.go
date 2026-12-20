@@ -370,6 +370,9 @@ func (d *PromptCacheRunDetail) verdict(failure promptCacheFailure) (status, reas
 	if failure.unsupported {
 		return storage.IntelligenceStatusUnsupported, "unsupported_protocol", "上游不支持提示词缓存", "上游明确返回不支持当前协议的缓存功能或缓存参数。"
 	}
+	if failure.class == llmclient.ErrorClassLocalLimit {
+		return storage.IntelligenceStatusError, failure.class, "提示词缓存检测失败", failure.message
+	}
 	if failure.class != "" {
 		return storage.IntelligenceStatusError, "upstream_error", "提示词缓存检测失败", failure.message
 	}
@@ -545,7 +548,7 @@ func promptCacheRoundFailure(res *llmclient.Response, err error) promptCacheFail
 	}
 	switch failure.class {
 	case llmclient.ErrorClassTimeout, llmclient.ErrorClassRateLimit, llmclient.ErrorClassAuth, llmclient.ErrorClassConfig,
-		llmclient.ErrorClassUpstream, llmclient.ErrorClassNetwork, llmclient.ErrorClassTruncated:
+		llmclient.ErrorClassUpstream, llmclient.ErrorClassNetwork, llmclient.ErrorClassTruncated, llmclient.ErrorClassLocalLimit:
 	default:
 		switch {
 		case status == http.StatusTooManyRequests:
@@ -571,7 +574,8 @@ func safePromptCacheError(class string, status int) string {
 		llmclient.ErrorClassTimeout: "探测请求超时", llmclient.ErrorClassRateLimit: "上游请求被限流",
 		llmclient.ErrorClassAuth: "上游鉴权失败", llmclient.ErrorClassConfig: "上游请求或连接配置无效",
 		llmclient.ErrorClassUpstream: "上游返回错误", llmclient.ErrorClassNetwork: "上游连接失败",
-		llmclient.ErrorClassTruncated: "上游响应不完整",
+		llmclient.ErrorClassTruncated:  "上游响应不完整",
+		llmclient.ErrorClassLocalLimit: "探测端读取超限",
 	}[class]
 	if status >= 400 {
 		return fmt.Sprintf("%s（HTTP %d）", message, status)

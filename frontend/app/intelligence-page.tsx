@@ -1039,6 +1039,7 @@ const ERROR_CLASS_LABELS: Record<string, string> = {
   network: "网络异常",
   upstream: "上游异常",
   truncated: "流式截断",
+  local_limit: "探测端读取超限",
 }
 
 function formatRemainingDuration(ms: number): string {

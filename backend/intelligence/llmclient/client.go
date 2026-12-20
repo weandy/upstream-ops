@@ -3,6 +3,7 @@
 package llmclient
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -21,8 +22,11 @@ import (
 )
 
 const (
-	// MaxCaptureBytes 单次响应最大读取字节数（2 MiB），防止上游异常流导致内存暴涨。
+	// MaxCaptureBytes 限制提取后的正文与思考内容之和，不计入 SSE 协议开销。
 	MaxCaptureBytes = 2 << 20
+	// 非流式 JSON 需要整包解码。SSE 逐事件解析，只限制单行和单个事件。
+	maxJSONBytes     = 2 << 20
+	maxSSEEventBytes = 8 << 20
 	// DefaultTimeout 默认单次请求超时时间。
 	DefaultTimeout = 60 * time.Second
 	// DefaultUserAgent 缺省 User-Agent。
@@ -33,14 +37,22 @@ const (
 
 // 错误分类常量，供测活统计与告警策略消费。
 const (
-	ErrorClassOK        = "ok"
-	ErrorClassTimeout   = "timeout"
-	ErrorClassRateLimit = "rate_limit"
-	ErrorClassAuth      = "auth"
-	ErrorClassConfig    = "config"
-	ErrorClassUpstream  = "upstream"
-	ErrorClassNetwork   = "network"
-	ErrorClassTruncated = "truncated"
+	ErrorClassOK         = "ok"
+	ErrorClassTimeout    = "timeout"
+	ErrorClassRateLimit  = "rate_limit"
+	ErrorClassAuth       = "auth"
+	ErrorClassConfig     = "config"
+	ErrorClassUpstream   = "upstream"
+	ErrorClassNetwork    = "network"
+	ErrorClassTruncated  = "truncated"
+	ErrorClassLocalLimit = "local_limit"
+)
+
+var (
+	errLocalLimit   = errors.New("本地读取保护上限")
+	errJSONLimit    = fmt.Errorf("%w：JSON 响应超过 %d MiB", errLocalLimit, maxJSONBytes>>20)
+	errSSELimit     = fmt.Errorf("%w：SSE 单行或单个事件超过 %d MiB", errLocalLimit, maxSSEEventBytes>>20)
+	errCaptureLimit = fmt.Errorf("%w：正文和思考内容合计超过 %d MiB", errLocalLimit, MaxCaptureBytes>>20)
 )
 
 // Endpoint 通用上游连接信息（用于拉取模型等非推理调用）。
@@ -220,7 +232,7 @@ func (c *Client) ListModels(ctx context.Context, ep Endpoint) ([]string, error) 
 	}
 	defer resp.Body.Close()
 
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxCaptureBytes))
+	rawBody, err := readJSONBody(resp.Body, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -329,30 +341,14 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
 	}
 
 	contentType := strings.ToLower(httpResp.Header.Get("Content-Type"))
-	limited := io.LimitReader(httpResp.Body, MaxCaptureBytes)
 	var res *Response
 	if strings.Contains(contentType, "text/event-stream") {
-		res, err = readSSEStream(limited, proto, started, false)
+		res, err = readSSEStream(httpResp.Body, proto, started, false)
 	} else {
-		// 兼容部分上游无视 stream:true 直接返回 JSON，或未声明 text/event-stream 但实际返回 SSE。
-		raw, readErr := io.ReadAll(limited)
-		if readErr != nil {
-			latency := time.Since(started).Milliseconds()
-			return &Response{
-				HTTPStatus:   httpResp.StatusCode,
-				LatencyMS:    latency,
-				ErrorClass:   classifyTransportError(readErr),
-				ErrorMessage: truncateString(readErr.Error(), 500),
-			}, readErr
-		}
-		if looksLikeSSE(raw) {
-			res, err = readSSEStream(bytes.NewReader(raw), proto, started, true)
-		} else {
-			res = parseNonStreamJSON(raw, proto, started)
-		}
+		res, err = readFallbackResponse(httpResp.Body, proto, started)
 	}
 	if res == nil {
-		res = &Response{}
+		res = &Response{LatencyMS: time.Since(started).Milliseconds()}
 	}
 	res.HTTPStatus = httpResp.StatusCode
 	if err != nil {
@@ -367,6 +363,44 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Response, error) {
 
 	finalizeResponseMetrics(res)
 	return res, nil
+}
+
+// 未声明 SSE 的上游也可能返回事件流。在整包读取前识别，保留原有的保守测速口径。
+func readFallbackResponse(body io.Reader, proto string, started time.Time) (*Response, error) {
+	r := bufio.NewReader(body)
+	skipped := 0
+	for {
+		prefix, err := r.Peek(len("event:"))
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		space := len(prefix) - len(bytes.TrimLeft(prefix, " \t\r\n"))
+		if space == 0 {
+			if looksLikeSSE(prefix) {
+				return readSSEStream(r, proto, started, true)
+			}
+			break
+		}
+		skipped += space
+		if skipped > maxJSONBytes {
+			return nil, errJSONLimit
+		}
+		r.Discard(space)
+	}
+	raw, err := readJSONBody(r, skipped)
+	if err != nil {
+		return nil, err
+	}
+	return parseNonStreamJSON(raw, proto, started), nil
+}
+
+func readJSONBody(r io.Reader, skipped int) ([]byte, error) {
+	remaining := maxJSONBytes - skipped
+	raw, err := io.ReadAll(io.LimitReader(r, int64(remaining)+1))
+	if len(raw) > remaining {
+		return nil, errJSONLimit
+	}
+	return raw, err
 }
 
 func normalizeProtocol(proto string) string {

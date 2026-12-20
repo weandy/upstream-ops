@@ -37,13 +37,15 @@ const minGenerationSpan = 5 * time.Millisecond
 func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) (*Response, error) {
 	reader := &timedSSEReader{Reader: r}
 	sc := bufio.NewScanner(reader)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), maxSSEEventBytes+2) // 留出 CRLF
 
 	var (
 		contentBuf    strings.Builder
 		reasoningBuf  strings.Builder
 		eventName     string
-		dataLines     []string
+		eventData     strings.Builder
+		eventBytes    int
+		readErr       error
 		usage         gateway.UsageTokens
 		usageReported bool
 		eventAt       time.Time
@@ -57,6 +59,14 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 		sawDeltaText  bool
 	)
 
+	capture := func(dst *strings.Builder, text string) {
+		if contentBuf.Len()+reasoningBuf.Len()+len(text) > MaxCaptureBytes {
+			readErr = errCaptureLimit
+			return
+		}
+		dst.WriteString(text)
+	}
+
 	markOutput := func() {
 		if deltaCount == 0 {
 			firstOutput = eventAt
@@ -66,13 +76,11 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 	}
 
 	flushEvent := func() {
-		if len(dataLines) == 0 && eventName == "" {
-			return
-		}
-		data := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		data := strings.TrimSpace(eventData.String())
 		ev := strings.ToLower(strings.TrimSpace(eventName))
 		eventName = ""
-		dataLines = dataLines[:0]
+		eventData.Reset()
+		eventBytes = 0
 		if data == "" {
 			return
 		}
@@ -110,12 +118,12 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 						firstVisible = eventAt
 					}
 					sawDeltaText = true
-					contentBuf.WriteString(delta)
+					capture(&contentBuf, delta)
 				}
 			case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 				if delta, _ := obj["delta"].(string); delta != "" {
 					markOutput()
-					reasoningBuf.WriteString(delta)
+					capture(&reasoningBuf, delta)
 				}
 			case "response.completed", "response.done":
 				respObj, _ := obj["response"].(map[string]any)
@@ -124,7 +132,7 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 					status = strings.ToLower(strings.TrimSpace(asString(respObj["status"])))
 					if !sawDeltaText {
 						if txt := extractResponsesOutputText(respObj); txt != "" {
-							contentBuf.WriteString(txt)
+							capture(&contentBuf, txt)
 						}
 					}
 				}
@@ -162,12 +170,12 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 							if firstVisible.IsZero() {
 								firstVisible = eventAt
 							}
-							contentBuf.WriteString(txt)
+							capture(&contentBuf, txt)
 						}
 					case "thinking_delta":
 						if txt := asString(deltaObj["thinking"]); txt != "" {
 							markOutput()
-							reasoningBuf.WriteString(txt)
+							capture(&reasoningBuf, txt)
 						}
 					}
 				}
@@ -213,9 +221,9 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 							if content != "" && firstVisible.IsZero() {
 								firstVisible = eventAt
 							}
-							contentBuf.WriteString(content)
-							reasoningBuf.WriteString(reasoningContent)
-							reasoningBuf.WriteString(reasoning)
+							capture(&contentBuf, content)
+							capture(&reasoningBuf, reasoningContent)
+							capture(&reasoningBuf, reasoning)
 						}
 					}
 				}
@@ -223,25 +231,46 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 		}
 	}
 
-	for sc.Scan() {
+	for readErr == nil && sc.Scan() {
 		line := strings.TrimRight(sc.Text(), "\r")
 		if line == "" {
 			flushEvent()
 			continue
 		}
+		if len(line) > maxSSEEventBytes {
+			readErr = errSSELimit
+			break
+		}
 		if strings.HasPrefix(line, ":") {
 			continue
+		}
+		// 同一事件可以有多行 data，不能只依赖 Scanner 的单行上限。
+		eventBytes += len(line)
+		if eventBytes > maxSSEEventBytes {
+			readErr = errSSELimit
+			break
 		}
 		if strings.HasPrefix(line, "event:") {
 			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			if eventData.Len() > 0 {
+				eventData.WriteByte('\n')
+			}
+			eventData.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 			eventAt = reader.receivedAt
 		}
 	}
-	flushEvent()
+	if readErr == nil {
+		readErr = sc.Err()
+		if errors.Is(readErr, bufio.ErrTooLong) {
+			readErr = errSSELimit
+		}
+	}
+	if readErr == nil {
+		flushEvent()
+	}
 	var firstTokenMS, generationMS int64
 	if !buffered && deltaCount > 0 {
 		firstTokenMS = max(1, firstOutput.Sub(started).Milliseconds())
@@ -252,18 +281,18 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 	// A body delivered in one read has no observable text-to-end interval.
 	// Keep the established TTFT and TPS fields for the other detectors.
 	streamBuffered := buffered || (deltaCount > 0 && firstOutput.Equal(eventAt))
-	if err := sc.Err(); err != nil {
+	if readErr != nil {
 		res := &Response{
 			Content:        contentBuf.String(),
 			Reasoning:      reasoningBuf.String(),
 			LatencyMS:      time.Since(started).Milliseconds(),
 			FirstTokenMS:   firstTokenMS,
 			StreamBuffered: streamBuffered,
-			ErrorClass:     classifyTransportError(err),
-			ErrorMessage:   truncateString(err.Error(), 500),
+			ErrorClass:     classifyTransportError(readErr),
+			ErrorMessage:   truncateString(readErr.Error(), 500),
 		}
 		res.setUsage(usage, usageReported)
-		return res, err
+		return res, readErr
 	}
 
 	content, inlineReasoning := stripThinkTags(contentBuf.String())
@@ -476,9 +505,13 @@ func (r *Response) setUsage(u gateway.UsageTokens, reported bool) {
 	r.ReasoningTokens = u.ReasoningTokens
 }
 
-func looksLikeSSE(raw []byte) bool {
-	trimmed := bytes.TrimSpace(raw)
-	return bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("event:"))
+func looksLikeSSE(prefix []byte) bool {
+	for _, field := range []string{"data:", "event:", ":", "id:", "retry:"} {
+		if bytes.HasPrefix(prefix, []byte(field)) {
+			return true
+		}
+	}
+	return false
 }
 
 func classifyHTTPStatus(code int) string {
@@ -501,6 +534,9 @@ func classifyHTTPStatus(code int) string {
 func classifyTransportError(err error) string {
 	if err == nil {
 		return ErrorClassOK
+	}
+	if errors.Is(err, errLocalLimit) {
+		return ErrorClassLocalLimit
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return ErrorClassTimeout
