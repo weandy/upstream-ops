@@ -1145,7 +1145,14 @@ export interface PromptCacheRunDetail {
   rounds: PromptCacheRoundDetail[]
 }
 
-export interface ProbeTarget {
+interface ProbeTargetPricing {
+  price_multiplier?: number
+  recharge_rate?: number
+  recharge_rate_mode?: "auto" | "manual"
+  readonly recharge_rate_synced_at?: string
+}
+
+export interface ProbeTarget extends ProbeTargetPricing {
   id: number
   name: string
   slug: string
@@ -1167,12 +1174,13 @@ export interface ProbeTarget {
   sort_order: number
   enabled: boolean
   embed_visible: boolean
+  tags?: string[]
   notes?: string
   created_at: string
   updated_at: string
 }
 
-export interface ProbeTargetInput {
+export interface ProbeTargetInput extends ProbeTargetPricing {
   name: string
   slug?: string
   family: ProbeFamily
@@ -1191,6 +1199,7 @@ export interface ProbeTargetInput {
   sort_order: number
   enabled: boolean
   embed_visible: boolean
+  tags?: string[]
   notes?: string
 }
 

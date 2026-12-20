@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent } from "react"
 import { toast } from "sonner"
 import { KeyRound, Loader2 } from "lucide-react"
 import {
@@ -14,6 +14,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
+import { TagsInput } from "@/components/ui/tags-input"
 import {
   Select,
   SelectContent,
@@ -23,6 +24,7 @@ import {
 } from "@/components/ui/select"
 import { apiFetch } from "@/lib/api"
 import { useChannels } from "@/lib/queries"
+import { effectiveMultiplier, formatMultiplierBadge } from "@/lib/target-pricing"
 import type {
   ChannelAPIKeyGroup,
   ProbeAPIKeySource,
@@ -61,7 +63,16 @@ interface FormState {
   sort_order: string
   enabled: boolean
   embed_visible: boolean
+  price_multiplier: string
+  recharge_rate: string
+  recharge_rate_mode: "auto" | "manual"
+  tags: string[]
+  tag_input: string
   notes: string
+}
+
+function normalizeTags(tags: string[]) {
+  return [...new Set(tags.map((tag) => tag.trim()).filter(Boolean))]
 }
 
 function initialForm(t?: ProbeTarget | null): FormState {
@@ -85,6 +96,11 @@ function initialForm(t?: ProbeTarget | null): FormState {
       sort_order: "0",
       enabled: true,
       embed_visible: false,
+      price_multiplier: "",
+      recharge_rate: "1",
+      recharge_rate_mode: "auto",
+      tags: [],
+      tag_input: "",
       notes: "",
     }
   }
@@ -108,6 +124,11 @@ function initialForm(t?: ProbeTarget | null): FormState {
     sort_order: String(t.sort_order ?? 0),
     enabled: Boolean(t.enabled),
     embed_visible: Boolean(t.embed_visible),
+    price_multiplier: t.price_multiplier ? String(t.price_multiplier) : "",
+    recharge_rate: String(t.recharge_rate && t.recharge_rate > 0 ? t.recharge_rate : 1),
+    recharge_rate_mode: t.recharge_rate_mode ?? "auto",
+    tags: t.tags ?? [],
+    tag_input: "",
     notes: t.notes || "",
   }
 }
@@ -139,6 +160,18 @@ export function TargetFormDialog({
   const [ensuringKey, setEnsuringKey] = useState(false)
   const [keyHint, setKeyHint] = useState(target?.api_key_hint || "")
   const [error, setError] = useState<string | null>(null)
+  const [fetchingRate, setFetchingRate] = useState(false)
+  const rateRequest = useRef<AbortController | null>(null)
+  const channel = form.source_kind === "channel"
+    ? channels.data?.find((c) => c.id === Number(form.channel_id))
+    : undefined
+  const rateBaseURL = form.base_url.trim() || channel?.site_url || ""
+  const multiplier = effectiveMultiplier(Number(form.price_multiplier), Number(form.recharge_rate))
+
+  useEffect(() => {
+    setFetchingRate(false)
+    return () => rateRequest.current?.abort()
+  }, [open, target, rateBaseURL, form.proxy_enabled])
 
   useEffect(() => {
     if (open) {
@@ -170,6 +203,47 @@ export function TargetFormDialog({
       cancelled = true
     }
   }, [open, form.source_kind, form.channel_id])
+
+  async function fetchRate(mode: FormState["recharge_rate_mode"]) {
+    rateRequest.current?.abort()
+    const controller = new AbortController()
+    rateRequest.current = controller
+    const previous = mode === "auto" ? target?.recharge_rate : Number(form.recharge_rate)
+    const fallback = previous && previous > 0 ? previous : 1
+    setForm((prev) => ({ ...prev, recharge_rate_mode: mode, recharge_rate: String(fallback) }))
+    if (!rateBaseURL) {
+      toast.info("请先填写 Base URL 或选择监控渠道")
+      return
+    }
+    setFetchingRate(true)
+    try {
+      const result = await apiFetch<{ found: boolean; rate: number }>(
+        "/intelligence/targets/detect-recharge-rate",
+        {
+          method: "POST",
+          signal: controller.signal,
+          body: JSON.stringify({ base_url: rateBaseURL, proxy_enabled: form.proxy_enabled }),
+        },
+      )
+      if (controller.signal.aborted) return
+      if (!result.found) {
+        toast.info(`上游未提供有效汇率，沿用 ${fallback}`)
+        return
+      }
+      setForm((prev) => ({ ...prev, recharge_rate: String(result.rate) }))
+      toast.success(`最新充值汇率为 ${result.rate}`)
+    } catch (err) {
+      if (!controller.signal.aborted) toast.error(err instanceof Error ? err.message : "拉取汇率失败")
+    } finally {
+      if (!controller.signal.aborted) setFetchingRate(false)
+    }
+  }
+
+  function setManualRate(value: string) {
+    rateRequest.current?.abort()
+    setFetchingRate(false)
+    setForm({ ...form, recharge_rate_mode: "manual", recharge_rate: value })
+  }
 
   async function handleEnsureKey() {
     if (!target) return
@@ -219,6 +293,16 @@ export function TargetFormDialog({
       }
     }
 
+    const tags = normalizeTags([...form.tags, form.tag_input])
+    if (tags.length > 8 || tags.some((tag) => Array.from(tag).length > 32)) {
+      setError("最多添加 8 个标签，每个标签不超过 32 个字符")
+      return
+    }
+    if (form.recharge_rate_mode === "manual" && !(Number(form.recharge_rate) > 0)) {
+      setError("手动充值汇率必须大于 0")
+      return
+    }
+
     const payload: ProbeTargetInput = {
       name: form.name.trim(),
       slug: form.slug.trim() || undefined,
@@ -243,6 +327,10 @@ export function TargetFormDialog({
       sort_order: Number(form.sort_order || 0),
       enabled: form.enabled,
       embed_visible: form.embed_visible,
+      price_multiplier: Number(form.price_multiplier),
+      recharge_rate: Number(form.recharge_rate),
+      recharge_rate_mode: form.recharge_rate_mode,
+      tags,
       notes: form.notes.trim() || undefined,
     }
 
@@ -720,6 +808,88 @@ export function TargetFormDialog({
             </div>
           </div>
 
+          <section className="space-y-3 rounded-lg border border-border p-3" aria-labelledby="pt-pricing">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 id="pt-pricing" className="text-sm font-medium">价格倍率与标签</h3>
+              <output className="text-xs font-medium tabular-nums text-muted-foreground">
+                对比官方：{multiplier === null ? "未配置" : formatMultiplierBadge(multiplier)}
+              </output>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="pt-price">站内倍率</Label>
+                <Input
+                  id="pt-price"
+                  type="number"
+                  step="any"
+                  min="0"
+                  placeholder="如 0.02"
+                  value={form.price_multiplier}
+                  onChange={(e) => setForm({ ...form, price_multiplier: e.target.value })}
+                  disabled={submitting}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="pt-rate">充值汇率</Label>
+                <Input
+                  id="pt-rate"
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={form.recharge_rate}
+                  onChange={(e) => setManualRate(e.target.value)}
+                  disabled={submitting}
+                />
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant={form.recharge_rate_mode === "auto" ? "secondary" : "outline"}
+                aria-pressed={form.recharge_rate_mode === "auto"}
+                onClick={() => fetchRate("auto")}
+                disabled={submitting || fetchingRate}
+              >
+                自动同步
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={form.recharge_rate_mode === "manual" ? "secondary" : "outline"}
+                aria-pressed={form.recharge_rate_mode === "manual"}
+                onClick={() => setManualRate(form.recharge_rate)}
+                disabled={submitting}
+              >
+                手动指定
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="ml-auto"
+                onClick={() => fetchRate(form.recharge_rate_mode)}
+                disabled={submitting || fetchingRate}
+              >
+                {fetchingRate && <Loader2 className="size-3.5 animate-spin" />}
+                拉取最新汇率
+              </Button>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="pt-tags">标签</Label>
+              <TagsInput
+                id="pt-tags"
+                tags={form.tags}
+                input={form.tag_input}
+                maxLength={32}
+                normalizeTags={normalizeTags}
+                onChange={(tags, tag_input) => setForm({ ...form, tags, tag_input })}
+                disabled={submitting}
+              />
+              <p className="text-[11px] text-muted-foreground">回车或逗号确认，最多 8 个，每个不超过 32 个字符</p>
+            </div>
+          </section>
+
           <div className="space-y-1.5">
             <Label htmlFor="pt-notes">备注（仅内部可见）</Label>
             <Textarea
@@ -747,7 +917,7 @@ export function TargetFormDialog({
             >
               取消
             </Button>
-            <Button type="submit" disabled={submitting}>
+            <Button type="submit" disabled={submitting || fetchingRate}>
               {submitting ? "保存中..." : "保存目标"}
             </Button>
           </DialogFooter>

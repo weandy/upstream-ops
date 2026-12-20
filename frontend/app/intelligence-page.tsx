@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useConfirm } from "@/components/ui/confirm-dialog"
 import { apiFetch } from "@/lib/api"
 import {
@@ -30,6 +31,12 @@ import {
   runIntelligenceManualJob,
 } from "@/lib/intelligence-run"
 import { formatDurationMS, relativeTime } from "@/lib/format"
+import {
+  compareTargetPricing,
+  effectiveMultiplier,
+  formatMultiplierBadge,
+  formatPricingTooltip,
+} from "@/lib/target-pricing"
 import {
   useChannels,
   useIntelligenceDetectors,
@@ -70,6 +77,8 @@ export default function IntelligencePage() {
   const [familyFilter, setFamilyFilter] = useState<ProbeFamily | "all">("all")
   const [statusFilter, setStatusFilter] = useState<"all" | "enabled" | "disabled">("all")
   const [onlyAlert, setOnlyAlert] = useState(false)
+  const [tagFilter, setTagFilter] = useState("")
+  const [sortByPrice, setSortByPrice] = useState(false)
   const [viewMode, setViewMode] = useState<"list" | "compare">("list")
 
   const [formOpen, setFormOpen] = useState(false)
@@ -171,9 +180,34 @@ export default function IntelligencePage() {
     }
   }, [targets, overviews])
 
+  const tags = useMemo(() => [...new Set(targets.flatMap((t) => t.tags ?? []))], [targets])
+  const activeTag = tags.includes(tagFilter) ? tagFilter : ""
+
+  function renderTag(tag: string, compact = false) {
+    const selected = activeTag === tag
+    const variant = compact ? "secondary" : "outline"
+    return (
+      <Button
+        key={tag}
+        type="button"
+        variant={selected ? "default" : variant}
+        className={cn(
+          "max-w-full rounded-full",
+          compact ? "h-5 px-2 text-[11px]" : "h-6 px-2.5 text-xs",
+        )}
+        aria-pressed={selected}
+        onClick={() => setTagFilter(selected ? "" : tag)}
+        title={tag}
+      >
+        <span className="truncate">{tag}</span>
+      </Button>
+    )
+  }
+
   const filteredTargets = useMemo(() => {
     const q = search.trim().toLowerCase()
-    return targets.filter((t) => {
+    const result = targets.filter((t) => {
+      if (activeTag && !t.tags?.includes(activeTag)) return false
       if (familyFilter !== "all" && t.family !== familyFilter) return false
       if (statusFilter === "enabled" && !t.enabled) return false
       if (statusFilter === "disabled" && t.enabled) return false
@@ -198,7 +232,8 @@ export default function IntelligencePage() {
       }
       return true
     })
-  }, [targets, familyFilter, statusFilter, search, onlyAlert, overviews, channelNameMap])
+    return sortByPrice ? result.sort(compareTargetPricing) : result
+  }, [targets, familyFilter, statusFilter, search, onlyAlert, overviews, channelNameMap, activeTag, sortByPrice])
 
   async function handleToggleEnabled(target: ProbeTarget, nextEnabled: boolean) {
     setTogglingTargetIDs((prev) => {
@@ -471,6 +506,17 @@ export default function IntelligencePage() {
           >
             仅看异常
           </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={sortByPrice ? "default" : "outline"}
+            className="h-7 px-2.5 text-xs"
+            aria-pressed={sortByPrice}
+            title="按对比官方倍率从低到高排列，未配置的排在末尾"
+            onClick={() => setSortByPrice((v) => !v)}
+          >
+            按倍率排序
+          </Button>
         </div>
         <div className="relative w-full sm:w-64">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -482,6 +528,13 @@ export default function IntelligencePage() {
           />
         </div>
       </div>
+
+      {tags.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs text-muted-foreground">标签</span>
+          {tags.map((tag) => renderTag(tag))}
+        </div>
+      )}
 
       {/* 目标列表 */}
       {overviewsQuery.loading && targets.length === 0 ? (
@@ -523,6 +576,7 @@ export default function IntelligencePage() {
         <div className="space-y-3">
           {filteredTargets.map((target) => {
             const ov = overviews[target.id]
+            const multiplier = effectiveMultiplier(target.price_multiplier, target.recharge_rate)
             const family = FAMILY_META[target.family] ?? FAMILY_META.other
             const enabledCfgs = (ov?.detector_configs ?? []).filter(
               (c) => c.enabled,
@@ -571,6 +625,16 @@ export default function IntelligencePage() {
                         <span className="truncate text-sm font-semibold text-foreground" title={target.name}>
                           {target.name}
                         </span>
+                        {multiplier !== null && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Badge variant="secondary" tabIndex={0} className="cursor-help px-1.5 text-[11px] tabular-nums">
+                                {formatMultiplierBadge(multiplier)}
+                              </Badge>
+                            </TooltipTrigger>
+                            <TooltipContent>{formatPricingTooltip(target)}</TooltipContent>
+                          </Tooltip>
+                        )}
                         {!target.enabled ? (
                           <Badge variant="secondary" className="text-[10px]">
                             已停用
@@ -620,6 +684,16 @@ export default function IntelligencePage() {
                           ) : null}
                         </div>
                       ) : null}
+                      {!!target.tags?.length && (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {target.tags.map((tag) => renderTag(tag, true))}
+                        </div>
+                      )}
+                      {target.notes && (
+                        <p className="truncate text-xs text-muted-foreground" title={target.notes}>
+                          {target.notes}
+                        </p>
+                      )}
                     </div>
 
                     {/* 中部：4 项性能指标 + 略加宽的等高 60 分钟胶囊条 */}
