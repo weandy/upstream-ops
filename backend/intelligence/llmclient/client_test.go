@@ -835,6 +835,46 @@ func TestCompleteHonorsTimeoutAndParentCancellationDuringStreamRead(t *testing.T
 	}
 }
 
+func TestCompleteAcceptEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		extra map[string]string
+		want  string
+	}{
+		{nil, "identity"},
+		{map[string]string{"accept-encoding": "gzip"}, "gzip"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("Accept-Encoding"); got != tc.want {
+					t.Errorf("Accept-Encoding = %q, want %q", got, tc.want)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+			if _, err := New().Complete(context.Background(), Request{BaseURL: srv.URL, Model: "test", ExtraHeaders: tc.extra}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestStreamBufferedWithDelayedTerminalEvents(t *testing.T) {
+	const delta = `data: {"type":"response.output_text.delta","delta":"abc"}` + "\n\n"
+	const tail = `data: {"type":"response.completed","response":{"status":"completed"}}` + "\n\ndata: [DONE]\n\n"
+	body, writer := io.Pipe()
+	go func() {
+		defer writer.Close()
+		io.WriteString(writer, delta+delta)
+		time.Sleep(500 * time.Millisecond)
+		io.WriteString(writer, tail)
+	}()
+	res, err := readSSEStream(body, storage.ProbeProtocolOpenAIResponses, time.Now(), false)
+	if err != nil || !res.Complete || res.Content != "abcabc" || res.VisibleChunkCount != 1 || !res.StreamBuffered {
+		t.Fatalf("delayed terminal events: %+v err=%v", res, err)
+	}
+}
+
 func TestVisibleStreamThroughput(t *testing.T) {
 	const delta = `data: {"choices":[{"delta":{"content":"abcd"}}]}` + "\n\n"
 	for _, reasoning := range []int{0, 80} {
@@ -876,9 +916,9 @@ func TestRejectUnreliableThroughput(t *testing.T) {
 		{"estimated_usage", 200, 3, 0, 0, false},
 		{"hidden_reasoning_unsplit", 200, 3, 27, 27, false},
 	} {
-		start := time.Now()
-		res := &Response{Complete: true, Content: "some streamed text", OutputTokens: tc.output, ReasoningTokens: tc.reasoning,
-			StreamBuffered: tc.buffered, FirstVisibleAt: start, LastVisibleAt: start.Add(time.Duration(tc.spanMS) * time.Millisecond), VisibleChunkCount: tc.chunks, FirstVisibleBytes: 4}
+		res := responseFromReads(100, tc.output, uniformReads(tc.chunks, int64(tc.spanMS)*1000))
+		res.ReasoningTokens = tc.reasoning
+		res.StreamBuffered = tc.buffered
 		finalizeResponseMetrics(res)
 		if res.TPS != 0 || res.TPSInvalidReason != tc.reason {
 			t.Errorf("want %s got %+v", tc.reason, res)
@@ -886,42 +926,45 @@ func TestRejectUnreliableThroughput(t *testing.T) {
 	}
 }
 
+func TestShortUniformStream120TPS(t *testing.T) {
+	res := replayReads(1200, 25, uniformReads(25, 200_000))
+	if res.Peak200Ratio != 1 || res.StreamVerdict != "genuine_sse" || res.TPSQuality != "normal" || res.TPS != 120 || res.TPSInvalidReason != "" {
+		t.Fatalf("short uniform stream: %+v", res)
+	}
+}
+
 func TestVisibleCadence(t *testing.T) {
+	delayed := []visibleRead{{0, 3}, {4_000, 3}, {8_000, 3}, {24_000, 3}, {28_000, 3}, {32_000, 3}, {36_000, 3}, {40_000, 4}}
+	dominant := uniformReads(6, 60_000)
+	dominant[2].visBytes = 20
+	largeFirst := uniformReads(6, 200_000)
+	largeFirst[0].visBytes = 3
+	largeFirst[5].visBytes = 3
 	for _, tc := range []struct {
-		name                           string
-		tokens, chunks, first, largest int
-		spanUS, ttft                   int64
-		wantRate                       float64
-		quality, reason                string
+		name            string
+		tokens          int
+		reads           []visibleRead
+		ttft            int64
+		wantRate        float64
+		quality, reason string
 	}{
-		{"fast", 25, 8, 3, 4, 48000, 200, 22e6 / 48000, "normal", ""},
-		{"fractional ms", 25, 8, 3, 4, 48512, 200, 22e6 / 48512, "normal", ""},
-		{"short flush", 27, 3, 1, 13, 9000, 100, 0, "low", "suspect_buffered"},
-		{"two reads", 25, 2, 1, 24, 50000, 100, 0, "low", "too_few_chunks"},
-		{"delayed burst", 25, 8, 3, 4, 40000, 1200, 0, "low", "suspect_buffered"},
-		{"dominant read", 25, 6, 1, 20, 60000, 200, 0, "low", "suspect_buffered"},
-		{"benchmark", 140, 70, 2, 2, 345000, 1200, 0, "low", "insufficient_steady_window"},
-		{"insufficient after first", 10, 6, 3, 3, 200000, 100, 0, "low", "too_few_tokens"},
+		{"fast", 25, uniformReads(8, 48_000), 200, 22e6 / 48_000, "normal", ""},
+		{"fractional ms", 25, uniformReads(8, 48_512), 200, 22e6 / 48_512, "normal", ""},
+		{"short flush", 27, uniformReads(3, 9_000), 100, 0, "low", "suspect_buffered"},
+		{"two reads", 25, []visibleRead{{0, 1}, {50_000, 24}}, 100, 0, "low", "too_few_chunks"},
+		{"delayed burst", 25, delayed, 1200, 0, "low", "suspect_buffered"},
+		{"dominant read", 25, dominant, 200, 0, "low", "span_too_short"},
+		{"benchmark", 140, uniformReads(70, 345_000), 1200, 0, "low", "insufficient_steady_window"},
+		{"insufficient after first", 10, largeFirst, 100, 0, "low", "too_few_tokens"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			start := time.Now()
-			res := &Response{
-				Complete: true, OutputTokens: tc.tokens + 5, ReasoningTokens: 5,
-				Content: strings.Repeat("x", tc.tokens), FirstVisibleTextMS: tc.ttft,
-				FirstVisibleAt: start, LastVisibleAt: start.Add(time.Duration(tc.spanUS) * time.Microsecond),
-				VisibleChunkCount: tc.chunks, FirstVisibleBytes: tc.first, MaxVisibleChunkBytes: tc.largest,
-			}
-			if tc.name == "dominant read" {
-				res.Peak200Ratio = 1
-			}
+			res := replayReads(tc.ttft, tc.tokens, tc.reads)
 			if tc.name == "delayed burst" {
-				res.summarizeGaps([]int64{4000, 4000, 16000, 4000, 4000, 4000, 4000})
 				if res.Sub5msBurstRatio != 6.0/7 || res.ITLP50MS != 4 || res.MaxGapUS != 16000 {
 					t.Fatal(res)
 				}
 			}
-			finalizeResponseMetrics(res)
-			if res.VisibleSpanUS != tc.spanUS || res.VisibleTokens != tc.tokens || res.TPS != tc.wantRate || res.TPSQuality != tc.quality || res.TPSInvalidReason != tc.reason {
+			if res.VisibleSpanUS != tc.reads[len(tc.reads)-1].relUS || res.VisibleTokens != tc.tokens || res.TPS != tc.wantRate || res.TPSQuality != tc.quality || res.TPSInvalidReason != tc.reason {
 				t.Fatalf("unexpected measurement: %+v", res)
 			}
 			if tc.wantRate > 0 && res.StreamVerdict != "genuine_sse" || tc.reason == "suspect_buffered" && res.StreamVerdict != tc.reason {

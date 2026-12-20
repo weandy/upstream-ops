@@ -113,7 +113,7 @@ func (a *speedAccumulator) add(s storage.ProbeLivenessSample) {
 	case s.TPSInvalidReason == "insufficient_steady_window":
 		a.SpeedInsufficientSteadyCount++
 	}
-	if s.VisibleTokens > 0 && s.LatencyMS > 0 {
+	if s.VisibleTokens > 0 && s.LatencyMS > 0 && s.TPSInvalidReason != "hidden_reasoning_unsplit" {
 		a.e2e = append(a.e2e, float64(s.VisibleTokens)*1000/float64(s.LatencyMS))
 	}
 	if s.FirstTokenMS > 0 {

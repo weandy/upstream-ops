@@ -22,6 +22,7 @@ export function speedTimeRange(period: string, now = new Date()) {
 
 export function referenceTPS(sample: Pick<ProbeLivenessSample, "success" | "visible_tokens" | "latency_ms" | "usage_estimated" | "tps_invalid_reason">) {
   if (!sample.success || !sample.visible_tokens || sample.visible_tokens < 0 || sample.latency_ms <= 0) return ""
+  if (sample.tps_invalid_reason === "hidden_reasoning_unsplit") return ""
   const estimated = sample.usage_estimated || sample.tps_invalid_reason === "estimated_usage"
   return (estimated ? "约 " : "") + (sample.visible_tokens * 1000 / sample.latency_ms).toFixed(1)
 }

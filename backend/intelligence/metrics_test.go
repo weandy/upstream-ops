@@ -318,6 +318,20 @@ func TestSpeedSummaryAndTrendIsolation(t *testing.T) {
 	}
 }
 
+func TestSpeedE2EExcludesUnsplitReasoning(t *testing.T) {
+	now := time.Now().UTC()
+	samples := []storage.ProbeLivenessSample{
+		{ObservedAt: now, ProbeKind: storage.ProbeKindSpeed, Success: true, VisibleTokens: 200, LatencyMS: 4000},
+		{ObservedAt: now, ProbeKind: storage.ProbeKindSpeed, Success: true, VisibleTokens: 900, LatencyMS: 1000, TPSInvalidReason: "hidden_reasoning_unsplit"},
+	}
+	perf, _ := AggregateLiveness(samples, now, time.Minute)
+	_, _, points := AggregatePerformanceTrend(samples, "6h", now)
+	last := points[len(points)-1]
+	if perf.SpeedSuccess != 2 || perf.SpeedE2ETPSP50 != 50 || last.SpeedE2ETPSP50 != 50 {
+		t.Fatalf("summary %+v trend %+v", perf.SpeedSummary, last.SpeedSummary)
+	}
+}
+
 func TestSpeedQualityIndependentOfLiveness(t *testing.T) {
 	now := time.Now().UTC()
 	samples := []storage.ProbeLivenessSample{

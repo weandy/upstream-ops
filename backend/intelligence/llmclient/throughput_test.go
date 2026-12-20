@@ -9,6 +9,12 @@ import (
 
 // 用相对到达时间回放，不依赖网络、调度精度或原文。
 func replayReads(firstMS int64, tokens int, reads []visibleRead) *Response {
+	res := responseFromReads(firstMS, tokens, reads)
+	finalizeResponseMetrics(res)
+	return res
+}
+
+func responseFromReads(firstMS int64, tokens int, reads []visibleRead) *Response {
 	start := time.UnixMilli(firstMS)
 	res := &Response{
 		Complete: true, OutputTokens: tokens, FirstVisibleTextMS: firstMS,
@@ -25,14 +31,13 @@ func replayReads(firstMS int64, tokens int, reads []visibleRead) *Response {
 	}
 	res.Content = strings.Repeat("x", res.VisibleBytes)
 	res.summarizeGaps(gaps)
-	finalizeResponseMetrics(res)
 	return res
 }
 
 func uniformReads(count int, spanUS int64) []visibleRead {
 	reads := make([]visibleRead, count)
 	for i := range reads {
-		reads[i] = visibleRead{int64(i) * spanUS / int64(count-1), 1}
+		reads[i] = visibleRead{int64(i) * spanUS / int64(max(1, count-1)), 1}
 	}
 	return reads
 }
@@ -67,6 +72,16 @@ func TestWaterfallMissingUsage(t *testing.T) {
 	res := replayReads(15370, 0, uniformReads(392, 83_330))
 	if res.StreamVerdict != "suspect_buffered" || res.TPSInvalidReason != "estimated_usage" || res.TPS != 0 || res.Peak200Ratio != 1 {
 		t.Fatalf("missing usage: %+v", res)
+	}
+}
+
+func TestEstimatedUsagePeakThreshold(t *testing.T) {
+	for _, size := range []int{399, 400} {
+		reads := []visibleRead{{0, 20}, {100_000, 300}, {200_000, 20}, {300_000, size - 340}}
+		res := replayReads(900, 0, reads)
+		if res.TPSInvalidReason != "estimated_usage" || res.Peak200Ratio < 0.80 || (res.StreamVerdict == "suspect_buffered") != (size >= 400) {
+			t.Fatalf("%d bytes: %+v", size, res)
+		}
 	}
 }
 
@@ -119,22 +134,54 @@ func TestSteadyThroughput260Words(t *testing.T) {
 }
 
 func TestSteadyThroughputHighSpeedBatched(t *testing.T) {
-	// 复现 6.3-astra 实测高速微批真流式：300 个可见 token，总跨度 1.6s，每 ~160ms 稳定吐一批，中段 7 个 100ms 桶、Peak200 ~20%。
+	// 300 个可见 token，每 160ms 到达一批，中段第 3 至 10 批占 8 个活跃桶。
 	reads := uniformReads(11, 1_600_000)
 	res := replayReads(12_000, 300, reads)
 	if res.StreamVerdict != "genuine_sse" || res.TPSQuality != "high" || res.TPSInvalidReason != "" ||
-		res.Peak200Ratio >= 0.50 || res.SteadyActiveBuckets < 5 || res.TPS < 160 || res.TPS > 200 {
+		res.Peak200Ratio >= 0.50 || res.SteadyActiveBuckets != 8 || res.TPS < 160 || res.TPS > 200 {
 		t.Fatalf("high-speed batched stream: %+v", res)
 	}
 }
 
+func TestSteadyThroughput500TPS(t *testing.T) {
+	for _, tokens := range []int{300, 350} {
+		res := replayReads(900, tokens, uniformReads(tokens, int64(tokens-1)*2_000))
+		if res.StreamVerdict != "genuine_sse" || res.TPSQuality != "high" || res.TPSInvalidReason != "" || math.Abs(res.TPS-500) > 0.1 {
+			t.Fatalf("%d tokens at 500 tok/s: %+v", tokens, res)
+		}
+	}
+}
+
+func TestSteadyThroughputLargeEndpoints(t *testing.T) {
+	reads := []visibleRead{{0, 148}, {250_000, 1}, {500_000, 2}, {750_000, 1}, {1_000_000, 148}}
+	res := replayReads(900, 300, reads)
+	if res.steadyInnerRatio != 4.0/300 || res.Peak200Ratio >= 0.50 || res.TPSInvalidReason != "insufficient_steady_window" || res.TPS != 0 {
+		t.Fatalf("large endpoints: %+v", res)
+	}
+}
+
+func TestSteadyThroughputPartiallyBuffered(t *testing.T) {
+	// 复现 #13 R1 的集中度、总跨度和稳态跨度。
+	reads := []visibleRead{{0, 150}, {101_000, 100}, {180_000, 415}, {225_000, 20}, {310_000, 65}, {377_000, 110}, {527_000, 140}}
+	res := replayReads(900, 300, reads)
+	if res.Peak200Ratio != 0.665 || res.VisibleSpanUS != 527_000 || res.SteadySpanUS != 276_000 ||
+		res.TPSInvalidReason != "insufficient_steady_window" || res.TPS != 0 {
+		t.Fatalf("partially buffered: %+v", res)
+	}
+}
+
 func TestSteadyWindowLimits(t *testing.T) {
+	boundary := []visibleRead{{0, 15}, {100_000, 23}, {220_000, 10}, {340_000, 10}, {460_000, 28}, {550_000, 14}}
+	accepted := replayReads(900, 100, boundary)
+	if accepted.TPSQuality != "high" || accepted.SteadySpanUS != 360_000 || accepted.SteadyActiveBuckets != 4 || accepted.steadyInnerRatio != 0.20 {
+		t.Fatalf("minimum steady window: %+v", accepted)
+	}
 	concentrated := uniformReads(101, 10_000_000)
 	concentrated[0].visBytes = 96 // 首个 200 ms 恰好占 98/196。
 	for _, reads := range [][]visibleRead{
-		uniformReads(100, 899_999),  // 总跨度不足 900ms
-		uniformReads(100, 950_000),  // 中段不足 650ms
-		uniformReads(4, 3_000_000),  // 中段活跃桶不足 5
+		uniformReads(100, 549_999), // 总跨度不足 550ms
+		uniformReads(101, 553_845), // 中段 359999 微秒
+		uniformReads(3, 3_000_000), // 中段活跃桶不足 4
 		concentrated,
 	} {
 		res := replayReads(900, 100, reads)

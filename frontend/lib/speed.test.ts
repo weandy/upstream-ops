@@ -22,6 +22,7 @@ test("端到端参考吞吐标明估算用量，缺失正文或耗时则留空",
   const sample = { success: true, visible_tokens: 200, latency_ms: 4000 }
   assert.equal(referenceTPS(sample), "50.0")
   assert.equal(referenceTPS({ ...sample, usage_estimated: true }), "约 50.0")
+  assert.equal(referenceTPS({ ...sample, tps_invalid_reason: "hidden_reasoning_unsplit" }), "")
   assert.equal(referenceTPS({ ...sample, success: false }), "")
   assert.equal(referenceTPS({ ...sample, latency_ms: 0 }), "")
   assert.equal(referenceTPS({ ...sample, visible_tokens: undefined }), "")

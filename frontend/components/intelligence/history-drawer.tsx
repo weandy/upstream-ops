@@ -325,7 +325,7 @@ export function HistoryDrawer({
             ) : null}
           </div>
           <SheetDescription>
-            轻量测活统计可用率与延迟。标准测速单独请求 250–270 词英文段落，按可见正文 20%–85% 区间计算稳态 TPS。
+            轻量测活统计可用率与延迟。标准测速单独请求 280–300 词英文段落，按可见正文 20%–85% 区间计算稳态 TPS。
           </SheetDescription>
 
           {perf ? (

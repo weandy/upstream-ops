@@ -80,6 +80,8 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 		eventAt                      time.Time
 		eventBatch, lastVisibleBatch int
 		firstOutput                  time.Time
+		firstOutputBatch             int
+		lastOutputBatch              int
 		res                          Response
 		gaps                         []int64
 		deltaCount                   int
@@ -100,7 +102,9 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 	markOutput := func() {
 		if deltaCount == 0 {
 			firstOutput = eventAt
+			firstOutputBatch = eventBatch
 		}
+		lastOutputBatch = eventBatch
 		deltaCount++
 	}
 
@@ -325,9 +329,8 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 	if !buffered && deltaCount > 0 {
 		firstTokenMS = max(1, firstOutput.Sub(started).Milliseconds())
 	}
-	// A body delivered in one read has no observable text-to-end interval.
-	// Keep the established TTFT and TPS fields for the other detectors.
-	streamBuffered := buffered || (deltaCount > 0 && firstOutput.Equal(eventAt))
+	// 仅比较输出所在的读取批次，后续用量和结束事件不延长输出跨度。
+	streamBuffered := buffered || (deltaCount > 0 && firstOutputBatch == lastOutputBatch)
 	res.summarizeGaps(gaps)
 	if readErr != nil {
 		res.Content = contentBuf.String()
@@ -507,10 +510,15 @@ func (res *Response) steadyThroughput() float64 {
 	res.SteadySpanUS = t85 - t20
 	// 对累计 token 阶梯函数做连续时间最小二乘拟合，同一时刻拆成多批不改变斜率。
 	lastBucket := int64(-1)
+	var innerBytes int
 	var weightedTokens float64
 	for _, read := range reads {
 		if read.relUS < t20 || read.relUS > t85 {
 			continue
+		}
+		// 窗口两端的批次权重为零，单独检查内部是否有足够正文参与拟合。
+		if read.relUS > t20 && read.relUS < t85 {
+			innerBytes += read.visBytes
 		}
 		if bucket := read.relUS / 100_000; bucket != lastBucket {
 			res.SteadyActiveBuckets++
@@ -522,6 +530,7 @@ func (res *Response) steadyThroughput() float64 {
 			weightedTokens += delta * u * (1 - u)
 		}
 	}
+	res.steadyInnerRatio = float64(innerBytes) / float64(res.VisibleBytes)
 	if res.SteadySpanUS == 0 {
 		return 0
 	}
@@ -557,7 +566,8 @@ func finalizeResponseMetrics(res *Response) {
 		return
 	}
 	// 即使用量缺失，读取时序仍能识别集中倾泻。缺测原因优先保留用量问题。
-	if res.Peak200Ratio >= 0.80 || (res.VisibleTokens >= 60 && span < 250_000) || span < 25_000 ||
+	longOutput := res.VisibleTokens >= 100 || (res.UsageEstimated && res.VisibleBytes >= 400)
+	if (longOutput && res.Peak200Ratio >= 0.80) || (res.VisibleTokens >= 60 && span < 250_000) || span < 25_000 ||
 		(res.VisibleChunkCount >= 6 && res.FirstVisibleTextMS >= 800 && span < 80_000 && res.Sub5msBurstRatio >= 0.80) {
 		res.StreamVerdict = "suspect_buffered"
 	}
@@ -569,7 +579,8 @@ func finalizeResponseMetrics(res *Response) {
 	case res.StreamVerdict == "suspect_buffered":
 		res.TPSInvalidReason = "suspect_buffered"
 	case res.VisibleTokens >= 100:
-		if res.Peak200Ratio >= 0.50 || span < 900_000 || res.SteadySpanUS < 650_000 || res.SteadyActiveBuckets < 5 {
+		if res.Peak200Ratio >= 0.50 || span < 550_000 || res.SteadySpanUS < 360_000 ||
+			res.SteadyActiveBuckets < 4 || res.steadyInnerRatio < 0.20 {
 			res.TPSInvalidReason = "insufficient_steady_window"
 			return
 		}

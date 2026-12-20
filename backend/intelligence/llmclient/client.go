@@ -159,7 +159,8 @@ type Response struct {
 	ErrorCode              string    `json:"-"`
 	RetryAfterSec          int       `json:"retry_after_sec,omitempty"`
 
-	visibleReads []visibleRead
+	visibleReads     []visibleRead
+	steadyInnerRatio float64
 }
 
 // Client 三协议流式客户端。
@@ -328,6 +329,7 @@ func (c *Client) Complete(ctx context.Context, req Request) (response *Response,
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream, application/json")
+	httpReq.Header.Set("Accept-Encoding", "identity")
 	applyAuthHeaders(httpReq, req.APIKey, req.AuthStyle, proto)
 	applyCommonHeaders(httpReq, req.UserAgent, req.ExtraHeaders)
 	if proto == storage.ProbeProtocolAnthropic && httpReq.Header.Get("anthropic-version") == "" {

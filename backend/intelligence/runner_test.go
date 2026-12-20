@@ -1134,7 +1134,7 @@ func TestIndependentSpeedSchedule(t *testing.T) {
 		t.Fatalf("want two independent requests, got %d", len(stub.reqs))
 	}
 	for _, req := range stub.reqs {
-		if req.Prompt != DefaultSpeedPrompt || !strings.Contains(req.Prompt, "250 to 270 English words") || req.MaxTokens != 2048 {
+		if req.Prompt != DefaultSpeedPrompt || !strings.Contains(req.Prompt, "280 to 300 English words") || req.MaxTokens != 2048 {
 			t.Fatal("unexpected speed request")
 		}
 	}
