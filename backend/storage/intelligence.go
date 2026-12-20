@@ -495,7 +495,7 @@ func (r *ProbeIntelligenceRuns) ListLatestByTargets(targetIDs []uint, detectorKe
 	if perGroupLimit <= 0 {
 		perGroupLimit = 1
 	}
-	const cols = "id, run_uuid, target_id, detector_key, model_name, reasoning_effort, status, summary, claimed_rank, top_candidate, latency_ms, first_token_ms, output_tokens, detail_json, error_message, shared_cache_key, reused_from_run_id, observed_at"
+	const cols = "id, run_uuid, target_id, detector_key, model_name, reasoning_effort, status, summary, claimed_rank, top_candidate, latency_ms, first_token_ms, output_tokens, reasoning_tokens, detail_json, error_message, shared_cache_key, reused_from_run_id, observed_at"
 	query := "SELECT " + cols + " FROM (" +
 		"SELECT " + cols + ", ROW_NUMBER() OVER (PARTITION BY target_id, detector_key ORDER BY observed_at DESC, id DESC) AS rn " +
 		"FROM probe_intelligence_runs WHERE target_id IN ? AND detector_key IN ?" +

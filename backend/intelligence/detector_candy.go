@@ -125,6 +125,7 @@ func (CandyDetector) Run(ctx context.Context, client LLMClient, req DetectorRunR
 		out.FirstTokenMS = resp.FirstTokenMS
 		out.LatencyMS = resp.LatencyMS
 		out.OutputTokens = resp.OutputTokens
+		out.ReasoningTokens = resp.ReasoningTokens
 		out.ErrorClass = resp.ErrorClass
 		out.RetryAfterSec = resp.RetryAfterSec
 	}

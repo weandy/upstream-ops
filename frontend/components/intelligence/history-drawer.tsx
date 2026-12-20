@@ -499,7 +499,7 @@ export function HistoryDrawer({
                         <p className="mt-1 font-mono text-[11px] text-muted-foreground">
                           模型：{r.model_name} · 首字：
                           {formatDurationMS(r.first_token_ms)} · 输出：
-                          {r.output_tokens} tokens
+                          {formatOutputTokensWithReasoning(r.output_tokens, r.reasoning_tokens)}
                         </p>
                         {r.error_message ? (
                           <pre className="mt-2 whitespace-pre-wrap rounded-md border border-rose-500/20 bg-rose-500/5 p-2 font-mono text-[11px] text-rose-700 dark:text-rose-300">
@@ -554,7 +554,7 @@ export function HistoryDrawer({
                           </span>
                         </div>
                         <p className="mt-1 font-mono text-[11px] text-muted-foreground">
-                          模型：{r.model_name} · 输出：{r.output_tokens} tokens
+                          模型：{r.model_name} · 输出：{formatOutputTokensWithReasoning(r.output_tokens, r.reasoning_tokens)}
                         </p>
                         {r.error_message ? (
                           <p className="mt-2 text-rose-600 dark:text-rose-400">
@@ -725,7 +725,7 @@ function RunRetestControls({
               {" "}{attempt.summary}
             </summary>
             <p className="mt-1 font-mono text-[11px] text-muted-foreground">
-              {attempt.model_name} · {formatDurationMS(attempt.latency_ms)} · {attempt.output_tokens} tokens
+              {attempt.model_name} · {formatDurationMS(attempt.latency_ms)} · {formatOutputTokensWithReasoning(attempt.output_tokens, attempt.reasoning_tokens)}
             </p>
             {attempt.error_message && <p className="mt-1 whitespace-pre-wrap">{attempt.error_message}</p>}
             {run.detector_key === "pelican" && attempt.status === "normal" && (
@@ -1030,7 +1030,7 @@ function PelicanDayGroupedGallery({
                                 </span>
                               </div>
                               <p className="truncate font-mono text-[11px] text-muted-foreground">
-                                {r.model_name} · {r.output_tokens} tokens
+                                {r.model_name} · {formatOutputTokensWithReasoning(r.output_tokens, r.reasoning_tokens)}
                               </p>
                               {renderRetest(r)}
                             </div>
@@ -1047,6 +1047,13 @@ function PelicanDayGroupedGallery({
       )}
     </div>
   )
+}
+
+function formatOutputTokensWithReasoning(outputTokens: number, reasoningTokens?: number): string {
+  if (reasoningTokens && reasoningTokens > 0) {
+    return `${outputTokens} tokens（思考 ${reasoningTokens}）`
+  }
+  return `${outputTokens} tokens`
 }
 
 function roundToneClass(tone: "emerald" | "amber" | "rose" | "muted"): string {

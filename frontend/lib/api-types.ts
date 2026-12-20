@@ -1240,6 +1240,7 @@ export interface ProbeLivenessSample {
   first_token_ms: number
   latency_ms: number
   output_tokens: number
+  reasoning_tokens?: number
   tps: number
   tps_invalid_reason?: string
   observed_at: string
@@ -1278,6 +1279,7 @@ export interface ProbeIntelligenceRun {
   latency_ms: number
   first_token_ms: number
   output_tokens: number
+  reasoning_tokens?: number
   detail_json?: string
   artifact_svg?: string
   error_message?: string
@@ -1308,6 +1310,7 @@ export interface DetectorRunResult {
   first_token_ms: number
   latency_ms: number
   output_tokens: number
+  reasoning_tokens?: number
   detail_json?: string
   error_message?: string
   liveness_sample?: ProbeLivenessSample

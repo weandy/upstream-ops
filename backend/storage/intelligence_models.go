@@ -120,6 +120,7 @@ type ProbeIntelligenceRun struct {
 	LatencyMS       int64     `gorm:"not null;default:0" json:"latency_ms"`
 	FirstTokenMS    int64     `gorm:"not null;default:0" json:"first_token_ms"`
 	OutputTokens    int       `gorm:"not null;default:0" json:"output_tokens"`
+	ReasoningTokens int       `gorm:"not null;default:0" json:"reasoning_tokens,omitempty"`
 	DetailJSON      string    `gorm:"type:text;not null;default:''" json:"detail_json,omitempty"`
 	ArtifactSVG     string    `gorm:"type:text;not null;default:''" json:"artifact_svg,omitempty"`
 	ErrorMessage    string    `gorm:"type:text;not null;default:''" json:"error_message,omitempty"`

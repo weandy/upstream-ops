@@ -135,10 +135,11 @@ func TestPelicanDetectorExtractionAndValidation(t *testing.T) {
 			Content:      "Here is your drawing:\n```svg\n<svg viewBox=\"0 0 800 480\" xmlns=\"http://www.w3.org/2000/svg\"><circle cx=\"50\" cy=\"50\" r=\"40\"/></svg>\n```",
 			Complete:     true,
 			HTTPStatus:   200,
-			FirstTokenMS: 1000,
-			LatencyMS:    4000,
-			OutputTokens: 200,
-			ErrorClass:   llmclient.ErrorClassOK,
+			FirstTokenMS:    1000,
+			LatencyMS:       4000,
+			OutputTokens:    200,
+			ReasoningTokens: 75,
+			ErrorClass:      llmclient.ErrorClassOK,
 		},
 	}
 	res, err := d.Run(context.Background(), stubSVG, DetectorRunRequest{
@@ -151,6 +152,9 @@ func TestPelicanDetectorExtractionAndValidation(t *testing.T) {
 	}
 	if res.Status != storage.IntelligenceStatusNormal {
 		t.Fatalf("expected normal, got %+v", res)
+	}
+	if res.ReasoningTokens != 75 {
+		t.Fatalf("expected reasoning_tokens=75, got %d", res.ReasoningTokens)
 	}
 	if len(stubSVG.reqs) != 1 || stubSVG.reqs[0].MaxTokens != 32768 {
 		t.Fatalf("expected default pelican max_tokens=32768 for reasoning compatibility, got %+v", stubSVG.reqs)

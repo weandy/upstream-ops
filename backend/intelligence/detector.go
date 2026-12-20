@@ -68,10 +68,11 @@ type DetectorRunResult struct {
 	Summary        string                       `json:"summary"`
 	ClaimedRank    int                          `json:"claimed_rank,omitempty"`
 	TopCandidate   string                       `json:"top_candidate,omitempty"`
-	FirstTokenMS   int64                        `json:"first_token_ms"`
-	LatencyMS      int64                        `json:"latency_ms"`
-	OutputTokens   int                          `json:"output_tokens"`
-	DetailJSON     string                       `json:"detail_json,omitempty"`
+	FirstTokenMS    int64                        `json:"first_token_ms"`
+	LatencyMS       int64                        `json:"latency_ms"`
+	OutputTokens    int                          `json:"output_tokens"`
+	ReasoningTokens int                          `json:"reasoning_tokens,omitempty"`
+	DetailJSON      string                       `json:"detail_json,omitempty"`
 	ArtifactSVG    string                       `json:"artifact_svg,omitempty"`
 	ErrorClass     string                       `json:"error_class,omitempty"`
 	ErrorMessage   string                       `json:"error_message,omitempty"`

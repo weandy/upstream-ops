@@ -155,13 +155,14 @@ func (d *LMFPDDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 	started := time.Now()
 
 	type roundResult struct {
-		reply      lmfpd.Reply
-		firstToken int64
-		latency    int64
-		outTokens  int
-		errClass   string
-		retryAfter int
-		errMsg     string
+		reply           lmfpd.Reply
+		firstToken      int64
+		latency         int64
+		outTokens       int
+		reasoningTokens int
+		errClass        string
+		retryAfter      int
+		errMsg          string
 	}
 	rounds := make([]roundResult, lmfpd.ChallengeCount)
 
@@ -180,6 +181,7 @@ func (d *LMFPDDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 			rounds[i].firstToken = resp.FirstTokenMS
 			rounds[i].latency = resp.LatencyMS
 			rounds[i].outTokens = resp.OutputTokens
+			rounds[i].reasoningTokens = resp.ReasoningTokens
 			rounds[i].errClass = resp.ErrorClass
 			rounds[i].retryAfter = resp.RetryAfterSec
 		}
@@ -244,15 +246,17 @@ func (d *LMFPDDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 
 	replies := make([]lmfpd.Reply, lmfpd.ChallengeCount)
 	var (
-		totalTokens   int
-		minTTFT       int64
-		roundErrs     []string
-		firstErrClass string
-		maxRetryAfter int
+		totalTokens          int
+		totalReasoningTokens int
+		minTTFT              int64
+		roundErrs            []string
+		firstErrClass        string
+		maxRetryAfter        int
 	)
 	for i, rr := range rounds {
 		replies[i] = rr.reply
 		totalTokens += rr.outTokens
+		totalReasoningTokens += rr.reasoningTokens
 		if rr.firstToken > 0 && (minTTFT == 0 || rr.firstToken < minTTFT) {
 			minTTFT = rr.firstToken
 		}
@@ -268,11 +272,12 @@ func (d *LMFPDDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 	}
 
 	out := &DetectorRunResult{
-		FirstTokenMS:  minTTFT,
-		LatencyMS:     time.Since(started).Milliseconds(),
-		OutputTokens:  totalTokens,
-		ErrorClass:    firstErrClass,
-		RetryAfterSec: maxRetryAfter,
+		FirstTokenMS:    minTTFT,
+		LatencyMS:       time.Since(started).Milliseconds(),
+		OutputTokens:    totalTokens,
+		ReasoningTokens: totalReasoningTokens,
+		ErrorClass:      firstErrClass,
+		RetryAfterSec:   maxRetryAfter,
 	}
 
 	attr := eng.Analyze(replies)
