@@ -76,20 +76,21 @@ type ResultHook func(ctx context.Context, target *storage.ProbeTarget, cfg *stor
 
 // Service 外挂式监测核心领域服务。
 type Service struct {
-	db         *gorm.DB
-	Costs      *storage.ProbeCosts
-	pricing    ModelPricer
-	Targets    *storage.ProbeTargets
-	Configs    *storage.ProbeDetectorConfigs
-	Liveness   *storage.ProbeLivenessSamples
-	Runs       *storage.ProbeIntelligenceRuns
-	Channels   *storage.Channels
-	ChannelAPI ChannelKeyManager
-	Cipher     *crypto.Cipher
-	Client     LLMClient
-	Registry   *Registry
-	LMFPD      *lmfpd.Manager
-	Log        *slog.Logger
+	db          *gorm.DB
+	Costs       *storage.ProbeCosts
+	pricing     ModelPricer
+	Targets     *storage.ProbeTargets
+	Connections *storage.ProbeConnections
+	Configs     *storage.ProbeDetectorConfigs
+	Liveness    *storage.ProbeLivenessSamples
+	Runs        *storage.ProbeIntelligenceRuns
+	Channels    *storage.Channels
+	ChannelAPI  ChannelKeyManager
+	Cipher      *crypto.Cipher
+	Client      LLMClient
+	Registry    *Registry
+	LMFPD       *lmfpd.Manager
+	Log         *slog.Logger
 
 	mu                  sync.RWMutex
 	proxyConfig         config.ProxyConfig
@@ -144,6 +145,7 @@ func NewService(
 		db:             db,
 		Costs:          storage.NewProbeCosts(db),
 		Targets:        storage.NewProbeTargets(db),
+		Connections:    storage.NewProbeConnections(db),
 		Configs:        storage.NewProbeDetectorConfigs(db),
 		Liveness:       storage.NewProbeLivenessSamples(db),
 		Runs:           storage.NewProbeIntelligenceRuns(db),
@@ -258,7 +260,12 @@ func (s *Service) UpdateTarget(id uint, in TargetInput) (*storage.ProbeTarget, e
 	if err != nil {
 		return nil, err
 	}
-	s.refreshTargetRate(updated)
+	effective, err := s.resolveEffectiveTarget(updated)
+	if err != nil {
+		return nil, err
+	}
+	s.refreshTargetRate(effective)
+	updated.RechargeRate, updated.RechargeRateSyncedAt = effective.RechargeRate, effective.RechargeRateSyncedAt
 	if err := s.Targets.Update(updated); err != nil {
 		return nil, friendlyTargetSaveError(err, updated.Slug)
 	}
@@ -266,7 +273,7 @@ func (s *Service) UpdateTarget(id uint, in TargetInput) (*storage.ProbeTarget, e
 		_ = s.resetTargetBackoffStaggered(updated.ID, time.Now().UTC())
 	}
 	s.notifyPublicDataChanged()
-	return updated, nil
+	return s.resolveEffectiveTarget(updated)
 }
 
 // SetTargetEnabled 单独切换监测目标启用状态（保留密钥、插件配置与历史采样）。
@@ -285,7 +292,7 @@ func (s *Service) SetTargetEnabled(id uint, enabled bool) (*storage.ProbeTarget,
 		}
 		s.notifyPublicDataChanged()
 	}
-	return s.Targets.FindByID(id)
+	return s.GetTarget(id)
 }
 
 func (s *Service) DeleteTarget(id uint) error {
@@ -297,11 +304,19 @@ func (s *Service) DeleteTarget(id uint) error {
 }
 
 func (s *Service) ListTargets() ([]storage.ProbeTarget, error) {
-	return s.Targets.List()
+	targets, err := s.Targets.List()
+	if err != nil {
+		return nil, err
+	}
+	return s.resolveEffectiveTargets(targets)
 }
 
 func (s *Service) GetTarget(id uint) (*storage.ProbeTarget, error) {
-	return s.Targets.FindByID(id)
+	target, err := s.Targets.FindByID(id)
+	if err != nil {
+		return nil, err
+	}
+	return s.resolveEffectiveTarget(target)
 }
 
 func (s *Service) normalizeTargetInput(existing *storage.ProbeTarget, in TargetInput) (*storage.ProbeTarget, error) {
@@ -310,70 +325,45 @@ func (s *Service) normalizeTargetInput(existing *storage.ProbeTarget, in TargetI
 		return nil, errors.New("请填写监测目标名称")
 	}
 
-	sourceKind := normalizeSourceKind(in.SourceKind)
-	baseURL := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
-	var channelHint string
-	if sourceKind == storage.ProbeSourceChannel {
-		if in.ChannelID == 0 {
-			return nil, errors.New("绑定监控渠道模式必须选择监控渠道")
-		}
-		if s.Channels != nil {
-			ch, err := s.Channels.FindByID(in.ChannelID)
-			if err != nil {
-				return nil, fmt.Errorf("未找到监控渠道 #%d: %w", in.ChannelID, err)
-			}
-			channelHint = ch.Name
-			if baseURL == "" {
-				channelHint = ch.SiteURL
-			}
-		}
-	} else {
-		if baseURL == "" {
-			return nil, errors.New("直连模式必须填写 Base URL")
-		}
-	}
-
-	if baseURL != "" {
-		if err := validateTargetBaseURL(baseURL); err != nil {
-			return nil, err
-		}
-	}
-	slug, err := s.resolveUniqueTargetSlug(existing, name, in.Slug, baseURL, channelHint)
-	if err != nil {
-		return nil, err
-	}
-
-	if extra := strings.TrimSpace(in.ExtraHeadersJSON); extra != "" {
-		var m map[string]string
-		if err := json.Unmarshal([]byte(extra), &m); err != nil {
-			return nil, fmt.Errorf("invalid extra_headers_json: %w", err)
-		}
-	}
-
 	var target storage.ProbeTarget
 	if existing != nil {
 		target = *existing
 	}
+	var channelHint string
+	if target.ConnectionID == nil {
+		conn := connectionFromTarget(&target)
+		if in.ExtraHeadersJSON == "" && target.PrivateHeaders() {
+			in.ExtraHeadersJSON = target.ExtraHeadersJSON
+		}
+		var err error
+		channelHint, err = s.applyConnectionInput(&conn, in)
+		if err != nil {
+			return nil, err
+		}
+		applyConnection(&target, &conn)
+	}
+	slug, err := s.resolveUniqueTargetSlug(existing, name, in.Slug, target.BaseURL, channelHint)
+	if err != nil {
+		return nil, err
+	}
 	target.Name = name
 	target.Slug = slug
-	target.Family = normalizeFamily(in.Family)
-	target.SourceKind = sourceKind
-	target.ChannelID = in.ChannelID
-	target.SourceGroupID = in.SourceGroupID
-	target.SourceGroupName = strings.TrimSpace(in.SourceGroupName)
-	target.BaseURL = baseURL
-	target.APIKeySource = normalizeAPIKeySource(in.APIKeySource, sourceKind)
-	target.Protocol = normalizeTargetProtocol(in.Protocol)
-	target.AuthStyle = normalizeAuthStyle(in.AuthStyle, target.Protocol)
-	target.ProxyEnabled = in.ProxyEnabled
-	target.UserAgent = strings.TrimSpace(in.UserAgent)
-	target.ExtraHeadersJSON = strings.TrimSpace(in.ExtraHeadersJSON)
 	target.SortOrder = in.SortOrder
 	target.Enabled = in.Enabled
 	target.EmbedVisible = in.EmbedVisible
 	target.Notes = strings.TrimSpace(in.Notes)
+	if err := applyTargetSettings(&target, in); err != nil {
+		return nil, err
+	}
+	return &target, nil
+}
+
+func applyTargetSettings(target *storage.ProbeTarget, in TargetInput) error {
+	target.Family = normalizeFamily(in.Family)
+	target.Protocol = normalizeTargetProtocol(in.Protocol)
+	target.AuthStyle = normalizeAuthStyle(in.AuthStyle, target.Protocol)
 	if in.PriceMultiplier < 0 {
-		return nil, errors.New("站内倍率不能为负数")
+		return errors.New("站内倍率不能为负数")
 	}
 	target.PriceMultiplier = in.PriceMultiplier
 	target.Tags = in.Tags
@@ -385,43 +375,50 @@ func (s *Service) normalizeTargetInput(existing *storage.ProbeTarget, in TargetI
 		}
 	case storage.RechargeRateManual:
 		if in.RechargeRate <= 0 {
-			return nil, errors.New("手动充值汇率必须大于 0")
+			return errors.New("手动充值汇率必须大于 0")
 		}
 		target.RechargeRateMode = storage.RechargeRateManual
 		target.RechargeRate = in.RechargeRate
 	default:
-		return nil, errors.New("充值汇率模式必须为 auto 或 manual")
+		return errors.New("充值汇率模式必须为 auto 或 manual")
 	}
 
-	if plainKey := strings.TrimSpace(in.APIKey); plainKey != "" {
-		if s.Cipher == nil {
-			return nil, errors.New("cipher not initialized")
-		}
-		enc, err := s.Cipher.Encrypt(plainKey)
-		if err != nil {
-			return nil, fmt.Errorf("encrypt api key: %w", err)
-		}
-		target.APIKeyCipher = enc
-		target.APIKeyHint = maskSecret(plainKey)
-	}
-	return &target, nil
+	return nil
 }
 
 // EnsureChannelKey 为绑定监控渠道的目标自动创建或复用专用上游 API Key 并加密落库。
 func (s *Service) EnsureChannelKey(ctx context.Context, targetID uint) (*storage.ProbeTarget, error) {
-	if s.ChannelAPI == nil || s.Channels == nil {
-		return nil, errors.New("channel key manager not configured")
-	}
 	target, err := s.Targets.FindByID(targetID)
 	if err != nil {
 		return nil, err
 	}
+	if target.ConnectionID != nil {
+		if _, err := s.EnsureConnectionKey(ctx, *target.ConnectionID); err != nil {
+			return nil, err
+		}
+	} else {
+		conn := connectionFromTarget(target)
+		if err := s.ensureChannelKey(ctx, &conn); err != nil {
+			return nil, err
+		}
+		if err := s.Targets.UpdateKey(targetID, conn.APIKeyID, conn.APIKeyName, conn.APIKeyCipher, conn.APIKeyHint); err != nil {
+			return nil, err
+		}
+	}
+	_ = s.resetTargetBackoffStaggered(targetID, time.Now().UTC())
+	return s.GetTarget(targetID)
+}
+
+func (s *Service) ensureChannelKey(ctx context.Context, target *storage.ProbeConnection) error {
+	if s.ChannelAPI == nil || s.Channels == nil || s.Cipher == nil {
+		return errors.New("渠道密钥管理未配置")
+	}
 	if target.SourceKind != storage.ProbeSourceChannel || target.ChannelID == 0 {
-		return nil, errors.New("target is not bound to a monitored channel")
+		return errors.New("请先绑定监控渠道")
 	}
 	ch, err := s.Channels.FindByID(target.ChannelID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	keyName := stableProbeKeyName(target.ChannelID, target.SourceGroupID, target.SourceGroupName)
@@ -435,14 +432,14 @@ func (s *Service) EnsureChannelKey(ctx context.Context, targetID uint) (*storage
 		return strings.EqualFold(strings.TrimSpace(item.Name), keyName)
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if existingKey == nil && target.APIKeyID > 0 {
 		existingKey, err = connector.FindAPIKeyPage(ctx, connector.DefaultAPIKeyPageSize, connector.MaxAPIKeyListPages, listKeys, connector.APIKeyQuery{}, func(item connector.APIKey) bool {
 			return item.ID == target.APIKeyID || strings.EqualFold(strings.TrimSpace(item.Name), keyName)
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
 
@@ -471,7 +468,7 @@ func (s *Service) EnsureChannelKey(ctx context.Context, targetID uint) (*storage
 			ExpiredTime:    neverExpire,
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 	} else {
 		finalKey, err = s.ChannelAPI.CreateAPIKey(ctx, target.ChannelID, connector.APIKeyCreateRequest{
@@ -482,24 +479,21 @@ func (s *Service) EnsureChannelKey(ctx context.Context, targetID uint) (*storage
 			ExpiredTime:    neverExpire,
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
 
 	secret, err := s.ChannelAPI.RevealAPIKey(ctx, target.ChannelID, finalKey.ID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	cipherText, err := s.Cipher.Encrypt(secret)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	hint := maskSecret(secret)
-	if err := s.Targets.UpdateKey(target.ID, finalKey.ID, keyName, cipherText, hint); err != nil {
-		return nil, err
-	}
-	_ = s.resetTargetBackoffStaggered(target.ID, time.Now().UTC())
-	return s.Targets.FindByID(target.ID)
+	target.APIKeyID, target.APIKeyName = finalKey.ID, keyName
+	target.APIKeyCipher, target.APIKeyHint = cipherText, maskSecret(secret)
+	return nil
 }
 
 type resolvedEndpoint struct {
@@ -533,6 +527,14 @@ func (s *Service) targetBaseURL(target *storage.ProbeTarget) (string, error) {
 }
 
 func (s *Service) resolveEndpoint(target *storage.ProbeTarget) (*resolvedEndpoint, error) {
+	target, err := s.resolveEffectiveTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	return s.endpointFromEffectiveTarget(target)
+}
+
+func (s *Service) endpointFromEffectiveTarget(target *storage.ProbeTarget) (*resolvedEndpoint, error) {
 	baseURL, err := s.targetBaseURL(target)
 	if err != nil {
 		return nil, err
@@ -586,11 +588,15 @@ func (s *Service) FetchTargetModels(ctx context.Context, targetID uint) ([]strin
 	if err != nil {
 		return nil, err
 	}
+	return s.fetchModels(ctx, target)
+}
+
+func (s *Service) fetchModels(ctx context.Context, target *storage.ProbeTarget) ([]string, error) {
 	ep, err := s.resolveEndpoint(target)
 	if err != nil {
 		return nil, err
 	}
-	return s.Client.ListModels(ctx, llmclient.Endpoint{
+	models, err := s.Client.ListModels(ctx, llmclient.Endpoint{
 		BaseURL:      ep.BaseURL,
 		APIKey:       ep.APIKey,
 		AuthStyle:    ep.AuthStyle,
@@ -599,15 +605,23 @@ func (s *Service) FetchTargetModels(ctx context.Context, targetID uint) ([]strin
 		ProxyURL:     ep.ProxyURL,
 		Timeout:      time.Duration(s.currentUpstreamConfig().TimeoutSeconds) * time.Second,
 	})
+	if err != nil {
+		// 上游可能在报错中回显请求凭据。
+		if strings.Contains(err.Error(), ep.APIKey) {
+			return nil, errors.New("上游拒绝了模型列表请求，请检查密钥和鉴权方式")
+		}
+		return nil, err
+	}
+	return models, nil
 }
 
 // RunLivenessNow 立即对指定目标执行一次主动测活并将结果落库。
 func (s *Service) RunLivenessNow(ctx context.Context, targetID uint, modelOverride string) (*storage.ProbeLivenessSample, error) {
-	target, err := s.Targets.FindByID(targetID)
+	target, err := s.GetTarget(targetID)
 	if err != nil {
 		return nil, err
 	}
-	ep, err := s.resolveEndpoint(target)
+	ep, err := s.endpointFromEffectiveTarget(target)
 	if err != nil {
 		return nil, err
 	}
@@ -670,7 +684,7 @@ func (s *Service) RunLivenessNow(ctx context.Context, targetID uint, modelOverri
 
 // ListTargetOverviews 批量汇总所有监测目标的 24h 性能、趋势与最新检测状态（常量次 SQL，消除前后端 N+1）。
 func (s *Service) ListTargetOverviews() ([]TargetOverview, error) {
-	targets, err := s.Targets.List()
+	targets, err := s.ListTargets()
 	if err != nil {
 		return nil, err
 	}
@@ -783,7 +797,7 @@ func (s *Service) CompareTargets(targetIDs []uint, windowRaw string) (*TargetCom
 	win, span, bucketDur, _ := NormalizeTrendWindow(windowRaw)
 	bucketMin := int(bucketDur / time.Minute)
 
-	allTargets, err := s.Targets.List()
+	allTargets, err := s.ListTargets()
 	if err != nil {
 		return nil, err
 	}
@@ -895,7 +909,7 @@ func (s *Service) CompareTargets(targetIDs []uint, windowRaw string) (*TargetCom
 
 // GetTargetOverview 获取单目标的 24h 性能汇总、60 分钟趋势、最近采样及检测器配置。
 func (s *Service) GetTargetOverview(targetID uint) (*TargetOverview, error) {
-	target, err := s.Targets.FindByID(targetID)
+	target, err := s.GetTarget(targetID)
 	if err != nil {
 		return nil, err
 	}
@@ -1065,6 +1079,10 @@ func (s *Service) resolveUniqueTargetSlug(existing *storage.ProbeTarget, name, r
 		}
 	}
 
+	return unusedTargetSlug(used, name, baseURL, channelHint), nil
+}
+
+func unusedTargetSlug[T any](used map[string]T, name, baseURL, channelHint string) string {
 	base := normalizeSlug(name)
 	if base == "" {
 		base = slugFromURL(baseURL)
@@ -1082,7 +1100,7 @@ func (s *Service) resolveUniqueTargetSlug(existing *storage.ProbeTarget, name, r
 	candidate := base
 	for n := 2; ; n++ {
 		if _, exists := used[candidate]; !exists {
-			return candidate, nil
+			return candidate
 		}
 		suffix := "-" + strconv.Itoa(n)
 		prefix := base

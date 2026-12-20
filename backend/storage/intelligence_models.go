@@ -34,6 +34,8 @@ const (
 // ProbeTarget 监测目标（外挂式纯运维对象，独立于转发网关）。
 // 可绑定已有监控渠道+源分组，或直连任意 BaseURL + APIKey。
 type ProbeTarget struct {
+	ConnectionID     *uint     `gorm:"index" json:"connection_id,omitempty"`
+	ConnectionName   string    `gorm:"-" json:"connection_name,omitempty"`
 	ID               uint      `gorm:"primaryKey" json:"id"`
 	Name             string    `gorm:"size:128;not null;index" json:"name"`
 	Slug             string    `gorm:"size:128;not null;uniqueIndex" json:"slug"`

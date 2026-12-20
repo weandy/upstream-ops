@@ -105,7 +105,7 @@ func statusScalar(value any) string {
 
 func (s *Service) DetectRechargeRate(ctx context.Context, targetID uint, baseURL string, proxyEnabled bool) (RechargeRateResult, error) {
 	if targetID != 0 {
-		target, err := s.Targets.FindByID(targetID)
+		target, err := s.GetTarget(targetID)
 		if err != nil {
 			return RechargeRateResult{}, err
 		}
@@ -154,6 +154,10 @@ func (s *Service) runRechargeRateSync(ctx context.Context) {
 
 func (s *Service) syncRechargeRates(ctx context.Context) {
 	targets, err := s.Targets.ListAutoRechargeTargets()
+	if err != nil {
+		return
+	}
+	targets, err = s.resolveEffectiveTargets(targets)
 	if err != nil {
 		return
 	}

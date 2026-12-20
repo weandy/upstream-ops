@@ -76,7 +76,7 @@ func (s *Service) ListDetectorMetas() []DetectorMeta {
 
 // GetTargetDetectors 查询某目标已保存的全部插件配置。
 func (s *Service) GetTargetDetectors(targetID uint) ([]storage.ProbeDetectorConfig, error) {
-	if _, err := s.Targets.FindByID(targetID); err != nil {
+	if _, err := s.GetTarget(targetID); err != nil {
 		return nil, err
 	}
 	return s.Configs.ListByTarget(targetID)
@@ -88,23 +88,17 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 	if err != nil {
 		return nil, err
 	}
-	siteKey := s.siteKeyForTarget(target, nil)
+	siteKey, err := s.siteKeyForTarget(target, nil)
+	if err != nil {
+		return nil, err
+	}
 	siteMu := s.siteScheduleMutex(siteKey)
 	siteMu.Lock()
 	defer siteMu.Unlock()
 
-	// An empty key is reserved for serializing saves of the target's whole configuration.
+	// 空键用于串行保存同一目标的全部配置。
 	unlock := s.lockTargetDetector(targetID, "")
 	defer unlock()
-
-	existingList, err := s.Configs.ListByTarget(targetID)
-	if err != nil {
-		return nil, err
-	}
-	existingMap := make(map[string]storage.ProbeDetectorConfig, len(existingList))
-	for _, c := range existingList {
-		existingMap[c.DetectorKey] = c
-	}
 
 	now := time.Now().UTC()
 	touchedKeys := make(map[string]bool, len(items))
@@ -116,11 +110,29 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 		return nil, err
 	}
 
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		return s.saveTargetDetectors(tx, targetID, items, now, occupiedHeavy)
+	}); err != nil {
+		return nil, err
+	}
+	s.notifyPublicDataChanged()
+	return s.Configs.ListByTarget(targetID)
+}
+
+func (s *Service) saveTargetDetectors(tx *gorm.DB, targetID uint, items []DetectorConfigInput, now time.Time, occupiedHeavy []time.Time) error {
+	existingList, err := storage.NewProbeDetectorConfigs(tx).ListByTarget(targetID)
+	if err != nil {
+		return err
+	}
+	existingMap := make(map[string]storage.ProbeDetectorConfig, len(existingList))
+	for _, c := range existingList {
+		existingMap[c.DetectorKey] = c
+	}
+
 	type pendingHeavySchedule struct {
-		cfg      *storage.ProbeDetectorConfig
-		base     time.Time
-		step     time.Duration
-		forceNew bool
+		cfg  *storage.ProbeDetectorConfig
+		base time.Time
+		step time.Duration
 	}
 	var pendingHeavy []pendingHeavySchedule
 
@@ -129,14 +141,14 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 		key := strings.TrimSpace(in.DetectorKey)
 		det, ok := s.Registry.Get(key)
 		if !ok {
-			return nil, fmt.Errorf("unknown detector_key %q", key)
+			return fmt.Errorf("未知探测器 %q", key)
 		}
 		meta := det.Meta()
 		isHeavy := meta.Category != DetectorCategoryLiveness
 
 		modelName := strings.TrimSpace(in.ModelName)
 		if in.Enabled && modelName == "" {
-			return nil, fmt.Errorf("detector %q requires model_name when enabled", key)
+			return fmt.Errorf("启用探测器 %q 时请填写模型名称", key)
 		}
 		prev, hasPrev := existingMap[key]
 		params := strings.TrimSpace(in.ParamsJSON)
@@ -153,7 +165,7 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 			}
 		}
 		if err := validateDetectorConfigParams(det, meta, validationParams, in.Enabled, allowLegacyBudget); err != nil {
-			return nil, fmt.Errorf("detector %q invalid params: %w", key, err)
+			return fmt.Errorf("探测器 %q 参数无效：%w", key, err)
 		}
 
 		interval := in.IntervalSeconds
@@ -166,7 +178,7 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 		allowLegacyTimeout := hasPrev && prev.TimeoutSeconds == in.TimeoutSeconds
 		timeout, err := effectiveDetectorTimeout(meta, in.TimeoutSeconds, allowLegacyTimeout)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if allowLegacyTimeout && in.TimeoutSeconds < 0 {
 			timeout = in.TimeoutSeconds
@@ -268,10 +280,9 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 		if in.Enabled && isHeavy {
 			if needHeavySlot {
 				pendingHeavy = append(pendingHeavy, pendingHeavySchedule{
-					cfg:      cfg,
-					base:     heavyBase,
-					step:     heavyStep,
-					forceNew: true,
+					cfg:  cfg,
+					base: heavyBase,
+					step: heavyStep,
 				})
 			} else if cfg.NextRunAt != nil {
 				occupiedHeavy = append(occupiedHeavy, cfg.NextRunAt.UTC())
@@ -287,28 +298,22 @@ func (s *Service) SaveTargetDetectors(targetID uint, items []DetectorConfigInput
 		p.cfg.NextRunAt = &ts
 	}
 
-	if err := s.db.Transaction(func(tx *gorm.DB) error {
-		repo := storage.NewProbeDetectorConfigs(tx)
-		for _, cfg := range configs {
-			alertEnabled, embedVisible := cfg.AlertEnabled, cfg.EmbedVisible
-			if err := repo.Upsert(cfg); err != nil {
+	repo := storage.NewProbeDetectorConfigs(tx)
+	for _, cfg := range configs {
+		alertEnabled, embedVisible := cfg.AlertEnabled, cfg.EmbedVisible
+		if err := repo.Upsert(cfg); err != nil {
+			return err
+		}
+		// 恢复显式关闭的开关，避免结构体写入时被列默认值覆盖。
+		if cfg.AlertEnabled != alertEnabled || cfg.EmbedVisible != embedVisible {
+			if err := tx.Model(&storage.ProbeDetectorConfig{}).
+				Where("target_id = ? AND detector_key = ?", targetID, cfg.DetectorKey).
+				UpdateColumns(map[string]any{"alert_enabled": alertEnabled, "embed_visible": embedVisible}).Error; err != nil {
 				return err
 			}
-			// GORM applies the model's default true to zero-valued booleans in a struct upsert.
-			if cfg.AlertEnabled != alertEnabled || cfg.EmbedVisible != embedVisible {
-				if err := tx.Model(&storage.ProbeDetectorConfig{}).
-					Where("target_id = ? AND detector_key = ?", targetID, cfg.DetectorKey).
-					UpdateColumns(map[string]any{"alert_enabled": alertEnabled, "embed_visible": embedVisible}).Error; err != nil {
-					return err
-				}
-			}
 		}
-		return nil
-	}); err != nil {
-		return nil, err
 	}
-	s.notifyPublicDataChanged()
-	return s.Configs.ListByTarget(targetID)
+	return nil
 }
 
 // ExecuteDetector 对指定目标运行指定监测插件（含单目标互斥、同源共享去重、落库与告警钩子）。
@@ -321,11 +326,11 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 	if !ok {
 		return nil, fmt.Errorf("unknown detector_key %q", key)
 	}
-	target, err := s.Targets.FindByID(targetID)
+	target, err := s.GetTarget(targetID)
 	if err != nil {
 		return nil, err
 	}
-	ep, err := s.resolveEndpoint(target)
+	ep, err := s.endpointFromEffectiveTarget(target)
 	if err != nil {
 		return nil, err
 	}
@@ -843,7 +848,13 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, slots runnerS
 			siteKeys[targetID] = sk
 			return sk
 		}
-		sk := s.siteKeyForTarget(t, nil)
+		sk, err := s.siteKeyForTarget(t, nil)
+		if err != nil {
+			if s.Log != nil {
+				s.Log.Warn("无法解析监测站点", "target_id", targetID, "err", err)
+			}
+			return ""
+		}
 		siteKeys[targetID] = sk
 		return sk
 	}
@@ -867,7 +878,7 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, slots runnerS
 			continue
 		}
 		siteKey := resolveSiteKey(cfg.TargetID)
-		if isHeavy && s.isHeavySiteCoolingDown(siteKey, now) {
+		if siteKey == "" || (isHeavy && s.isHeavySiteCoolingDown(siteKey, now)) {
 			<-sem
 			continue
 		}
@@ -1061,17 +1072,17 @@ func canonicalizeJSON(raw string) string {
 
 func runToResult(r *storage.ProbeIntelligenceRun) *DetectorRunResult {
 	return &DetectorRunResult{
-		Status:       r.Status,
-		Summary:      r.Summary,
-		ClaimedRank:  r.ClaimedRank,
-		TopCandidate: r.TopCandidate,
+		Status:          r.Status,
+		Summary:         r.Summary,
+		ClaimedRank:     r.ClaimedRank,
+		TopCandidate:    r.TopCandidate,
 		FirstTokenMS:    r.FirstTokenMS,
 		LatencyMS:       r.LatencyMS,
 		OutputTokens:    r.OutputTokens,
 		ReasoningTokens: r.ReasoningTokens,
 		DetailJSON:      r.DetailJSON,
-		ArtifactSVG:  r.ArtifactSVG,
-		ErrorMessage: r.ErrorMessage,
+		ArtifactSVG:     r.ArtifactSVG,
+		ErrorMessage:    r.ErrorMessage,
 	}
 }
 

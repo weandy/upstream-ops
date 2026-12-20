@@ -58,10 +58,14 @@ func normalizeSiteKeyFromURL(rawURL string) string {
 	return strings.ToLower(strings.TrimRight(trimmed, "/"))
 }
 
-func (s *Service) resolveChannelSiteURLs(targets []storage.ProbeTarget) map[uint]string {
+func (s *Service) resolveChannelSiteURLs(targets []storage.ProbeTarget) ([]storage.ProbeTarget, map[uint]string, error) {
+	targets, err := s.resolveEffectiveTargets(targets)
+	if err != nil {
+		return nil, nil, err
+	}
 	out := make(map[uint]string)
 	if s == nil || s.Channels == nil {
-		return out
+		return targets, out, nil
 	}
 	for _, t := range targets {
 		if strings.TrimSpace(t.BaseURL) != "" || t.SourceKind != storage.ProbeSourceChannel || t.ChannelID == 0 {
@@ -77,10 +81,18 @@ func (s *Service) resolveChannelSiteURLs(targets []storage.ProbeTarget) map[uint
 			out[t.ChannelID] = ""
 		}
 	}
-	return out
+	return targets, out, nil
 }
 
-func (s *Service) siteKeyForTarget(target *storage.ProbeTarget, channelURLs map[uint]string) string {
+func (s *Service) siteKeyForTarget(target *storage.ProbeTarget, channelURLs map[uint]string) (string, error) {
+	effective, err := s.resolveEffectiveTarget(target)
+	if err != nil {
+		return "", err
+	}
+	return s.siteKeyForEffectiveTarget(effective, channelURLs), nil
+}
+
+func (s *Service) siteKeyForEffectiveTarget(target *storage.ProbeTarget, channelURLs map[uint]string) string {
 	if target == nil {
 		return "target:0"
 	}
@@ -201,14 +213,17 @@ func (s *Service) collectSameSiteOccupiedHeavyTimes(
 	if err != nil {
 		return nil, err
 	}
-	channelURLs := s.resolveChannelSiteURLs(targets)
+	targets, channelURLs, err := s.resolveChannelSiteURLs(targets)
+	if err != nil {
+		return nil, err
+	}
 	sameSiteIDs := make([]uint, 0, len(targets))
 	for i := range targets {
 		t := targets[i]
 		if !t.Enabled && t.ID != excludeTargetID {
 			continue
 		}
-		if s.siteKeyForTarget(&t, channelURLs) == siteKey {
+		if s.siteKeyForEffectiveTarget(&t, channelURLs) == siteKey {
 			sameSiteIDs = append(sameSiteIDs, t.ID)
 		}
 	}
@@ -246,7 +261,10 @@ func (s *Service) resetTargetBackoffStaggered(targetID uint, now time.Time) erro
 	if err != nil {
 		return err
 	}
-	siteKey := s.siteKeyForTarget(target, nil)
+	siteKey, err := s.siteKeyForTarget(target, nil)
+	if err != nil {
+		return err
+	}
 	siteMu := s.siteScheduleMutex(siteKey)
 	siteMu.Lock()
 	defer siteMu.Unlock()
@@ -305,6 +323,10 @@ func (s *Service) resetTargetBackoffStaggered(targetID uint, now time.Time) erro
 //   - 已经错开且仍在未来的插件保持原地不动，重启不重复洗牌；
 //   - 处于上游退避期（backoff_until > now）的插件严格保留原退避时间并计入已占用槽位。
 func (s *Service) RebalanceHeavySchedules(now time.Time) (int, error) {
+	return s.rebalanceHeavySchedules(now, "")
+}
+
+func (s *Service) rebalanceHeavySchedules(now time.Time, onlySite string) (int, error) {
 	nowUTC := now.UTC()
 	targets, err := s.Targets.List()
 	if err != nil {
@@ -313,7 +335,10 @@ func (s *Service) RebalanceHeavySchedules(now time.Time) (int, error) {
 	if len(targets) == 0 {
 		return 0, nil
 	}
-	channelURLs := s.resolveChannelSiteURLs(targets)
+	targets, channelURLs, err := s.resolveChannelSiteURLs(targets)
+	if err != nil {
+		return 0, err
+	}
 
 	enabledIDs := make([]uint, 0, len(targets))
 	siteOrder := make([]string, 0)
@@ -322,8 +347,11 @@ func (s *Service) RebalanceHeavySchedules(now time.Time) (int, error) {
 		if !t.Enabled {
 			continue
 		}
+		sk := s.siteKeyForEffectiveTarget(&t, channelURLs)
+		if onlySite != "" && sk != onlySite {
+			continue
+		}
 		enabledIDs = append(enabledIDs, t.ID)
-		sk := s.siteKeyForTarget(&t, channelURLs)
 		if _, exists := siteTargets[sk]; !exists {
 			siteOrder = append(siteOrder, sk)
 		}
@@ -435,7 +463,10 @@ func (s *Service) avoidHeavySiteCollision(
 	if err != nil {
 		return candidate
 	}
-	siteKey := s.siteKeyForTarget(target, nil)
+	siteKey, err := s.siteKeyForTarget(target, nil)
+	if err != nil {
+		return candidate
+	}
 	occupied, err := s.collectSameSiteOccupiedHeavyTimes(siteKey, targetID, map[string]bool{detectorKey: true}, now)
 	if err != nil || len(occupied) == 0 {
 		return candidate

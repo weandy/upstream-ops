@@ -8,6 +8,7 @@ import {
   Globe,
   History,
   LayoutList,
+  Layers,
   Loader2,
   PauseCircle,
   PencilLine,
@@ -61,6 +62,7 @@ import {
   trendWindowLabel,
   tpsReason,
 } from "@/components/intelligence/shared"
+import { MultiModelDialog } from "@/components/intelligence/multi-model-dialog"
 import { TargetFormDialog } from "@/components/intelligence/target-form-dialog"
 import { DetectorsDrawer } from "@/components/intelligence/detectors-drawer"
 import { HistoryDrawer } from "@/components/intelligence/history-drawer"
@@ -82,6 +84,7 @@ export default function IntelligencePage() {
   const [sortByPrice, setSortByPrice] = useState(false)
   const [viewMode, setViewMode] = useState<"list" | "compare">("list")
 
+  const [multiOpen, setMultiOpen] = useState(false)
   const [formOpen, setFormOpen] = useState(false)
   const [editingTarget, setEditingTarget] = useState<ProbeTarget | null>(null)
   const [detectorsTarget, setDetectorsTarget] = useState<ProbeTarget | null>(
@@ -347,7 +350,7 @@ export default function IntelligencePage() {
 
   return (
     <section className="space-y-5">
-      <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+      <header className="flex flex-col gap-3 xl:flex-row xl:items-end xl:justify-between">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-lg font-semibold tracking-tight text-foreground sm:text-xl">
@@ -389,6 +392,10 @@ export default function IntelligencePage() {
             </Button>
           </div>
           <BudgetPanel overviews={overviewList} detectors={detectors} />
+          <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setMultiOpen(true)}>
+            <Layers className="size-3.5" />
+            一站多模型
+          </Button>
           <Button
             variant="outline"
             size="sm"
@@ -640,6 +647,12 @@ export default function IntelligencePage() {
                             </TooltipTrigger>
                             <TooltipContent>{formatPricingTooltip(target)}</TooltipContent>
                           </Tooltip>
+                        )}
+                        {target.connection_id && (
+                          <Badge variant="outline" className="max-w-full gap-1 text-[10px]">
+                            <Layers className="size-3" />
+                            <span className="truncate">共享连接：{target.connection_name}</span>
+                          </Badge>
                         )}
                         {!target.enabled ? (
                           <Badge variant="secondary" className="text-[10px]">
@@ -1026,6 +1039,15 @@ export default function IntelligencePage() {
         </div>
       )}
         </>
+      )}
+
+      {multiOpen && (
+        <MultiModelDialog
+          targets={targets}
+          detectors={detectors}
+          onClose={() => setMultiOpen(false)}
+          onChanged={overviewsQuery.refetch}
+        />
       )}
 
       <TargetFormDialog

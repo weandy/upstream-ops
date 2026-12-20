@@ -107,7 +107,7 @@ func (s *Service) StartRetestJob(runUUID string) (*ManualRunJob, error) {
 
 // StartManualRunJob 异步启动一次手动探测任务（脱钩于前端 HTTP 连接，彻底规避 CDN/代理读超时导致的误取消）。
 func (s *Service) StartManualRunJob(targetID uint, detectorKey string, opts RunOptions) (*ManualRunJob, error) {
-	if _, err := s.Targets.FindByID(targetID); err != nil {
+	if _, err := s.GetTarget(targetID); err != nil {
 		return nil, err
 	}
 	key := strings.TrimSpace(detectorKey)

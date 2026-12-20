@@ -28,6 +28,37 @@ func normalizeTargetTags(tags []string) []string {
 	return out
 }
 
+// 共享请求头和含凭据的旧请求头只允许覆盖，防止通过目标详情或对比接口回显。
+func (t ProbeTarget) PrivateHeaders() bool {
+	if t.ConnectionID != nil {
+		return true
+	}
+	var headers map[string]string
+	if t.ExtraHeadersJSON == "" {
+		return false
+	}
+	if json.Unmarshal([]byte(t.ExtraHeadersJSON), &headers) != nil {
+		return true
+	}
+	for name := range headers {
+		lower := strings.ToLower(name)
+		for _, part := range []string{"key", "auth", "cookie", "token", "secret", "password"} {
+			if strings.Contains(lower, part) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (t ProbeTarget) MarshalJSON() ([]byte, error) {
+	type view ProbeTarget
+	if t.PrivateHeaders() {
+		t.ExtraHeadersJSON = ""
+	}
+	return json.Marshal(view(t))
+}
+
 func (t *ProbeTarget) BeforeSave(_ *gorm.DB) error {
 	t.Tags = normalizeTargetTags(t.Tags)
 	raw, err := json.Marshal(t.Tags)
@@ -63,21 +94,37 @@ func (r *ProbeTargets) Create(t *ProbeTarget) error {
 	})
 }
 
-func (r *ProbeTargets) Update(t *ProbeTarget) error { return r.db.Save(t).Error }
+func (r *ProbeTargets) Update(t *ProbeTarget) error {
+	result := r.db.Model(t).Where(map[string]any{"connection_id": t.ConnectionID}).Select("*").Updates(t)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrConnectionChanged
+	}
+	return nil
+}
 
 func (r *ProbeTargets) ListAutoRechargeTargets() ([]ProbeTarget, error) {
 	var targets []ProbeTarget
-	err := r.db.Select("id", "base_url", "source_kind", "channel_id", "proxy_enabled", "recharge_rate").
+	err := r.db.Select("id", "connection_id", "base_url", "source_kind", "channel_id", "proxy_enabled", "recharge_rate").
 		Where("enabled = ? AND recharge_rate_mode = ?", true, RechargeRateAuto).Order("id").Find(&targets).Error
 	return targets, err
 }
 
 // 请求期间可能已停用、切换上游或手动修改汇率，仅更新仍符合条件的原记录。
 func (r *ProbeTargets) SyncRechargeRate(t ProbeTarget, rate float64, at time.Time) error {
-	return r.db.Model(&ProbeTarget{}).
+	query := r.db.Model(&ProbeTarget{}).
 		Where("id = ? AND enabled = ? AND recharge_rate_mode = ?", t.ID, true, RechargeRateAuto).
-		Where("base_url = ? AND channel_id = ? AND proxy_enabled = ?", t.BaseURL, t.ChannelID, t.ProxyEnabled).
-		Where("recharge_rate = ?", t.RechargeRate).
+		Where("recharge_rate = ?", t.RechargeRate)
+	const sameSite = "base_url = ? AND channel_id = ? AND proxy_enabled = ?"
+	if t.ConnectionID == nil {
+		query = query.Where("connection_id IS NULL").Where(sameSite, t.BaseURL, t.ChannelID, t.ProxyEnabled)
+	} else {
+		conn := r.db.Model(&ProbeConnection{}).Select("id").Where("id = ?", *t.ConnectionID).Where(sameSite, t.BaseURL, t.ChannelID, t.ProxyEnabled)
+		query = query.Where("connection_id IN (?)", conn)
+	}
+	return query.
 		Updates(map[string]any{"recharge_rate": rate, "recharge_rate_synced_at": at}).Error
 }
 
@@ -122,13 +169,20 @@ func (r *ProbeTargets) ListEmbedVisible() ([]ProbeTarget, error) {
 }
 
 func (r *ProbeTargets) UpdateKey(id uint, keyID int64, keyName, cipherText, hint string) error {
-	return r.db.Model(&ProbeTarget{}).Where("id = ?", id).Updates(map[string]any{
+	result := r.db.Model(&ProbeTarget{}).Where("id = ? AND connection_id IS NULL", id).Updates(map[string]any{
 		"api_key_id":     keyID,
 		"api_key_name":   keyName,
 		"api_key_cipher": cipherText,
 		"api_key_hint":   hint,
 		"updated_at":     time.Now(),
-	}).Error
+	})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrConnectionChanged
+	}
+	return nil
 }
 
 // Delete 删除目标并级联清理其检测配置、测活样本与智力检测历史。

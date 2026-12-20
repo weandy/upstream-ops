@@ -23,6 +23,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { apiFetch } from "@/lib/api"
+import type { ProbeConnection } from "@/lib/intelligence-connection-types"
 import { useChannels } from "@/lib/queries"
 import { effectiveMultiplier, formatMultiplierBadge } from "@/lib/target-pricing"
 import type {
@@ -37,12 +38,20 @@ import type {
 } from "@/lib/api-types"
 import { FAMILY_META, PROTOCOL_LABELS } from "@/components/intelligence/shared"
 
-interface TargetFormDialogProps {
+type TargetFormDialogProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
+} & ({
   target?: ProbeTarget | null
   onSaved: (target: ProbeTarget) => void
-}
+  connection?: never
+  onConnectionSaved?: never
+} | {
+  connection: ProbeConnection | null
+  onConnectionSaved: (connection: ProbeConnection) => void
+  target?: never
+  onSaved?: never
+})
 
 interface FormState {
   name: string
@@ -75,7 +84,7 @@ function normalizeTags(tags: string[]) {
   return [...new Set(tags.map((tag) => tag.trim()).filter(Boolean))]
 }
 
-function initialForm(t?: ProbeTarget | null): FormState {
+function initialForm(t?: Partial<ProbeTarget> | null): FormState {
   if (!t) {
     return {
       name: "",
@@ -105,8 +114,8 @@ function initialForm(t?: ProbeTarget | null): FormState {
     }
   }
   return {
-    name: t.name,
-    slug: t.slug,
+    name: t.name || "",
+    slug: t.slug || "",
     family: t.family || "other",
     source_kind: t.source_kind || "direct",
     channel_id: t.channel_id ? String(t.channel_id) : "",
@@ -150,15 +159,20 @@ export function TargetFormDialog({
   onOpenChange,
   target,
   onSaved,
+  connection,
+  onConnectionSaved,
 }: TargetFormDialogProps) {
-  const isEdit = Boolean(target)
+  const source = connection ?? target
+  const isEdit = Boolean(source)
+  const connectionMode = Boolean(onConnectionSaved)
+  const shared = Boolean(target?.connection_id)
   const channels = useChannels()
-  const [form, setForm] = useState<FormState>(() => initialForm(target))
+  const [form, setForm] = useState<FormState>(() => initialForm(source))
   const [groups, setGroups] = useState<ChannelAPIKeyGroup[]>([])
   const [loadingGroups, setLoadingGroups] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [ensuringKey, setEnsuringKey] = useState(false)
-  const [keyHint, setKeyHint] = useState(target?.api_key_hint || "")
+  const [keyHint, setKeyHint] = useState(source?.api_key_hint || "")
   const [error, setError] = useState<string | null>(null)
   const [fetchingRate, setFetchingRate] = useState(false)
   const rateRequest = useRef<AbortController | null>(null)
@@ -175,15 +189,15 @@ export function TargetFormDialog({
 
   useEffect(() => {
     if (open) {
-      setForm(initialForm(target))
-      setKeyHint(target?.api_key_hint || "")
+      setForm(initialForm(source))
+      setKeyHint(source?.api_key_hint || "")
       setError(null)
     }
-  }, [open, target])
+  }, [open, source])
 
   // 选中监控渠道时尝试拉取上游分组供快速选择。
   useEffect(() => {
-    if (!open || form.source_kind !== "channel" || !form.channel_id) {
+    if (!open || shared || form.source_kind !== "channel" || !form.channel_id) {
       setGroups([])
       return
     }
@@ -202,7 +216,7 @@ export function TargetFormDialog({
     return () => {
       cancelled = true
     }
-  }, [open, form.source_kind, form.channel_id])
+  }, [open, shared, form.source_kind, form.channel_id])
 
   async function fetchRate(mode: FormState["recharge_rate_mode"]) {
     rateRequest.current?.abort()
@@ -222,7 +236,7 @@ export function TargetFormDialog({
         {
           method: "POST",
           signal: controller.signal,
-          body: JSON.stringify({ base_url: rateBaseURL, proxy_enabled: form.proxy_enabled }),
+          body: JSON.stringify(shared ? { target_id: target?.id } : { base_url: rateBaseURL, proxy_enabled: form.proxy_enabled }),
         },
       )
       if (controller.signal.aborted) return
@@ -243,6 +257,24 @@ export function TargetFormDialog({
     rateRequest.current?.abort()
     setFetchingRate(false)
     setForm({ ...form, recharge_rate_mode: "manual", recharge_rate: value })
+  }
+
+  async function handleDetach() {
+    if (!target) return
+    setSubmitting(true)
+    try {
+      const saved = await apiFetch<ProbeTarget>(
+        `/intelligence/targets/${target.id}/detach-connection`,
+        { method: "POST" },
+      )
+      onSaved(saved)
+      onOpenChange(false)
+      toast.success("已解除共享连接，当前凭据已保存到目标")
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "解除共享连接失败")
+    } finally {
+      setSubmitting(false)
+    }
   }
 
   async function handleEnsureKey() {
@@ -268,7 +300,7 @@ export function TargetFormDialog({
     setError(null)
 
     if (!form.name.trim()) {
-      setError("请填写监测目标名称")
+      setError(connectionMode ? "请填写共享连接名称" : "请填写监测目标名称")
       return
     }
     if (form.source_kind === "channel" && !form.channel_id) {
@@ -303,10 +335,8 @@ export function TargetFormDialog({
       return
     }
 
-    const payload: ProbeTargetInput = {
+    const connectionFields = {
       name: form.name.trim(),
-      slug: form.slug.trim() || undefined,
-      family: form.family,
       source_kind: form.source_kind,
       channel_id: form.source_kind === "channel" ? Number(form.channel_id) : 0,
       source_group_id:
@@ -316,14 +346,18 @@ export function TargetFormDialog({
       source_group_name:
         form.source_kind === "channel" ? form.source_group_name.trim() : "",
       base_url: form.base_url.trim(),
-      api_key_source:
-        form.source_kind === "channel" ? form.api_key_source : "manual",
+      api_key_source: form.source_kind === "channel" ? form.api_key_source : ("manual" as const),
       api_key: form.api_key.trim() || undefined,
-      protocol: form.protocol,
-      auth_style: form.auth_style,
       proxy_enabled: form.proxy_enabled,
       user_agent: form.user_agent.trim() || undefined,
       extra_headers_json: form.extra_headers_json.trim() || undefined,
+    }
+    const payload: ProbeTargetInput = {
+      ...connectionFields,
+      slug: form.slug.trim() || undefined,
+      family: form.family,
+      protocol: form.protocol,
+      auth_style: form.auth_style,
       sort_order: Number(form.sort_order || 0),
       enabled: form.enabled,
       embed_visible: form.embed_visible,
@@ -336,6 +370,18 @@ export function TargetFormDialog({
 
     setSubmitting(true)
     try {
+      if (onConnectionSaved) {
+        const saved = await apiFetch<ProbeConnection>(
+          connection ? `/intelligence/connections/${connection.id}` : "/intelligence/connections",
+          {
+            method: connection ? "PUT" : "POST",
+            body: JSON.stringify({ ...connectionFields, version: connection?.version }),
+          },
+        )
+        toast.success("共享连接已保存")
+        onConnectionSaved(saved)
+        return
+      }
       const saved = isEdit
         ? await apiFetch<ProbeTarget>(`/intelligence/targets/${target!.id}`, {
             method: "PUT",
@@ -365,10 +411,14 @@ export function TargetFormDialog({
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>
-            {isEdit ? `编辑监测目标 · ${target?.name}` : "新增监测目标"}
+            {connectionMode
+              ? (isEdit ? "编辑共享连接" : "新建共享连接")
+              : (isEdit ? `编辑监测目标 · ${target?.name}` : "新增监测目标")}
           </DialogTitle>
           <DialogDescription>
-            监测目标完全独立于转发网关。新建目标默认不自动开启定时测活，保存后请在「插件配置」中按需启用。
+            {connectionMode
+              ? "保存后，所有关联目标将使用此连接的地址、密钥和请求设置。"
+              : "新建目标默认关闭定时测活，可在插件配置中按需启用。"}
           </DialogDescription>
         </DialogHeader>
 
@@ -382,9 +432,17 @@ export function TargetFormDialog({
             </div>
           ) : null}
 
-          <div className="grid gap-3 sm:grid-cols-2">
+          {shared && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 p-3 text-sm">
+              <p>连接凭据由共享连接「{target?.connection_name}」统一维护。</p>
+              <Button type="button" variant="outline" size="sm" disabled={submitting} onClick={handleDetach}>
+                解除共享连接
+              </Button>
+            </div>
+          )}
+          <div className={connectionMode ? "" : "grid gap-3 sm:grid-cols-2"}>
             <div className="space-y-1.5">
-              <Label htmlFor="pt-name">目标名称</Label>
+              <Label htmlFor="pt-name">{connectionMode ? "连接名称" : "目标名称"}</Label>
               <Input
                 id="pt-name"
                 placeholder="例如：主站 GPT-5 / Claude 专线"
@@ -393,11 +451,11 @@ export function TargetFormDialog({
                 required
                 disabled={submitting}
               />
-              <p className="text-[11px] leading-4 text-muted-foreground">
+              <p hidden={connectionMode} className="text-[11px] leading-4 text-muted-foreground">
                 同一目标站可保存多个检测目标，建议写明模型或线路方便区分。
               </p>
             </div>
-            <div className="space-y-1.5">
+            <div hidden={connectionMode} className="space-y-1.5">
               <Label htmlFor="pt-slug">URL 标识 Slug（可选）</Label>
               <Input
                 id="pt-slug"
@@ -410,7 +468,7 @@ export function TargetFormDialog({
                 留空将自动生成且遇冲突自动加 -2/-3；手填须全局唯一（英文字母、数字、连字符）。
               </p>
             </div>
-            <div className="space-y-1.5">
+            <div hidden={connectionMode} className="space-y-1.5">
               <Label htmlFor="pt-family">模型家族标签</Label>
               <Select
                 value={form.family}
@@ -431,7 +489,7 @@ export function TargetFormDialog({
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1.5">
+            <div hidden={connectionMode} className="space-y-1.5">
               <Label htmlFor="pt-order">排序权重（越小越靠前）</Label>
               <Input
                 id="pt-order"
@@ -446,8 +504,8 @@ export function TargetFormDialog({
           </div>
 
           <div className="space-y-3 rounded-lg border border-border p-3.5">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
+            <div className={connectionMode || shared ? "" : "grid gap-3 sm:grid-cols-2"}>
+              <div hidden={shared} className="space-y-1.5">
                 <Label htmlFor="pt-source">来源模式</Label>
                 <Select
                   value={form.source_kind}
@@ -471,7 +529,7 @@ export function TargetFormDialog({
                   </SelectContent>
                 </Select>
               </div>
-              <div className="space-y-1.5">
+              <div hidden={connectionMode} className="space-y-1.5">
                 <Label htmlFor="pt-proto">探测协议</Label>
                 <Select
                   value={form.protocol}
@@ -502,7 +560,7 @@ export function TargetFormDialog({
               </div>
             </div>
 
-            {form.source_kind === "channel" ? (
+            {shared ? null : form.source_kind === "channel" ? (
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label htmlFor="pt-ch">绑定监控渠道</Label>
@@ -645,14 +703,14 @@ export function TargetFormDialog({
               </div>
             )}
 
-            <div className="grid gap-3 sm:grid-cols-2">
-              {form.source_kind === "direct" ||
+            <div className={connectionMode || shared ? "" : "grid gap-3 sm:grid-cols-2"}>
+              {shared ? null : form.source_kind === "direct" ||
               form.api_key_source === "manual" ? (
                 <div className="space-y-1.5">
                   <Label htmlFor="pt-key">
                     API Key
-                    {isEdit && target?.api_key_hint
-                      ? `（当前 ${target.api_key_hint}，留空保留原值）`
+                    {isEdit && source?.api_key_hint
+                      ? `（当前 ${source.api_key_hint}，留空保留原值）`
                       : ""}
                   </Label>
                   <Input
@@ -675,7 +733,7 @@ export function TargetFormDialog({
                         ? `已托管 ${keyHint}`
                         : "保存后可一键在渠道创建专用监测 Key"}
                     </span>
-                    {isEdit ? (
+                    {isEdit && !connectionMode ? (
                       <Button
                         type="button"
                         size="sm"
@@ -696,7 +754,7 @@ export function TargetFormDialog({
                 </div>
               )}
 
-              <div className="space-y-1.5">
+              <div hidden={connectionMode} className="space-y-1.5">
                 <Label htmlFor="pt-auth-style">鉴权头格式</Label>
                 <Select
                   value={form.auth_style}
@@ -718,7 +776,7 @@ export function TargetFormDialog({
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className={shared ? "hidden" : "grid gap-3 sm:grid-cols-2"}>
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-1.5">
                 <Label htmlFor="pt-ua">自定义 User-Agent（可选）</Label>
@@ -755,14 +813,14 @@ export function TargetFormDialog({
                 disabled={submitting}
               />
               <p className="text-[11px] leading-4 text-muted-foreground">
-                点击预设仅填入上方输入框，保存后对该目标全部检测生效；部分客户端专属路由还可能检查其他请求信息。
+                选择预设后，保存即可生效。
               </p>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="pt-headers">额外请求头 JSON（可选）</Label>
               <Input
                 id="pt-headers"
-                placeholder='{"X-Custom-Header":"value"}'
+                placeholder={isEdit ? "敏感请求头留空保留，填写 {} 清除" : '{"X-Custom-Header":"value"}'}
                 value={form.extra_headers_json}
                 onChange={(e) =>
                   setForm({ ...form, extra_headers_json: e.target.value })
@@ -772,8 +830,8 @@ export function TargetFormDialog({
             </div>
           </div>
 
-          <div className="grid gap-2.5 sm:grid-cols-3">
-            <div className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
+          <div className={connectionMode ? "" : shared ? "grid gap-2.5 sm:grid-cols-2" : "grid gap-2.5 sm:grid-cols-3"}>
+            <div className={connectionMode ? "hidden" : "flex items-center justify-between rounded-lg border border-border px-3 py-2"}>
               <div>
                 <p className="text-xs font-medium">启用</p>
                 <p className="text-[11px] text-muted-foreground">停用暂停调度与公开</p>
@@ -784,7 +842,7 @@ export function TargetFormDialog({
                 disabled={submitting}
               />
             </div>
-            <div className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
+            <div className={connectionMode ? "hidden" : "flex items-center justify-between rounded-lg border border-border px-3 py-2"}>
               <div>
                 <p className="text-xs font-medium">对外 Embed</p>
                 <p className="text-[11px] text-muted-foreground">允许嵌入展示</p>
@@ -795,7 +853,7 @@ export function TargetFormDialog({
                 disabled={submitting}
               />
             </div>
-            <div className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
+            <div className={shared ? "hidden" : "flex items-center justify-between rounded-lg border border-border px-3 py-2"}>
               <div>
                 <p className="text-xs font-medium">走系统代理</p>
                 <p className="text-[11px] text-muted-foreground">使用全局代理</p>
@@ -808,7 +866,7 @@ export function TargetFormDialog({
             </div>
           </div>
 
-          <section className="space-y-3 rounded-lg border border-border p-3" aria-labelledby="pt-pricing">
+          <section hidden={connectionMode} className="space-y-3 rounded-lg border border-border p-3" aria-labelledby="pt-pricing">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 id="pt-pricing" className="text-sm font-medium">价格倍率与标签</h3>
               <output className="text-xs font-medium tabular-nums text-muted-foreground">
@@ -890,7 +948,7 @@ export function TargetFormDialog({
             </div>
           </section>
 
-          <div className="space-y-1.5">
+          <div hidden={connectionMode} className="space-y-1.5">
             <Label htmlFor="pt-notes">备注（仅内部可见）</Label>
             <Textarea
               id="pt-notes"
@@ -918,7 +976,7 @@ export function TargetFormDialog({
               取消
             </Button>
             <Button type="submit" disabled={submitting || fetchingRate}>
-              {submitting ? "保存中..." : "保存目标"}
+              {submitting ? "保存中..." : connectionMode ? "保存连接" : "保存目标"}
             </Button>
           </DialogFooter>
         </form>

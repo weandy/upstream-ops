@@ -1153,6 +1153,8 @@ interface ProbeTargetPricing {
 }
 
 export interface ProbeTarget extends ProbeTargetPricing {
+  connection_id?: number | null
+  connection_name?: string
   id: number
   name: string
   slug: string

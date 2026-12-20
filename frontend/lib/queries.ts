@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react"
 import { apiFetch } from "@/lib/api"
+import type { ConnectionSummary } from "@/lib/intelligence-connection-types"
 import type { BudgetSettings, CostSummary } from "@/lib/intelligence-cost-types"
 import { useRefreshTick } from "@/lib/refresh-context"
 import type {
@@ -357,6 +358,10 @@ export function useIntelligenceBudget() {
 
 export function useIntelligenceDetectors() {
   return useApi<DetectorMeta[]>("/intelligence/detectors", false)
+}
+
+export function useIntelligenceConnections(enabled = true) {
+  return useApi<ConnectionSummary[]>(enabled ? "/intelligence/connections" : null, false)
 }
 
 export function useIntelligenceTargets() {
