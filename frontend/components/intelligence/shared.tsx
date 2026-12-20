@@ -34,6 +34,7 @@ export {
 const tpsReasons: Record<string, string> = {
   buffered: "单包返回",
   span_too_short: "正文到达跨度过短，采样不足",
+  insufficient_steady_window: "稳态测速窗口不足",
   suspect_buffered: "疑似假流式攒包",
   chunk_concentrated: "正文集中在单批到达",
   too_few_chunks: "正文到达不足 3 批",

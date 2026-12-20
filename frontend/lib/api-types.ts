@@ -1244,6 +1244,9 @@ export interface ProbeLivenessSample {
   probe_kind?: "liveness" | "speed"
   metrics_version?: number
   visible_span_us?: number
+  peak200_ratio?: number
+  delivery_group_count?: number
+  steady_span_us?: number
   visible_chunk_count?: number
   visible_tokens?: number
   sub5ms_burst_ratio?: number

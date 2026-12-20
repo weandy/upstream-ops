@@ -834,9 +834,9 @@ func TestVisibleStreamThroughput(t *testing.T) {
 		go func() {
 			defer writer.Close()
 			io.WriteString(writer, delta+delta)
-			time.Sleep(75 * time.Millisecond)
+			time.Sleep(125 * time.Millisecond)
 			io.WriteString(writer, delta)
-			time.Sleep(75 * time.Millisecond)
+			time.Sleep(125 * time.Millisecond)
 			io.WriteString(writer, delta+delta+end)
 		}()
 		res, err := readSSEStream(body, storage.ProbeProtocolOpenAIChat, time.Now(), false)
@@ -845,7 +845,8 @@ func TestVisibleStreamThroughput(t *testing.T) {
 		}
 
 		finalizeResponseMetrics(res)
-		if res.GenerationMS < 120 || res.TPS != 12e6/float64(res.VisibleSpanUS) || res.VisibleBytes != 20 || res.MaxGapUS < 70000 || res.ITLP50MS < 70 || res.Sub5msBurstRatio != 0 || res.TPSInvalidReason != "" {
+		if res.GenerationMS < 200 || res.TPS != 12e6/float64(res.VisibleSpanUS) || res.VisibleBytes != 20 || res.MaxGapUS < 70000 || res.ITLP50MS < 70 || res.Sub5msBurstRatio != 0 || res.TPSInvalidReason != "" ||
+			res.Peak200Ratio > 0.60 || res.DeliveryGroupCount != 3 || res.SteadySpanUS != res.VisibleSpanUS || res.SteadyActiveBuckets != 3 {
 			t.Fatalf("visible TPS %+v", res)
 		}
 	}
@@ -890,16 +891,19 @@ func TestVisibleCadence(t *testing.T) {
 		{"two reads", 25, 2, 1, 24, 50000, 100, 0, "low", "too_few_chunks"},
 		{"delayed burst", 25, 8, 3, 4, 40000, 1200, 0, "low", "suspect_buffered"},
 		{"dominant read", 25, 6, 1, 20, 60000, 200, 0, "low", "suspect_buffered"},
-		{"benchmark", 140, 70, 2, 2, 345000, 1200, 400, "high", ""},
+		{"benchmark", 140, 70, 2, 2, 345000, 1200, 0, "low", "insufficient_steady_window"},
 		{"insufficient after first", 10, 6, 3, 3, 200000, 100, 0, "low", "too_few_tokens"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			start := time.Now()
 			res := &Response{
 				Complete: true, OutputTokens: tc.tokens + 5, ReasoningTokens: 5,
-				Content: strings.Repeat("x", tc.tokens), FirstTokenMS: tc.ttft,
+				Content: strings.Repeat("x", tc.tokens), FirstVisibleTextMS: tc.ttft,
 				FirstVisibleAt: start, LastVisibleAt: start.Add(time.Duration(tc.spanUS) * time.Microsecond),
 				VisibleChunkCount: tc.chunks, FirstVisibleBytes: tc.first, MaxVisibleChunkBytes: tc.largest,
+			}
+			if tc.name == "dominant read" {
+				res.Peak200Ratio = 1
 			}
 			if tc.name == "delayed burst" {
 				res.summarizeGaps([]int64{4000, 4000, 16000, 4000, 4000, 4000, 4000})

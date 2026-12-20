@@ -14,8 +14,8 @@ const (
 	DefaultLivenessPrompt = "Write one short sentence of 16 to 24 words describing a calm sunrise over the ocean. Output plain text only."
 	// DefaultLivenessIntervalSec 主动测活默认周期：1 分钟（60 秒），与近 60 分钟逐分钟热力条 1:1 对齐。
 	DefaultLivenessIntervalSec = 60
-	DefaultSpeedIntervalSec    = 600
-	DefaultSpeedPrompt         = "Write one continuous paragraph of 105 to 120 English words describing a calm sunrise over the ocean. Use simple declarative sentences in the present tense. Return only the paragraph in plain text, without a title, markdown, or lists."
+	DefaultSpeedIntervalSec    = 900
+	DefaultSpeedPrompt         = "Write one continuous paragraph of 250 to 270 English words describing a calm sunrise over the ocean. Describe how the light, waves, clouds, and shoreline change from dawn to morning. Use simple declarative sentences in the present tense. Return only the paragraph in plain text, without a title, headings, markdown, or lists."
 	// DefaultLivenessTimeoutSec 主动测活默认超时：30 秒。
 	DefaultLivenessTimeoutSec = 30
 )
@@ -60,6 +60,9 @@ func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclie
 		sample.OutputTokens = resp.OutputTokens
 		sample.TPS = resp.TPS
 		sample.VisibleSpanUS = resp.VisibleSpanUS
+		sample.Peak200Ratio = resp.Peak200Ratio
+		sample.DeliveryGroupCount = resp.DeliveryGroupCount
+		sample.SteadySpanUS = resp.SteadySpanUS
 		sample.VisibleChunkCount = resp.VisibleChunkCount
 		sample.ReasoningTokens = resp.ReasoningTokens
 		sample.VisibleTokens = resp.VisibleTokens

@@ -15,6 +15,7 @@ const (
 	maxDurationSeconds      = int64(1<<63-1) / int64(time.Second)
 
 	defaultLivenessMaxTokens     = 1024
+	defaultSpeedMaxTokens        = 2048
 	defaultCandyMaxTokens        = 16384
 	defaultLMFPDMaxTokens        = 16384
 	defaultPelicanMaxTokens      = 32768

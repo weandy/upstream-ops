@@ -288,8 +288,8 @@ func TestSpeedSummaryAndTrendIsolation(t *testing.T) {
 		{ObservedAt: live, Success: true, GenerationMS: 9, TPS: 2888.89},
 		{ObservedAt: live, Success: true, MetricsVersion: 2, VisibleSpanUS: 48000, GenerationMS: 48, TPS: 458.33, FirstTokenMS: 120, LatencyMS: 170},
 		{ObservedAt: now, Success: true, MetricsVersion: 2, ProbeKind: "speed", StreamVerdict: "suspect_buffered", TPS: 2888.89},
-		{ObservedAt: now, Success: true, MetricsVersion: 2, ProbeKind: "speed", VisibleSpanUS: 345000, TPS: 400, FirstTokenMS: 800, LatencyMS: 1200},
-		{ObservedAt: now, Success: true, MetricsVersion: 2, ProbeKind: "speed", VisibleSpanUS: 690000, TPS: 200},
+		{ObservedAt: now, Success: true, MetricsVersion: 2, ProbeKind: "speed", VisibleSpanUS: 3_000_000, SteadySpanUS: 1_500_000, TPSQuality: "high", TPS: 400, FirstTokenMS: 800, LatencyMS: 3800},
+		{ObservedAt: now, Success: true, MetricsVersion: 2, ProbeKind: "speed", VisibleSpanUS: 4_500_000, SteadySpanUS: 3_000_000, TPSQuality: "high", TPS: 200},
 		{ObservedAt: now, MetricsVersion: 2, ProbeKind: "speed"},
 	}
 	for _, n := range []int{2, 3} {

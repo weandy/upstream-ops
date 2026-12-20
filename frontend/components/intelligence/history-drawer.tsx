@@ -323,7 +323,7 @@ export function HistoryDrawer({
             ) : null}
           </div>
           <SheetDescription>
-            轻量测活统计可用率与延迟。标准测速单独请求 105–120 词英文段落，按可见正文计算 TPS。
+            轻量测活统计可用率与延迟。标准测速单独请求 250–270 词英文段落，按可见正文 20%–85% 区间计算稳态 TPS。
           </SheetDescription>
 
           {perf ? (
@@ -739,16 +739,27 @@ export function HistoryDrawer({
 
 function SampleTPS({ sample }: { sample: ProbeLivenessSample }) {
   const suspect = sample.stream_verdict === "suspect_buffered" || sample.tps_invalid_reason === "suspect_buffered"
+  const referenceTPS = suspect && sample.visible_tokens && sample.latency_ms > 0
+    ? sample.visible_tokens * 1000 / sample.latency_ms : 0
+  const reference = referenceTPS > 0
+    ? `端到端参考吞吐 ${sample.tps_invalid_reason === "estimated_usage" ? "约 " : ""}${referenceTPS.toFixed(1)} tok/s` : ""
+  const delivery = sample.delivery_group_count && sample.peak200_ratio != null
+    ? `Peak200 ${(sample.peak200_ratio * 100).toFixed(1)}% · ${sample.delivery_group_count} 组` : ""
   const details = sample.visible_chunk_count ? [
     `正文 ${sample.visible_tokens ?? 0} token · ${sample.visible_chunk_count} 批`,
     `跨度 ${((sample.visible_span_us ?? 0) / 1000).toFixed(2)} ms`,
+    delivery && `200 ms 集中度 ${delivery}（按 20 ms 间隔分组）`,
+    delivery && `稳态跨度（20%–85%）${((sample.steady_span_us ?? 0) / 1000).toFixed(2)} ms`,
+    reference,
     `批间隔 P50 ${(sample.itl_p50_ms ?? 0).toFixed(2)} ms · 小于 5 ms 占比 ${Math.round((sample.sub5ms_burst_ratio ?? 0) * 100)}%`,
-  ].join("\n") : undefined
+  ].filter(Boolean).join("\n") : undefined
   return (
     <span title={details} className={cn(details && "cursor-help")}>
       {suspect ? (
         <Badge variant="destructive" className="whitespace-nowrap text-[10px]">疑似假流式攒包</Badge>
       ) : sample.tps > 0 ? sample.tps.toFixed(1) : tpsReason(sample.tps_invalid_reason)}
+      {delivery && <span className="block whitespace-nowrap text-[10px] text-muted-foreground">{delivery}</span>}
+      {reference && <span className="block whitespace-nowrap text-[10px] text-muted-foreground">{reference}</span>}
     </span>
   )
 }

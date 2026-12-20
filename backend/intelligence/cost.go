@@ -348,7 +348,7 @@ func (s *Service) previewRequests(req llmclient.Request, key, params string, man
 		req.Prompt = DefaultSpeedPrompt
 		req.ReasoningEffort = ""
 		req.ExplicitMaxTokens = false
-		req.MaxTokens = defaultLivenessMaxTokens
+		req.MaxTokens = defaultSpeedMaxTokens
 	case DetectorKeyLiveness:
 		p, err := parseLivenessParams(params)
 		if err != nil {

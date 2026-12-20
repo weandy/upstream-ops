@@ -123,6 +123,9 @@ func (t *livenessThroughput) add(s storage.ProbeLivenessSample) {
 		return
 	}
 	duration := float64(s.VisibleSpanUS)
+	if s.TPSQuality == "high" && s.SteadySpanUS > 0 {
+		duration = float64(s.SteadySpanUS)
+	}
 	if duration <= 0 {
 		duration = float64(s.GenerationMS) * 1000
 	}

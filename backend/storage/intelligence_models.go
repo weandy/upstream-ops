@@ -105,31 +105,34 @@ const (
 
 // ProbeLivenessSample 主动测活与性能采样时间序列（用于 24h 指标与 60 分钟趋势条）。
 type ProbeLivenessSample struct {
-	ID                uint      `gorm:"primaryKey" json:"id"`
-	TargetID          uint      `gorm:"not null;index:idx_liveness_target_observed" json:"target_id"`
-	ModelName         string    `gorm:"size:256;not null;default:''" json:"model_name"`
-	Success           bool      `gorm:"not null;default:false" json:"success"`
-	HTTPStatus        int       `gorm:"not null;default:0" json:"http_status"`
-	ErrorClass        string    `gorm:"size:32;not null;default:'ok'" json:"error_class"`
-	ErrorMessage      string    `gorm:"type:text;not null;default:''" json:"error_message,omitempty"`
-	FirstTokenMS      int64     `gorm:"not null;default:0" json:"first_token_ms"`
-	LatencyMS         int64     `gorm:"not null;default:0" json:"latency_ms"`
-	ProbeKind         string    `gorm:"size:16;not null;default:'liveness'" json:"probe_kind"`
-	MetricsVersion    int       `gorm:"not null;default:0" json:"metrics_version"`
-	VisibleSpanUS     int64     `gorm:"not null;default:0" json:"visible_span_us"`
-	VisibleChunkCount int       `gorm:"not null;default:0" json:"visible_chunk_count"`
-	ReasoningTokens   int       `gorm:"not null;default:0" json:"reasoning_tokens"`
-	VisibleTokens     int       `gorm:"not null;default:0" json:"visible_tokens"`
-	Sub5msBurstRatio  float64   `gorm:"not null;default:0" json:"sub5ms_burst_ratio"`
-	ITLP50MS          float64   `gorm:"not null;default:0" json:"itl_p50_ms"`
-	MaxGapUS          int64     `gorm:"not null;default:0" json:"max_gap_us"`
-	StreamVerdict     string    `gorm:"size:32;not null;default:''" json:"stream_verdict"`
-	TPSQuality        string    `gorm:"size:12;not null;default:''" json:"tps_quality"`
-	TPSInvalidReason  string    `gorm:"size:40;not null;default:''" json:"tps_invalid_reason,omitempty"`
-	GenerationMS      int64     `gorm:"not null;default:0" json:"generation_ms"`
-	OutputTokens      int       `gorm:"not null;default:0" json:"output_tokens"`
-	TPS               float64   `gorm:"not null;default:0" json:"tps"`
-	ObservedAt        time.Time `gorm:"not null;index:idx_liveness_target_observed;index" json:"observed_at"`
+	ID                 uint      `gorm:"primaryKey" json:"id"`
+	TargetID           uint      `gorm:"not null;index:idx_liveness_target_observed" json:"target_id"`
+	ModelName          string    `gorm:"size:256;not null;default:''" json:"model_name"`
+	Success            bool      `gorm:"not null;default:false" json:"success"`
+	HTTPStatus         int       `gorm:"not null;default:0" json:"http_status"`
+	ErrorClass         string    `gorm:"size:32;not null;default:'ok'" json:"error_class"`
+	ErrorMessage       string    `gorm:"type:text;not null;default:''" json:"error_message,omitempty"`
+	FirstTokenMS       int64     `gorm:"not null;default:0" json:"first_token_ms"`
+	LatencyMS          int64     `gorm:"not null;default:0" json:"latency_ms"`
+	ProbeKind          string    `gorm:"size:16;not null;default:'liveness'" json:"probe_kind"`
+	MetricsVersion     int       `gorm:"not null;default:0" json:"metrics_version"`
+	VisibleSpanUS      int64     `gorm:"not null;default:0" json:"visible_span_us"`
+	Peak200Ratio       float64   `gorm:"column:peak200_ratio;not null;default:0" json:"peak200_ratio"`
+	DeliveryGroupCount int       `gorm:"not null;default:0" json:"delivery_group_count"`
+	SteadySpanUS       int64     `gorm:"not null;default:0" json:"steady_span_us"`
+	VisibleChunkCount  int       `gorm:"not null;default:0" json:"visible_chunk_count"`
+	ReasoningTokens    int       `gorm:"not null;default:0" json:"reasoning_tokens"`
+	VisibleTokens      int       `gorm:"not null;default:0" json:"visible_tokens"`
+	Sub5msBurstRatio   float64   `gorm:"not null;default:0" json:"sub5ms_burst_ratio"`
+	ITLP50MS           float64   `gorm:"not null;default:0" json:"itl_p50_ms"`
+	MaxGapUS           int64     `gorm:"not null;default:0" json:"max_gap_us"`
+	StreamVerdict      string    `gorm:"size:32;not null;default:''" json:"stream_verdict"`
+	TPSQuality         string    `gorm:"size:12;not null;default:''" json:"tps_quality"`
+	TPSInvalidReason   string    `gorm:"size:40;not null;default:''" json:"tps_invalid_reason,omitempty"`
+	GenerationMS       int64     `gorm:"not null;default:0" json:"generation_ms"`
+	OutputTokens       int       `gorm:"not null;default:0" json:"output_tokens"`
+	TPS                float64   `gorm:"not null;default:0" json:"tps"`
+	ObservedAt         time.Time `gorm:"not null;index:idx_liveness_target_observed;index" json:"observed_at"`
 }
 
 // LegacyShortSpan 识别旧算法保存的瞬时峰值，仅在读取时过滤。

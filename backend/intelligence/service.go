@@ -680,7 +680,7 @@ func (s *Service) runProbeNow(ctx context.Context, targetID uint, modelOverride,
 			}
 		}
 		prompt = DefaultSpeedPrompt
-		maxTokens = defaultLivenessMaxTokens
+		maxTokens = defaultSpeedMaxTokens
 	}
 	opts := RunOptions{Manual: manual, ModelOverride: model}
 	if err := s.preflight(target.ID, []string{kind}, opts); err != nil {

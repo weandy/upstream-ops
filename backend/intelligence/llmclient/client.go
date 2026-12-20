@@ -123,6 +123,10 @@ type Response struct {
 	VisibleBytes           int       `json:"visible_bytes"`
 	VisibleTokens          int       `json:"visible_tokens"`
 	VisibleSpanUS          int64     `json:"visible_span_us"`
+	Peak200Ratio           float64   `json:"peak200_ratio"`
+	DeliveryGroupCount     int       `json:"delivery_group_count"`
+	SteadySpanUS           int64     `json:"steady_span_us"`
+	SteadyActiveBuckets    int       `json:"steady_active_buckets"`
 	Sub5msBurstRatio       float64   `json:"sub5ms_burst_ratio"`
 	MaxGapUS               int64     `json:"max_gap_us"`
 	ITLP50MS               float64   `json:"itl_p50_ms"`
@@ -150,6 +154,8 @@ type Response struct {
 	ErrorParam             string    `json:"-"`
 	ErrorCode              string    `json:"-"`
 	RetryAfterSec          int       `json:"retry_after_sec,omitempty"`
+
+	visibleReads []visibleRead
 }
 
 // Client 三协议流式客户端。

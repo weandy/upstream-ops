@@ -20,6 +20,12 @@ import (
 
 var thinkTagRe = regexp.MustCompile(`(?is)<think>(.*?)</think>`)
 
+// 仅记录独立正文读取相对首批的时间与字节增量。
+type visibleRead struct {
+	relUS    int64
+	visBytes int
+}
+
 // A burst may contain multiple SSE events in one read. Give them the same arrival time.
 type timedSSEReader struct {
 	io.Reader
@@ -68,7 +74,6 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 		eventBatch, lastVisibleBatch int
 		firstOutput                  time.Time
 		res                          Response
-		chunkBytes                   int
 		gaps                         []int64
 		deltaCount                   int
 		terminalOK                   bool
@@ -98,21 +103,21 @@ func readSSEStream(r io.Reader, proto string, started time.Time, buffered bool) 
 			return
 		}
 		if lastVisibleBatch != eventBatch {
-			if res.VisibleChunkCount > 0 {
+			if res.VisibleChunkCount == 0 {
+				res.FirstVisibleAt = eventAt
+			} else {
 				gaps = append(gaps, eventAt.Sub(res.LastVisibleAt).Microseconds())
 			}
 			lastVisibleBatch = eventBatch
-			res.VisibleChunkCount++
+			res.visibleReads = append(res.visibleReads, visibleRead{relUS: eventAt.Sub(res.FirstVisibleAt).Microseconds()})
+			res.VisibleChunkCount = len(res.visibleReads)
 			res.LastVisibleAt = eventAt
-			chunkBytes = 0
 		}
-		chunkBytes += len(text)
+		batch := &res.visibleReads[res.VisibleChunkCount-1]
+		batch.visBytes += len(text)
 		res.VisibleBytes += len(text)
-		if res.VisibleChunkCount == 1 {
-			res.FirstVisibleAt = eventAt
-			res.FirstVisibleBytes = chunkBytes
-		}
-		res.MaxVisibleChunkBytes = max(res.MaxVisibleChunkBytes, chunkBytes)
+		res.FirstVisibleBytes = res.visibleReads[0].visBytes
+		res.MaxVisibleChunkBytes = max(res.MaxVisibleChunkBytes, batch.visBytes)
 		capture(&contentBuf, text)
 	}
 
@@ -457,6 +462,57 @@ func parseNonStreamJSON(raw []byte, proto string, started time.Time) *Response {
 	return res
 }
 
+// 滑动窗口统计集中度，累计字节首次达到 20% 和 85% 的批次界定回归区间。
+func (res *Response) steadyThroughput() float64 {
+	reads := res.visibleReads
+	if len(reads) == 0 || res.VisibleBytes == 0 {
+		return 0
+	}
+	var left, windowBytes, peakBytes, cumulative int
+	var t20, t85 int64
+	for i, read := range reads {
+		if i == 0 || read.relUS-reads[i-1].relUS >= 20_000 {
+			res.DeliveryGroupCount++
+		}
+		windowBytes += read.visBytes
+		for read.relUS-reads[left].relUS > 200_000 {
+			windowBytes -= reads[left].visBytes
+			left++
+		}
+		peakBytes = max(peakBytes, windowBytes)
+		if cumulative*100 < res.VisibleBytes*20 {
+			t20 = read.relUS
+		}
+		if cumulative*100 < res.VisibleBytes*85 {
+			t85 = read.relUS
+		}
+		cumulative += read.visBytes
+	}
+	res.Peak200Ratio = float64(peakBytes) / float64(res.VisibleBytes)
+	res.SteadySpanUS = t85 - t20
+	// 对累计 token 阶梯函数做连续时间最小二乘拟合，同一时刻拆成多批不改变斜率。
+	lastBucket := int64(-1)
+	var weightedTokens float64
+	for _, read := range reads {
+		if read.relUS < t20 || read.relUS > t85 {
+			continue
+		}
+		if bucket := read.relUS / 100_000; bucket != lastBucket {
+			res.SteadyActiveBuckets++
+			lastBucket = bucket
+		}
+		if res.SteadySpanUS > 0 {
+			u := float64(read.relUS-t20) / float64(res.SteadySpanUS)
+			delta := float64(res.VisibleTokens) * float64(read.visBytes) / float64(res.VisibleBytes)
+			weightedTokens += delta * u * (1 - u)
+		}
+	}
+	if res.SteadySpanUS == 0 {
+		return 0
+	}
+	return 6e6 * weightedTokens / float64(res.SteadySpanUS)
+}
+
 func finalizeResponseMetrics(res *Response) {
 	if res == nil {
 		return
@@ -473,54 +529,56 @@ func finalizeResponseMetrics(res *Response) {
 	if res.VisibleBytes == 0 {
 		res.VisibleBytes = len(res.Content)
 	}
+	fit := res.steadyThroughput()
+	res.visibleReads = nil
 	if !res.Complete {
 		return
 	}
-	res.TPSQuality = "low"
+	res.TPS, res.TPSQuality = 0, "low"
+	span := res.VisibleSpanUS
 	if res.StreamBuffered || res.VisibleChunkCount <= 1 || res.Content == "" {
 		res.StreamVerdict = "buffered"
 		res.TPSInvalidReason = "buffered"
 		return
 	}
-	span := res.VisibleSpanUS
-	fraction := float64(res.MaxVisibleChunkBytes) / float64(res.VisibleBytes)
-	// 超短突吐、长等待后的密集到达和单批倾泻都无法代表解码节奏。
-	burst := res.FirstTokenMS >= 800 && res.VisibleChunkCount >= 6 && res.Sub5msBurstRatio >= 0.80
-	var cadenceReason string
-	switch {
-	case res.VisibleChunkCount < 3:
-		cadenceReason = "too_few_chunks"
-	case span < 25000 || (span < 80000 && (burst || fraction > 0.75)):
+	// 即使用量缺失，读取时序仍能识别集中倾泻。缺测原因优先保留用量问题。
+	if res.Peak200Ratio >= 0.80 || (res.VisibleTokens >= 60 && span < 250_000) || span < 25_000 ||
+		(res.VisibleChunkCount >= 6 && res.FirstVisibleTextMS >= 800 && span < 80_000 && res.Sub5msBurstRatio >= 0.80) {
 		res.StreamVerdict = "suspect_buffered"
-		cadenceReason = "suspect_buffered"
-	case span < 30000 || (span < 120000 && (res.VisibleChunkCount < 5 || fraction > 0.45)):
-		cadenceReason = "span_too_short"
-	case fraction > 0.75:
-		cadenceReason = "chunk_concentrated"
-	default:
-		res.StreamVerdict = "genuine_sse"
 	}
 	switch {
 	case res.UsageEstimated:
 		res.TPSInvalidReason = "estimated_usage"
 	case res.TPSInvalidReason != "" || res.VisibleTokens <= 0 || (res.Reasoning != "" && res.ReasoningTokens == 0):
 		res.TPSInvalidReason = "hidden_reasoning_unsplit"
-	case cadenceReason != "":
-		res.TPSInvalidReason = cadenceReason
+	case res.StreamVerdict == "suspect_buffered":
+		res.TPSInvalidReason = "suspect_buffered"
+	case res.VisibleTokens >= 100:
+		if res.Peak200Ratio >= 0.50 || span < 1_500_000 || res.SteadySpanUS < 1_200_000 || res.SteadyActiveBuckets < 10 {
+			res.TPSInvalidReason = "insufficient_steady_window"
+			return
+		}
+		res.TPS, res.TPSQuality = fit, "high"
+	case res.VisibleChunkCount < 3:
+		res.TPSInvalidReason = "too_few_chunks"
 	default:
 		// 首批正文在计时起点已经到达，按字节占比估算该批 token。
 		first := max(1, int(math.Round(float64(res.VisibleTokens)*float64(res.FirstVisibleBytes)/float64(res.VisibleBytes))))
 		measured := res.VisibleTokens - first
-		if measured < 8 {
+		fraction := float64(res.MaxVisibleChunkBytes) / float64(res.VisibleBytes)
+		switch {
+		case measured < 8:
 			res.TPSInvalidReason = "too_few_tokens"
-			return
+		case span < 30_000 || (span < 120_000 && (res.VisibleChunkCount < 5 || fraction > 0.45)):
+			res.TPSInvalidReason = "span_too_short"
+		default:
+			res.TPS = float64(measured) * 1e6 / float64(span)
+			res.TPSQuality = "normal"
 		}
+	}
+	if res.TPS > 0 {
+		res.StreamVerdict = "genuine_sse"
 		res.GenerationMS = span / 1000
-		res.TPS = float64(measured) * 1e6 / float64(span)
-		res.TPSQuality = "normal"
-		if measured >= 100 && span >= 120000 && res.VisibleChunkCount >= 6 && fraction <= 0.45 {
-			res.TPSQuality = "high"
-		}
 	}
 }
 

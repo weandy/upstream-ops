@@ -1098,7 +1098,8 @@ func TestIndependentSpeedSchedule(t *testing.T) {
 	cipher, _ := crypto.NewCipher("bg-runner-secret-32-bytes!!!!!!!!")
 	stub := &stubLLMClient{resp: &llmclient.Response{
 		Content: "paragraph", Complete: true, VisibleTokens: 140, ReasoningTokens: 20, OutputTokens: 160,
-		VisibleSpanUS: 345000, TPS: 400, TPSQuality: "high", StreamVerdict: "genuine_sse",
+		VisibleSpanUS: 2_500_000, TPS: 56, TPSQuality: "high", StreamVerdict: "genuine_sse",
+		Peak200Ratio: 0.12, DeliveryGroupCount: 23, SteadySpanUS: 1_600_000,
 	}}
 	svc := NewService(db, cipher, nil, stub, nil)
 	ctx := context.Background()
@@ -1120,11 +1121,11 @@ func TestIndependentSpeedSchedule(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg := cfgs[0]
-		if name != "off" && (cfg.NextSpeedAt == nil || cfg.NextSpeedAt.Before(start.Add(600*time.Second))) {
+		if name != "off" && (cfg.NextSpeedAt == nil || cfg.NextSpeedAt.Before(start.Add(15*time.Minute))) {
 			t.Fatalf("initial schedule %+v", cfg)
 		}
 	}
-	now := start.Add(11 * time.Minute)
+	now := start.Add(16 * time.Minute)
 	for i := 0; i < 2; i++ {
 		svc.dispatchSpeedJobs(ctx, ctx, slots.speed, now)
 		svc.jobWG.Wait()
@@ -1133,17 +1134,19 @@ func TestIndependentSpeedSchedule(t *testing.T) {
 		t.Fatalf("want two independent requests, got %d", len(stub.reqs))
 	}
 	for _, req := range stub.reqs {
-		if req.Prompt != DefaultSpeedPrompt || req.MaxTokens != defaultLivenessMaxTokens {
+		if req.Prompt != DefaultSpeedPrompt || !strings.Contains(req.Prompt, "250 to 270 English words") || req.MaxTokens != 2048 {
 			t.Fatal("unexpected speed request")
 		}
 	}
 	for _, id := range ids[:2] {
 		cfg, err := svc.Configs.Find(id, DetectorKeyLiveness)
-		if err != nil || cfg.LastRunAt != nil || cfg.NextSpeedAt == nil || !cfg.NextSpeedAt.Equal(now.Add(600*time.Second)) {
+		if err != nil || cfg.LastRunAt != nil || cfg.NextSpeedAt == nil || !cfg.NextSpeedAt.Equal(now.Add(15*time.Minute)) {
 			t.Fatalf("schedule %+v %v", cfg, err)
 		}
 		rows, err := svc.Liveness.ListRecentByTarget(id, 3)
-		if err != nil || len(rows) != 1 || rows[0].ProbeKind != "speed" || rows[0].MetricsVersion != 2 || rows[0].VisibleSpanUS != 345000 || rows[0].ReasoningTokens != 20 || rows[0].TPSQuality != "high" {
+		if err != nil || len(rows) != 1 || rows[0].ProbeKind != "speed" || rows[0].MetricsVersion != 2 ||
+			rows[0].VisibleSpanUS != 2_500_000 || rows[0].ReasoningTokens != 20 || rows[0].TPSQuality != "high" ||
+			rows[0].Peak200Ratio != 0.12 || rows[0].DeliveryGroupCount != 23 || rows[0].SteadySpanUS != 1_600_000 {
 			t.Fatalf("samples %+v %v", rows, err)
 		}
 		alerts, err := svc.Liveness.ListRecentLiveness(id, 1)

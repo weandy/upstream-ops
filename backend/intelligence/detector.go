@@ -174,7 +174,7 @@ func (LivenessDetector) Meta() DetectorMeta {
 				Label:       "标准测速间隔（秒）",
 				Type:        "number",
 				Default:     DefaultSpeedIntervalSec,
-				Description: "留空每 600 秒单独请求一次 105–120 词英文段落，设为 0 关闭自动测速。",
+				Description: "留空每 900 秒单独请求一次 250–270 词英文段落，设为 0 关闭自动测速。",
 			},
 			detectorBudgetField("最大输出 Token", defaultLivenessMaxTokens, "限制单次测活输出。"),
 		},
