@@ -197,7 +197,10 @@ func (LivenessDetector) Run(ctx context.Context, client LLMClient, req DetectorR
 	}
 	llmReq.ExplicitMaxTokens = llmReq.ExplicitMaxTokens || p.MaxTokens > 0
 	llmReq.MaxTokens = effectiveDetectorBudget(p.MaxTokens, llmReq.MaxTokens, defaultLivenessMaxTokens)
-	sample, retryAfter := runLivenessProbeDetailed(ctx, client, llmReq, req.TargetID)
+	sample, retryAfter, err := runLivenessProbeDetailed(ctx, client, llmReq, req.TargetID)
+	if err != nil {
+		return nil, err
+	}
 	status := storage.IntelligenceStatusNormal
 	summary := fmt.Sprintf("TTFT %dms · %.1f t/s", sample.FirstTokenMS, sample.TPS)
 	if sample.TPSInvalidReason != "" {

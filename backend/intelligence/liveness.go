@@ -20,11 +20,11 @@ const (
 
 // RunLivenessProbe 执行一次主动流式测活，返回可直接落库的采样记录与上游建议退避秒数（如 429 Retry-After）。
 func RunLivenessProbe(ctx context.Context, client LLMClient, req llmclient.Request, targetID uint) *storage.ProbeLivenessSample {
-	sample, _ := runLivenessProbeDetailed(ctx, client, req, targetID)
+	sample, _, _ := runLivenessProbeDetailed(ctx, client, req, targetID)
 	return sample
 }
 
-func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclient.Request, targetID uint) (*storage.ProbeLivenessSample, int) {
+func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclient.Request, targetID uint) (*storage.ProbeLivenessSample, int, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		req.Prompt = DefaultLivenessPrompt
 	}
@@ -37,6 +37,9 @@ func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclie
 
 	now := time.Now().UTC()
 	resp, err := client.Complete(ctx, req)
+	if budgetStopped(err) {
+		return nil, 0, err
+	}
 	retryAfter := 0
 	sample := &storage.ProbeLivenessSample{
 		TargetID:   targetID,
@@ -61,7 +64,7 @@ func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclie
 			sample.ErrorClass = llmclient.ErrorClassNetwork
 		}
 		sample.ErrorMessage = formatLivenessFailure(resp, err, req)
-		return sample, retryAfter
+		return sample, retryAfter, nil
 	}
 	if resp == nil || !resp.Complete || strings.TrimSpace(resp.Content) == "" {
 		sample.Success = false
@@ -69,11 +72,11 @@ func runLivenessProbeDetailed(ctx context.Context, client LLMClient, req llmclie
 			sample.ErrorClass = llmclient.ErrorClassTruncated
 		}
 		sample.ErrorMessage = formatLivenessFailure(resp, nil, req)
-		return sample, retryAfter
+		return sample, retryAfter, nil
 	}
 
 	sample.Success = true
 	sample.ErrorClass = llmclient.ErrorClassOK
 	sample.ErrorMessage = ""
-	return sample, 0
+	return sample, 0, nil
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/intelligence/llmclient"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -386,6 +387,9 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 	ctx, meter := s.meterContext(ctx, target, key, opts)
 	// 主动测活不做跨目标缓存复用，需要如实采集本目标实时延迟。
 	if meta.Category == DetectorCategoryLiveness {
+		if err := s.preflight(targetID, []string{key}, opts); err != nil {
+			return nil, err
+		}
 		res, runErr := det.Run(ctx, s.Client, DetectorRunRequest{
 			TargetID:   target.ID,
 			ParamsJSON: params,
@@ -475,7 +479,10 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 		}
 	}
 	runProbe := func() (*DetectorRunResult, error) {
-		return det.Run(ctx, s.Client, DetectorRunRequest{
+		if err := s.preflight(targetID, []string{key}, opts); err != nil {
+			return nil, err
+		}
+		result, err := det.Run(ctx, s.Client, DetectorRunRequest{
 			TargetID:            target.ID,
 			ParamsJSON:          params,
 			Manual:              opts.Manual,
@@ -496,6 +503,10 @@ func (s *Service) executeDetector(ctx context.Context, targetID uint, key string
 				Timeout:         timeout,
 			},
 		})
+		if stopped := meter.stopError(); stopped != nil {
+			return nil, stopped
+		}
+		return result, err
 	}
 	var (
 		res    *DetectorRunResult
@@ -564,21 +575,31 @@ func (s *Service) RunEnabledDetectors(ctx context.Context, targetID uint) (map[s
 	if err != nil {
 		return nil, err
 	}
-	results := make(map[string]*DetectorRunResult)
+	var keys []string
 	for _, cfg := range cfgs {
-		if !cfg.Enabled {
-			continue
+		if cfg.Enabled {
+			keys = append(keys, cfg.DetectorKey)
 		}
-		res, err := s.ExecuteDetector(ctx, targetID, cfg.DetectorKey, RunOptions{Manual: true})
+	}
+	opts := RunOptions{Manual: true, executionUUID: uuid.NewString()}
+	if err := s.preflight(targetID, keys, opts); err != nil {
+		return nil, err
+	}
+	results := make(map[string]*DetectorRunResult)
+	for _, key := range keys {
+		res, err := s.ExecuteDetector(ctx, targetID, key, opts)
+		if budgetStopped(err) {
+			return results, err
+		}
 		if err != nil {
-			results[cfg.DetectorKey] = &DetectorRunResult{
+			results[key] = &DetectorRunResult{
 				Status:       storage.IntelligenceStatusError,
 				Summary:      "执行失败",
 				ErrorMessage: err.Error(),
 			}
 			continue
 		}
-		results[cfg.DetectorKey] = res
+		results[key] = res
 	}
 	return results, nil
 }
@@ -656,6 +677,9 @@ func (s *Service) Start(tickInterval time.Duration, concurrency int) {
 		return
 	}
 
+	if err := s.Costs.RecoverStaleReservations(time.Now().UTC()); err != nil && s.Log != nil {
+		s.Log.Error("恢复探测预算预留失败", "err", err)
+	}
 	if _, err := s.RebalanceHeavySchedules(time.Now().UTC()); err != nil && s.Log != nil {
 		s.Log.Warn("rebalance heavy probe schedules on start failed", "err", err)
 	}
@@ -899,6 +923,13 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, slots runnerS
 			res, execErr := s.executeDetector(jobCtx, cfg.TargetID, cfg.DetectorKey, RunOptions{}, true)
 			finished := time.Now().UTC()
 			if jobCtx.Err() != nil {
+				return
+			}
+			// 派发时已按间隔推进排期，预算拦截不改变健康状态。
+			if budgetStopped(execErr) {
+				if s.Log != nil {
+					s.Log.Info("预算限制跳过本轮探测", "target_id", cfg.TargetID, "detector", cfg.DetectorKey, "err", execErr)
+				}
 				return
 			}
 			// 重新读取最新配置，避免在途探测结束时用旧间隔覆盖并发保存的新周期或禁用状态。

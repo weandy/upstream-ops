@@ -2,6 +2,7 @@ package intelligence
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -11,9 +12,10 @@ import (
 )
 
 const (
-	ManualJobStatusRunning = "running"
-	ManualJobStatusDone    = "done"
-	ManualJobStatusFailed  = "failed"
+	ManualJobStatusRunning        = "running"
+	ManualJobStatusDone           = "done"
+	ManualJobStatusFailed         = "failed"
+	ManualJobStatusBudgetExceeded = "budget_exceeded"
 
 	manualJobRetention = 15 * time.Minute
 )
@@ -126,6 +128,16 @@ func (s *Service) StartManualRunJob(targetID uint, detectorKey string, opts RunO
 		}
 	}
 
+	keys := enabledKeys
+	previewOpts := RunOptions{Manual: true}
+	if key != "" {
+		keys = []string{key}
+		previewOpts = opts
+		previewOpts.Manual = true
+	}
+	if err := s.preflight(targetID, keys, previewOpts); err != nil {
+		return nil, err
+	}
 	now := time.Now().UTC()
 	job := &ManualRunJob{
 		JobID:       uuid.NewString(),
@@ -188,6 +200,10 @@ func (s *Service) StartManualRunJob(targetID uint, detectorKey string, opts RunO
 
 		if key != "" {
 			res, execErr := s.ExecuteDetector(ctx, targetID, key, runOpts)
+			if budgetStopped(execErr) {
+				s.finishBudgetJob(job, execErr)
+				return
+			}
 			if runOpts.retestOf != "" {
 				if execErr != nil {
 					res = &DetectorRunResult{Status: storage.IntelligenceStatusError, Summary: "复测失败", ErrorMessage: execErr.Error()}
@@ -221,6 +237,10 @@ func (s *Service) StartManualRunJob(targetID uint, detectorKey string, opts RunO
 			s.manualJobsMu.Unlock()
 
 			res, execErr := s.ExecuteDetector(ctx, targetID, detKey, RunOptions{Manual: true, executionUUID: job.JobID})
+			if budgetStopped(execErr) {
+				s.finishBudgetJob(job, execErr)
+				return
+			}
 			if execErr != nil {
 				res = &DetectorRunResult{
 					Status:       storage.IntelligenceStatusError,
@@ -244,6 +264,19 @@ func (s *Service) StartManualRunJob(targetID uint, detectorKey string, opts RunO
 	}()
 
 	return snap, nil
+}
+
+func (s *Service) finishBudgetJob(job *ManualRunJob, err error) {
+	s.manualJobsMu.Lock()
+	defer s.manualJobsMu.Unlock()
+	finished := time.Now().UTC()
+	job.CurrentDetector = ""
+	job.FinishedAt = &finished
+	job.Status = ManualJobStatusFailed
+	if errors.Is(err, ErrBudgetExceeded) {
+		job.Status = ManualJobStatusBudgetExceeded
+	}
+	job.Error = err.Error()
 }
 
 // GetManualRunJob 查询指定异步手动探测任务的实时进度或最终结果。

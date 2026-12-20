@@ -1,7 +1,13 @@
 package storage
 
-import "gorm.io/gorm"
+import (
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
 
 func migrateIntelligenceExtensions(db *gorm.DB) error {
-	return db.AutoMigrate(&ProbeCostEntry{})
+	if err := db.AutoMigrate(&ProbeCostEntry{}, &ProbeBudgetSettings{}, &ProbeBudgetWindow{}); err != nil {
+		return err
+	}
+	return db.Clauses(clause.OnConflict{DoNothing: true}).Create(&ProbeBudgetSettings{ID: 1, Mode: BudgetOff, Timezone: "Asia/Shanghai"}).Error
 }

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react"
 import { apiFetch } from "@/lib/api"
+import type { BudgetSettings, CostSummary } from "@/lib/intelligence-cost-types"
 import { useRefreshTick } from "@/lib/refresh-context"
 import type {
   AppVersion,
@@ -344,6 +345,14 @@ export function useCaptchaConfigs(enabled = true) {
 
 export function useSystemConfig() {
   return useApi<SystemConfigResponse>("/settings/config")
+}
+
+export function useIntelligenceCosts() {
+  return useApi<CostSummary>("/intelligence/cost/summary?days=7")
+}
+
+export function useIntelligenceBudget() {
+  return useApi<BudgetSettings>("/intelligence/budget/settings")
 }
 
 export function useIntelligenceDetectors() {

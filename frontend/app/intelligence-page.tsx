@@ -64,6 +64,7 @@ import {
 import { TargetFormDialog } from "@/components/intelligence/target-form-dialog"
 import { DetectorsDrawer } from "@/components/intelligence/detectors-drawer"
 import { HistoryDrawer } from "@/components/intelligence/history-drawer"
+import { BudgetPanel } from "@/components/intelligence/budget-panel"
 import { ComparePanel } from "@/components/intelligence/compare-panel"
 import { cn } from "@/lib/utils"
 
@@ -387,6 +388,7 @@ export default function IntelligencePage() {
               横向对比
             </Button>
           </div>
+          <BudgetPanel overviews={overviewList} detectors={detectors} />
           <Button
             variant="outline"
             size="sm"

@@ -1329,7 +1329,7 @@ export interface ManualRunJob {
   job_id: string
   target_id: number
   detector_key?: string
-  status: "running" | "done" | "failed"
+  status: "running" | "done" | "failed" | "budget_exceeded"
   total: number
   completed: number
   current_detector?: string

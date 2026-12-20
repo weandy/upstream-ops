@@ -640,8 +640,12 @@ func (s *Service) RunLivenessNow(ctx context.Context, targetID uint, modelOverri
 		return nil, errors.New("model_name is required for liveness probe")
 	}
 
-	ctx, _ = s.meterContext(ctx, target, DetectorKeyLiveness, RunOptions{Manual: true})
-	sample := RunLivenessProbe(ctx, s.Client, llmclient.Request{
+	opts := RunOptions{Manual: true, ModelOverride: model}
+	if err := s.preflight(target.ID, []string{DetectorKeyLiveness}, opts); err != nil {
+		return nil, err
+	}
+	ctx, _ = s.meterContext(ctx, target, DetectorKeyLiveness, opts)
+	sample, _, err := runLivenessProbeDetailed(ctx, s.Client, llmclient.Request{
 		BaseURL:      ep.BaseURL,
 		APIKey:       ep.APIKey,
 		Protocol:     ep.Protocol,
@@ -654,6 +658,9 @@ func (s *Service) RunLivenessNow(ctx context.Context, targetID uint, modelOverri
 		MaxTokens:    maxTokens,
 	}, target.ID)
 
+	if err != nil {
+		return nil, err
+	}
 	if err := s.Liveness.Append(sample); err != nil {
 		return sample, err
 	}

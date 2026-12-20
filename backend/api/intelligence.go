@@ -20,6 +20,7 @@ func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 	}
 	ig := g.Group("/intelligence")
 	registerIntelligenceCost(ig, d.Intelligence)
+	registerIntelligenceBudget(ig, d.Intelligence)
 
 	ig.GET("/detectors", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"data": d.Intelligence.ListDetectorMetas()})
@@ -404,6 +405,11 @@ func failLookup(c *gin.Context, err error) {
 }
 
 func failLookupOrBadRequest(c *gin.Context, err error) {
+	var exceeded *intelligence.BudgetExceededError
+	if errors.As(err, &exceeded) {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": exceeded.Error(), "code": "budget_exceeded", "details": exceeded})
+		return
+	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		fail(c, http.StatusNotFound, err)
 		return

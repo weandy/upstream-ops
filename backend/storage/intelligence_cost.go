@@ -26,6 +26,8 @@ type ProbeCostEntry struct {
 	Protocol              string `gorm:"size:32;index:idx_probe_cost_history,priority:4"`
 	ReasoningEffort       string `gorm:"size:32;index:idx_probe_cost_history,priority:5"`
 	AttemptIndex          int
+	BudgetDay             string `gorm:"size:10"`
+	RunBudget             bool
 	Trigger               string    `gorm:"size:16"`
 	ObservedAt            time.Time `gorm:"index;index:idx_probe_cost_history,priority:6"`
 	InputTokens           int

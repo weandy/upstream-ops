@@ -6,9 +6,9 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
-	_ "time/tzdata"
 
 	"github.com/bejix/upstream-ops/backend/gateway"
 	"github.com/bejix/upstream-ops/backend/intelligence/llmclient"
@@ -91,6 +91,8 @@ func (s *Service) estimateRequest(target *storage.ProbeTarget, key string, info 
 }
 
 type runMeter struct {
+	mu                                   sync.Mutex
+	stopped                              error
 	service                              *Service
 	target                               *storage.ProbeTarget
 	key, executionUUID, runUUID, trigger string
@@ -127,9 +129,16 @@ func (m *runMeter) BeforeRequest(info llmclient.RequestInfo) (llmclient.AfterReq
 	entry.ObservedAt = time.Now().UTC()
 	entry.ReferenceMicroUSD, entry.ChargedMicroUSD, entry.CashCNYMicro = 0, 0, 0
 	entry.UsageSource = "unknown"
+	if err := m.reserve(&entry); err != nil {
+		return nil, err
+	}
+	persist := s.Costs.Settle
+	if entry.State != storage.CostReserved {
+		persist = s.Costs.Record
+	}
 	return func(res *llmclient.Response, callErr error) {
 		finishEntry(&entry, price, info, res, callErr)
-		if err := s.Costs.Record(&entry); err != nil && s.Log != nil {
+		if err := persist(&entry); err != nil && s.Log != nil {
 			s.Log.Error("写入探测费用失败", "request_uuid", entry.RequestUUID, "err", err)
 		}
 	}, nil
@@ -200,7 +209,11 @@ func (s *Service) CostSummary(days int) (*CostSummary, error) {
 	if days < 1 || days > 365 {
 		return nil, errors.New("统计天数须在 1 到 365 之间")
 	}
-	loc, err := time.LoadLocation("Asia/Shanghai")
+	settings, err := s.Costs.BudgetSettings()
+	if err != nil {
+		return nil, err
+	}
+	loc, err := time.LoadLocation(settings.Timezone)
 	if err != nil {
 		return nil, err
 	}

@@ -87,6 +87,9 @@ export async function runIntelligenceManualJob(
     }
   }
 
+  if (job.status === "budget_exceeded") {
+    throw new Error(job.error || "已超出探测预算，本次检测已停止")
+  }
   if (job.status === "failed") {
     throw new Error(job.error || "执行检测失败")
   }
