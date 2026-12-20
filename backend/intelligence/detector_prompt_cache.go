@@ -60,6 +60,7 @@ func (PromptCacheDetector) Meta() DetectorMeta {
 	alertEnabled := false
 	one := 1
 	maxWarm := promptCacheMaxWarmRounds
+	minTokens, maxTokens := promptCacheMinMaxTokens, promptCacheMaxMaxTokens
 	minInterval, maxInterval := promptCacheMinIntervalMS, promptCacheMaxIntervalMS
 	return DetectorMeta{
 		Key:                 DetectorKeyPromptCache,
@@ -75,6 +76,8 @@ func (PromptCacheDetector) Meta() DetectorMeta {
 		SupportsEmbed:       false,
 		SupportsReasoning:   false,
 		ParamsSchema: []ParamField{
+			{Key: "max_tokens", Label: "每轮最大输出", Type: "number", Default: promptCacheDefaultMaxTokens,
+				Min: &minTokens, Max: &maxTokens, Step: &one, Unit: "Token", Description: "每次请求独立使用该输出上限。"},
 			{Key: "warm_rounds", Label: "重复测试次数", Type: "number", Default: promptCacheDefaultWarmRounds,
 				Min: &one, Max: &maxWarm, Step: &one, Description: "首次请求后连续发出的重复请求次数。"},
 			{Key: "control_round", Label: "对照请求策略", Type: "select", Default: "auto",

@@ -68,10 +68,17 @@ func TestPromptCacheRunnerUsesSameTargetBaselineAndIndependentProbe(t *testing.T
 		*meta.DefaultAlertEnabled || meta.TimeoutRange.Min != 30 || meta.TimeoutRange.Max != 300 {
 		t.Fatalf("wrong metadata: %+v", meta)
 	}
+	hasBudget := false
 	for _, field := range meta.ParamsSchema {
-		if field.Key == "expect_cache" || field.Key == "max_tokens" {
+		if field.Key == "max_tokens" {
+			hasBudget = field.Type == "number" && field.Default == 512 && field.Min != nil && *field.Min == 16 && field.Max != nil && *field.Max == 1024
+		}
+		if field.Key == "expect_cache" {
 			t.Fatalf("legacy field exposed in metadata: %+v", field)
 		}
+	}
+	if !hasBudget {
+		t.Fatal("missing prompt cache output limit")
 	}
 	const savedParams = `{"warm_rounds":3,"round_interval_ms":500,"control_round":"off","session_mode":"bare","max_tokens":48,"expect_cache":false}`
 

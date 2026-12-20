@@ -303,8 +303,15 @@ func (r *GatewayKeys) AddQuotaUsed(id uint, amount float64) error {
 	if amount == 0 {
 		return nil
 	}
-	return r.db.Model(&GatewayKey{}).Where("id = ?", id).
-		UpdateColumn("quota_used", gorm.Expr("quota_used + ?", amount)).Error
+	result := r.db.Model(&GatewayKey{}).Where("id = ?", id).
+		UpdateColumn("quota_used", gorm.Expr("quota_used + ?", amount))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
 
 // GatewayRoutes 网关路由仓储。
@@ -585,6 +592,22 @@ func (r *GatewayUsageLogs) Create(item *GatewayUsageLog) error {
 		item.CreatedAt = time.Now()
 	}
 	return r.db.Create(item).Error
+}
+
+// Settle 将一次转发的日志和应扣额度一起提交。失败或免费请求只记日志。
+func (r *GatewayUsageLogs) Settle(item *GatewayUsageLog) error {
+	if !item.Success || item.ActualCost <= 0 {
+		return r.Create(item)
+	}
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := NewGatewayUsageLogs(tx).Create(item); err != nil {
+			return fmt.Errorf("insert usage log: %w", err)
+		}
+		if err := NewGatewayKeys(tx).AddQuotaUsed(item.GatewayKeyID, item.ActualCost); err != nil {
+			return fmt.Errorf("increment key quota: %w", err)
+		}
+		return nil
+	})
 }
 
 // CountBefore 统计 created_at < before 的记录数。

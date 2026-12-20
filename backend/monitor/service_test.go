@@ -808,8 +808,8 @@ func TestRefreshBalanceLowAndErrorNotifyFormat(t *testing.T) {
 		t.Fatalf("expected error on 502")
 	}
 
-	if len(payloads) != 2 {
-		t.Fatalf("expected 2 webhook notifications, got %#v", payloads)
+	if len(payloads) != 3 {
+		t.Fatalf("expected 3 webhook notifications, got %#v", payloads)
 	}
 	low := payloads[0]
 	if low.Event != string(storage.EventBalanceLow) {
@@ -821,9 +821,14 @@ func TestRefreshBalanceLowAndErrorNotifyFormat(t *testing.T) {
 		}
 	}
 
-	fail := payloads[1]
+	fallback := payloads[1]
+	if fallback.Event != string(storage.EventBalanceLow) || !strings.Contains(fallback.Body, "$8.50") ||
+		!strings.Contains(fallback.Body, "消费数据暂不可用") || strings.Contains(fallback.Body, "$3.25") {
+		t.Fatalf("missing low balance alert after failed costs: %+v", fallback)
+	}
+	fail := payloads[2]
 	if fail.Event != string(storage.EventMonitorFailed) {
-		t.Fatalf("second event = %q, want monitor_failed", fail.Event)
+		t.Fatalf("third event = %q, want monitor_failed", fail.Event)
 	}
 	for _, want := range []string{"上游主站", "消费采集失败", "UTC+8"} {
 		if !strings.Contains(fail.Body, want) {

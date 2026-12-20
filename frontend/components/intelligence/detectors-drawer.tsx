@@ -30,6 +30,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { serializeDetectorFields } from "@/lib/detector-params"
 import { apiFetch } from "@/lib/api"
 import type {
   DetectorConfigInput,
@@ -226,29 +227,7 @@ function serializeParams(
   meta: DetectorMeta,
   params: Record<string, unknown>,
 ): string {
-  const schema = meta.params_schema ?? []
-  if (schema.length === 0) return ""
-  const out: Record<string, unknown> = {}
-  let legacyBudget: bigint | undefined
-  for (const field of schema) {
-    const val = params[field.key]
-    if (val === undefined || val === null) continue
-    if (typeof val === "string" && val.trim() === "" && !field.required) {
-      continue
-    }
-    if (field.type === "number") {
-      if (field.key === "max_tokens" && typeof val === "bigint") {
-        legacyBudget = val
-        continue
-      }
-      const n = Number(val)
-      if (Number.isFinite(n) && n !== 0) {
-        out[field.key] = n
-      }
-      continue
-    }
-    out[field.key] = val
-  }
+  const { out, legacyBudget } = serializeDetectorFields(meta, params)
   if (meta.key === "pelican") {
     const builtin = pelicanBuiltinPrompt(meta).trim()
     const version = String(params.version ?? pelicanBuiltinVersion).trim() || pelicanBuiltinVersion
@@ -569,6 +548,9 @@ export function DetectorsDrawer({
         if (field.key === "max_tokens") {
           const budget = parseRunLimit(params.max_tokens, min, field.max, row.originalBudget)
           if (budget === null) {
+            if (meta.key === "prompt_cache") {
+              setAdvancedOpen((prev) => ({ ...prev, [meta.key]: true }))
+            }
             toast.error(`「${meta.name}」${field.label}须为 0 或 ${min}–${field.max} 的整数`)
             return
           }
@@ -720,9 +702,11 @@ export function DetectorsDrawer({
               const row = rows[meta.key]
               if (!row) return null
               const budgetField = meta.params_schema?.find((field) => field.key === "max_tokens")
-              const otherFields = (meta.params_schema ?? []).filter((field) => field.key !== "max_tokens")
               const timeoutRange = meta.timeout_range
               const isPromptCache = meta.key === "prompt_cache"
+              const otherFields = (meta.params_schema ?? []).filter(
+                (field) => isPromptCache || field.key !== "max_tokens",
+              )
               const promptCacheAdvancedOpen = Boolean(advancedOpen[meta.key])
               const hasCustomAdvanced =
                 isPromptCache &&
@@ -1015,7 +999,7 @@ export function DetectorsDrawer({
                           ) : null}
                         </span>
                         <span className="text-[11px] font-normal opacity-80">
-                          {promptCacheAdvancedOpen ? "收起" : "测试次数、间隔、内容长度与对照策略"}
+                          {promptCacheAdvancedOpen ? "收起" : "输出上限、测试次数、间隔与对照策略"}
                         </span>
                       </button>
                       {promptCacheAdvancedOpen ? (

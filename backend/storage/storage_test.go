@@ -1309,3 +1309,51 @@ func TestSQLiteReaderPoolDuringWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayUsageSettlementAtomic(t *testing.T) {
+	db := openTestDB(t)
+	key := GatewayKey{Name: "test", KeyHash: "test", QuotaUsed: 2}
+	if err := db.Create(&key).Error; err != nil {
+		t.Fatal(err)
+	}
+	usage := NewGatewayUsageLogs(db)
+	check := func(wantCount int64, wantUsed float64) {
+		t.Helper()
+		var stored GatewayKey
+		if err := db.First(&stored, key.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		count, err := usage.CountAll()
+		if err != nil || count != wantCount || stored.QuotaUsed != wantUsed {
+			t.Fatalf("count=%d quota=%v err=%v", count, stored.QuotaUsed, err)
+		}
+	}
+	paid := GatewayUsageLog{GatewayKeyID: key.ID, Success: true, ActualCost: 0.25}
+	if err := usage.Settle(&paid); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 2.25)
+	if err := usage.Settle(&GatewayUsageLog{GatewayKeyID: key.ID, Success: false, ActualCost: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := usage.Settle(&GatewayUsageLog{GatewayKeyID: key.ID, Success: true}); err != nil {
+		t.Fatal(err)
+	}
+	check(3, 2.25)
+	// 写日志失败、密钥被并发删除、额度更新失败均须回滚。
+	if err := usage.Settle(&paid); err == nil {
+		t.Fatal("expected duplicate primary key")
+	}
+	check(3, 2.25)
+	if err := usage.Settle(&GatewayUsageLog{GatewayKeyID: key.ID + 1, Success: true, ActualCost: 1}); err == nil {
+		t.Fatal("missing key")
+	}
+	check(3, 2.25)
+	if err := db.Exec("CREATE TRIGGER fail_quota BEFORE UPDATE OF quota_used ON gateway_keys BEGIN SELECT RAISE(ABORT, 'quota failure'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := usage.Settle(&GatewayUsageLog{GatewayKeyID: key.ID, Success: true, ActualCost: 1}); err == nil {
+		t.Fatal("expected quota update failure")
+	}
+	check(3, 2.25)
+}

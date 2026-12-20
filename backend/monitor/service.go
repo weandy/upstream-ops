@@ -161,6 +161,29 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 
 	progress.Start(ctx, progress.StageCost, "拉取消费…")
 	costRes, err := conn.GetCosts(ctx, resolved, session)
+	if c.BalanceThreshold > 0 && res.Balance < c.BalanceThreshold {
+		costLine := "消费数据暂不可用"
+		if err == nil {
+			costLine = fmt.Sprintf("今日消费：%s · 累计消费：%s", formatUSD(costRes.TodayCost), formatUSD(costRes.TotalCost))
+		}
+		body := fmt.Sprintf(
+			"渠道：%s\n当前余额：%s（低于告警阈值 %s）\n%s\n采样时间：%s\n建议：请及时充值或调整路由权重，避免上游余额耗尽。",
+			c.Name,
+			formatUSD(res.Balance),
+			formatUSD(c.BalanceThreshold),
+			costLine,
+			formatMonitorTimeUTC8(sampledAt),
+		)
+		// 消费请求可能已耗尽本轮采集的超时预算。
+		alertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_ = s.dispatcher.Dispatch(alertCtx, notify.Message{
+			Event:     storage.EventBalanceLow,
+			ChannelID: c.ID,
+			Subject:   fmt.Sprintf("【余额预警】%s 剩余 %s", c.Name, formatUSD(res.Balance)),
+			Body:      body,
+		})
+	}
 	if err != nil {
 		progress.Fail(ctx, progress.StageCost, err.Error())
 		s.notifyError(ctx, c, storage.EventMonitorFailed, "消费采集失败", err)
@@ -179,23 +202,6 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 	progress.OK(ctx, progress.StageCost, fmt.Sprintf("今日 %0.4f / 累计 %0.4f", costRes.TodayCost, costRes.TotalCost),
 		map[string]any{"today_cost": costRes.TodayCost, "total_cost": costRes.TotalCost})
 
-	if c.BalanceThreshold > 0 && res.Balance < c.BalanceThreshold {
-		body := fmt.Sprintf(
-			"渠道：%s\n当前余额：%s（低于告警阈值 %s）\n今日消费：%s · 累计消费：%s\n采样时间：%s\n建议：请及时充值或调整路由权重，避免上游余额耗尽。",
-			c.Name,
-			formatUSD(res.Balance),
-			formatUSD(c.BalanceThreshold),
-			formatUSD(costRes.TodayCost),
-			formatUSD(costRes.TotalCost),
-			formatMonitorTimeUTC8(sampledAt),
-		)
-		_ = s.dispatcher.Dispatch(ctx, notify.Message{
-			Event:     storage.EventBalanceLow,
-			ChannelID: c.ID,
-			Subject:   fmt.Sprintf("【余额预警】%s 剩余 %s", c.Name, formatUSD(res.Balance)),
-			Body:      body,
-		})
-	}
 	return nil
 }
 

@@ -154,11 +154,8 @@ func (rt *Runtime) recordUsage(
 		UserAgent:             c.Request.UserAgent(),
 		CreatedAt:             time.Now(),
 	}
-	if err := rt.Usage.Create(item); err != nil && rt.Log != nil {
-		rt.Log.Error("write usage log failed", "err", err)
-	}
-	if success && cost.ActualCost > 0 {
-		_ = rt.Keys.AddQuotaUsed(key.ID, cost.ActualCost)
+	if err := rt.Usage.Settle(item); err != nil && rt.Log != nil {
+		rt.Log.Error("gateway usage settlement failed", "request_id", reqID, "attempt", attempt, "err", err)
 	}
 }
 
