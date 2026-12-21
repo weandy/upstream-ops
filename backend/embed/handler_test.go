@@ -483,3 +483,21 @@ func TestPublicLatestLivenessAndPelicanTokens(t *testing.T) {
 		t.Fatal("target without any public plugin was still rendered")
 	}
 }
+
+func TestEmbedChannelNameWrapsWithoutEllipsisTruncation(t *testing.T) {
+	if !strings.Contains(sharedCSS, "table.perf-table .col-channel  { width: 18%; }") {
+		t.Fatal("expected wider channel column width in embed overview table")
+	}
+	if !strings.Contains(sharedCSS, "white-space: normal;") || !strings.Contains(sharedCSS, "overflow-wrap: anywhere;") {
+		t.Fatal("expected channel pill/name styles to wrap long channel names instead of truncating")
+	}
+	pillStart := strings.Index(sharedCSS, ".channel-pill {")
+	pillEnd := strings.Index(sharedCSS, ".fam-codex")
+	if pillStart < 0 || pillEnd <= pillStart {
+		t.Fatal("could not locate channel pill CSS block")
+	}
+	block := sharedCSS[pillStart:pillEnd]
+	if strings.Contains(block, "text-overflow: ellipsis") || strings.Contains(block, "white-space: nowrap") {
+		t.Fatalf("channel pill/name CSS should not truncate channel names: %s", block)
+	}
+}

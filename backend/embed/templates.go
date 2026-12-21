@@ -357,19 +357,19 @@ table.perf-table {
   border-collapse: collapse;
   table-layout: fixed;
 }
-table.perf-table .col-channel  { width: 12%; }
-table.perf-table .col-tps      { width: 9%; }
-table.perf-table .col-first    { width: 10%; }
-table.perf-table .col-latency  { width: 9%; }
-table.perf-table .col-success  { width: 9%; }
-table.perf-table .col-identity { width: 17%; }
-table.perf-table .col-trend    { width: 34%; }
-table.perf-table.no-identity .col-channel { width: 15%; }
-table.perf-table.no-identity .col-tps     { width: 10%; }
-table.perf-table.no-identity .col-first   { width: 12%; }
-table.perf-table.no-identity .col-latency { width: 11%; }
-table.perf-table.no-identity .col-success { width: 10%; }
-table.perf-table.no-identity .col-trend   { width: 42%; }
+table.perf-table .col-channel  { width: 18%; }
+table.perf-table .col-tps      { width: 8%; }
+table.perf-table .col-first    { width: 9%; }
+table.perf-table .col-latency  { width: 8%; }
+table.perf-table .col-success  { width: 8%; }
+table.perf-table .col-identity { width: 19%; }
+table.perf-table .col-trend    { width: 30%; }
+table.perf-table.no-identity .col-channel { width: 22%; }
+table.perf-table.no-identity .col-tps     { width: 9%; }
+table.perf-table.no-identity .col-first   { width: 11%; }
+table.perf-table.no-identity .col-latency { width: 9%; }
+table.perf-table.no-identity .col-success { width: 9%; }
+table.perf-table.no-identity .col-trend   { width: 40%; }
 
 table.perf-table th,
 table.perf-table td {
@@ -418,13 +418,14 @@ table.perf-table tbody tr:hover {
 .channel-pill {
   display: inline-flex;
   max-width: 100%;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
-  padding: 3px 8px;
+  padding: 4px 8px;
   border-radius: 6px;
   font-weight: 700;
   font-size: 11.5px;
-  white-space: nowrap;
+  line-height: 1.35;
+  white-space: normal;
   background: var(--fam-bg, #eef0f2);
   color: var(--fam-fg, #59616c);
 }
@@ -432,13 +433,15 @@ table.perf-table tbody tr:hover {
   content: "";
   width: 6px;
   height: 6px;
+  margin-top: 4.5px;
   flex: 0 0 auto;
   border-radius: 50%;
   background: currentColor;
 }
 .channel-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .fam-codex    { --fam-fg: #087c89; --fam-bg: #e7f4f5; }
 .fam-claude   { --fam-fg: #ad542f; --fam-bg: #f8ece6; }
@@ -1049,6 +1052,7 @@ details.day-group[open] > summary.day-header .day-chevron {
 /* 中屏平板自适应 */
 @media (max-width: 960px) {
   .hdr { padding: 16px 16px 12px; }
+  table.perf-table thead th { white-space: normal; line-height: 1.3; }
   table.perf-table th,
   table.perf-table td { padding: 9px 7px; }
   table.perf-table th:first-child,
