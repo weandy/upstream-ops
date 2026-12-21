@@ -345,3 +345,73 @@ func TestHealthzDoesNotLeakInternalDBError(t *testing.T) {
 		t.Fatalf("/healthz leaked internal error details: %s", recDown.Body.String())
 	}
 }
+
+func TestSettingsConfigPreservesQuietHoursAndJitterWhenOmitted(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	enabled := true
+	jitter := 12
+	initial := &config.Config{
+		App: config.AppConfig{Title: "Ops"},
+		Intelligence: config.IntelligenceConfig{
+			TickIntervalSeconds: 5,
+			Concurrency:         3,
+			QuietHours: config.QuietHoursConfig{
+				Enabled:            &enabled,
+				Timezone:           "Asia/Shanghai",
+				Start:              "01:00",
+				End:                "09:00",
+				LivenessMultiplier: 3,
+				SpeedMultiplier:    4,
+				HeavyMultiplier:    2,
+				DetectorMultipliers: map[string]float64{
+					"candy":   4,
+					"pelican": 2,
+				},
+			},
+			JitterPct: &jitter,
+		}.WithDefaults(),
+	}
+	if err := config.Save(path, initial); err != nil {
+		t.Fatalf("save initial config: %v", err)
+	}
+
+	r := gin.New()
+	apiGroup := r.Group("/api")
+	registerSettings(apiGroup, &Deps{
+		Runtime: runtimeconfig.New(path, "", nil, nil, nil, nil, nil, nil, config.ProxyConfig{}, config.UpstreamConfig{}, config.GatewayConfig{}, nil),
+	})
+
+	// 模拟旧版前端提交：不含 quietHours 和 jitterPct 字段，应保留原有值不覆盖。
+	body := `{
+		"app":{"title":"Ops2","notificationPrefix":"[Ops] "},
+		"auth":{"enabled":false,"username":"admin","password":"","tokenSecret":"","sessionTTLHours":168},
+		"scheduler":{"balanceCron":"","rateCron":"","concurrency":4,"retention":{"cron":"","monitorLogsDays":30,"balanceSnapshotsDays":90,"notificationLogsDays":90,"announcementsDays":90}},
+		"notifications":{"minChangePct":0,"balanceLowCooldownMinutes":60,"subscriptionDailyRemainingThresholdPct":0,"subscriptionWeeklyRemainingThresholdPct":0,"subscriptionMonthlyRemainingThresholdPct":0,"subscriptionExpiryThresholdHours":0,"subscriptionAlertCooldownMinutes":1440,"sendMaxAttempts":3},
+		"proxy":{"enabled":false,"versionCheckEnabled":false,"protocol":"http","host":"","port":0,"username":"","password":""},
+		"upstream":{"timeoutSeconds":30,"userAgent":"upstream-ops/0.1"},
+		"gateway":{"tempPauseSeconds":30,"forwardTimeoutSeconds":600,"modelsCacheTTLSeconds":60,"maxFailoverSwitches":8,"routeBatchConcurrency":8,"usageErrorBodyBytes":32768,"usageErrorMsgRunes":500,"usageErrorHeaderValueRunes":8192,"usageErrorHeadersJSONBytes":65536},
+		"intelligence":{"lmfpdDataDir":"./data/lmfpd","tickIntervalSeconds":10,"concurrency":4,"backoffEnabled":true,"backoffTransientMaxSeconds":3600,"backoffRateLimitMaxSeconds":7200,"backoffAuthMaxSeconds":21600},
+		"embed":{"cacheTTLSeconds":5,"rateLimitEnabled":true,"rateLimitRPS":5,"rateLimitBurst":30}
+	}`
+	req := httptest.NewRequest(http.MethodPut, "/api/settings/config", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	got, err := config.LoadFile(path)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if !got.Intelligence.QuietHours.IsEnabled() ||
+		got.Intelligence.QuietHours.Start != "01:00" ||
+		got.Intelligence.QuietHours.End != "09:00" ||
+		got.Intelligence.QuietHours.LivenessMultiplier != 3 ||
+		got.Intelligence.QuietHours.DetectorMultipliers["candy"] != 4 ||
+		got.Intelligence.EffectiveJitterPct() != 12 {
+		t.Fatalf("expected quietHours and jitterPct preserved, got %+v", got.Intelligence)
+	}
+}

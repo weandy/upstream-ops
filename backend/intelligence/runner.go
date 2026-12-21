@@ -902,6 +902,15 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, slots runnerS
 		if interval < MinDetectorIntervalSec*time.Second {
 			interval = MinDetectorIntervalSec * time.Second
 		}
+		// 低谷窗口内若该检测器配置为暂停（倍率 0），直接将排期推迟至低谷结束，不触发上游请求。
+		schedPolicy := s.currentBackoffPolicy().Schedule
+		if pauseUntil, paused := schedPolicy.QuietPauseUntil(cfg.DetectorKey, now, interval, nil); paused {
+			if _, err := s.Configs.AdvanceDueSchedule(cfg.ID, now, pauseUntil); err != nil && s.Log != nil {
+				s.Log.Warn("defer paused quiet-hours detector failed", "config_id", cfg.ID, "err", err)
+			}
+			<-sem
+			continue
+		}
 		// 慢任务跨过下一个到期时间时，等它完成排期再拾取。
 		lock := s.targetDetectorMutex(cfg.TargetID, cfg.DetectorKey)
 		if !lock.TryLock() {
@@ -923,7 +932,7 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, slots runnerS
 		}
 
 		// 拿到槽位后检查任务是否仍到期，再推进 next_run_at。
-		preAdvancedNext := now.Add(interval)
+		preAdvancedNext := schedPolicy.ComputeNormalNextRun(cfg.DetectorKey, interval, nil, now, nil)
 		advanced, err := s.Configs.AdvanceDueSchedule(cfg.ID, now, preAdvancedNext)
 		if err != nil || !advanced {
 			siteLock.Unlock()
@@ -1021,6 +1030,14 @@ func (s *Service) dispatchSpeedJobs(tickCtx, jobCtx context.Context, slots chan 
 		if err != nil || params.SpeedIntervalSeconds == 0 {
 			continue
 		}
+		baseSpeed := time.Duration(params.SpeedIntervalSeconds) * time.Second
+		schedPolicy := s.currentBackoffPolicy().Schedule
+		if pauseUntil, paused := schedPolicy.QuietPauseUntil(storage.ProbeKindSpeed, now, baseSpeed, nil); paused {
+			if _, err := s.Configs.ClaimSpeed(cfg, now, pauseUntil); err != nil && s.Log != nil {
+				s.Log.Warn("低谷推迟测速排期失败", "target_id", cfg.TargetID, "err", err)
+			}
+			continue
+		}
 		select {
 		case slots <- struct{}{}:
 		default:
@@ -1031,7 +1048,7 @@ func (s *Service) dispatchSpeedJobs(tickCtx, jobCtx context.Context, slots chan 
 			<-slots
 			continue
 		}
-		next := now.Add(time.Duration(params.SpeedIntervalSeconds) * time.Second)
+		next := schedPolicy.NextSpeedRunAt(baseSpeed, now, nil)
 		claimed, err := s.Configs.ClaimSpeed(cfg, now, next)
 		if err != nil || !claimed {
 			lock.Unlock()

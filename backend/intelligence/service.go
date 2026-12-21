@@ -162,11 +162,20 @@ func NewService(
 	}
 }
 
-// UpdateBackoffConfig 热更新异常目标分级指数退避策略。
+// UpdateBackoffConfig 热更新异常目标分级指数退避及高低谷/抖动调度策略。
 func (s *Service) UpdateBackoffConfig(cfg config.IntelligenceConfig) {
 	s.mu.Lock()
 	s.backoffPolicy = BackoffPolicyFromConfig(cfg)
 	s.mu.Unlock()
+	s.notifyPublicDataChanged()
+}
+
+// EffectiveTrendIntervalSeconds 返回结合低谷测活倍率后的有效趋势条单格间隔（秒）。
+func (s *Service) EffectiveTrendIntervalSeconds(baseInterval int, now time.Time) int {
+	if s == nil {
+		return baseInterval
+	}
+	return s.currentBackoffPolicy().Schedule.EffectiveTrendIntervalSeconds(baseInterval, now)
 }
 
 func (s *Service) currentBackoffPolicy() BackoffPolicy {
@@ -737,8 +746,9 @@ func (s *Service) ListTargetOverviews() ([]TargetOverview, error) {
 	for _, tid := range targetIDs {
 		for _, cfg := range cfgsByTarget[tid] {
 			if cfg.DetectorKey == DetectorKeyLiveness && cfg.IntervalSeconds > 0 {
-				intervalByTarget[tid] = cfg.IntervalSeconds
-				if lb := TrendLookback(cfg.IntervalSeconds); lb > maxLookback {
+				effInterval := s.EffectiveTrendIntervalSeconds(cfg.IntervalSeconds, now)
+				intervalByTarget[tid] = effInterval
+				if lb := TrendLookback(effInterval); lb > maxLookback {
 					maxLookback = lb
 				}
 				break
@@ -1013,7 +1023,7 @@ func (s *Service) buildTargetOverview(target *storage.ProbeTarget, now time.Time
 	intervalSec := 0
 	for _, cfg := range cfgs {
 		if cfg.DetectorKey == DetectorKeyLiveness && cfg.IntervalSeconds > 0 {
-			intervalSec = cfg.IntervalSeconds
+			intervalSec = s.EffectiveTrendIntervalSeconds(cfg.IntervalSeconds, now)
 			break
 		}
 	}

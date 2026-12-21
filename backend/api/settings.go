@@ -130,8 +130,18 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 		in.Intelligence.BackoffEnabled != nil ||
 		in.Intelligence.BackoffTransientMaxSeconds > 0 ||
 		in.Intelligence.BackoffRateLimitMaxSeconds > 0 ||
-		in.Intelligence.BackoffAuthMaxSeconds > 0 {
-		cfg.Intelligence = in.Intelligence.WithDefaults()
+		in.Intelligence.BackoffAuthMaxSeconds > 0 ||
+		!in.Intelligence.QuietHours.IsUnset() ||
+		in.Intelligence.JitterPct != nil {
+		prevIntel := cfg.Intelligence
+		merged := in.Intelligence
+		if merged.QuietHours.IsUnset() {
+			merged.QuietHours = prevIntel.QuietHours
+		}
+		if merged.JitterPct == nil {
+			merged.JitterPct = prevIntel.JitterPct
+		}
+		cfg.Intelligence = merged.WithDefaults()
 	}
 	if in.Embed.CacheTTLSeconds != nil ||
 		in.Embed.RateLimitEnabled != nil ||

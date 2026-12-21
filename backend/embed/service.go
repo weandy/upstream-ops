@@ -80,6 +80,7 @@ type Service struct {
 
 	cache              *embedCache
 	limiter            *ipRateLimiter
+	intel              *intelligence.Service
 	snapshotBuildCount atomic.Int64
 }
 
@@ -91,6 +92,7 @@ func NewService(db *gorm.DB, intel *intelligence.Service) *Service {
 		NowFunc: func() time.Time { return time.Now().UTC() },
 	}
 	if intel != nil {
+		svc.intel = intel
 		svc.Targets = intel.Targets
 		svc.Configs = intel.Configs
 		svc.Liveness = intel.Liveness

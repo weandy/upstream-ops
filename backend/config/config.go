@@ -457,21 +457,108 @@ type LogConfig struct {
 	Format string `mapstructure:"format" yaml:"format" json:"format"`
 }
 
+// QuietHoursConfig 监测调度低谷降频时段配置（夜间降低探测频率与上游风控暴露）。
+type QuietHoursConfig struct {
+	Enabled             *bool              `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
+	Timezone            string             `mapstructure:"timezone" yaml:"timezone" json:"timezone"`
+	Start               string             `mapstructure:"start" yaml:"start" json:"start"`
+	End                 string             `mapstructure:"end" yaml:"end" json:"end"`
+	LivenessMultiplier  float64            `mapstructure:"livenessMultiplier" yaml:"livenessMultiplier" json:"livenessMultiplier"`
+	SpeedMultiplier     float64            `mapstructure:"speedMultiplier" yaml:"speedMultiplier" json:"speedMultiplier"`
+	HeavyMultiplier     float64            `mapstructure:"heavyMultiplier" yaml:"heavyMultiplier" json:"heavyMultiplier"`
+	DetectorMultipliers map[string]float64 `mapstructure:"detectorMultipliers" yaml:"detectorMultipliers,omitempty" json:"detectorMultipliers,omitempty"`
+}
+
+// IsEnabled 返回是否启用低谷降频（默认关闭，确保升级零行为变化）。
+func (q QuietHoursConfig) IsEnabled() bool {
+	return q.Enabled != nil && *q.Enabled
+}
+
+// IsUnset 判断输入是否完全未提供 quietHours 字段（供设置保存时保留既有配置）。
+func (q QuietHoursConfig) IsUnset() bool {
+	return q.Enabled == nil &&
+		strings.TrimSpace(q.Timezone) == "" &&
+		strings.TrimSpace(q.Start) == "" &&
+		strings.TrimSpace(q.End) == "" &&
+		q.LivenessMultiplier == 0 &&
+		q.SpeedMultiplier == 0 &&
+		q.HeavyMultiplier == 0 &&
+		len(q.DetectorMultipliers) == 0
+}
+
+// WithDefaults 补全并规范化低谷时段默认值。
+func (q QuietHoursConfig) WithDefaults() QuietHoursConfig {
+	if q.Enabled == nil {
+		q.Enabled = boolPtr(false)
+	}
+	if strings.TrimSpace(q.Timezone) == "" {
+		q.Timezone = DefaultQuietHoursTimezone
+	}
+	if strings.TrimSpace(q.Start) == "" {
+		q.Start = DefaultQuietHoursStart
+	}
+	if strings.TrimSpace(q.End) == "" {
+		q.End = DefaultQuietHoursEnd
+	}
+	if q.LivenessMultiplier < 1 {
+		q.LivenessMultiplier = DefaultQuietHoursLivenessMultiplier
+	}
+	if q.SpeedMultiplier <= 0 {
+		q.SpeedMultiplier = DefaultQuietHoursSpeedMultiplier
+	} else if q.SpeedMultiplier < 1 {
+		q.SpeedMultiplier = 1
+	}
+	if q.HeavyMultiplier <= 0 {
+		q.HeavyMultiplier = DefaultQuietHoursHeavyMultiplier
+	} else if q.HeavyMultiplier < 1 {
+		q.HeavyMultiplier = 1
+	}
+	if len(q.DetectorMultipliers) > 0 {
+		cleaned := make(map[string]float64, len(q.DetectorMultipliers))
+		for k, v := range q.DetectorMultipliers {
+			key := strings.ToLower(strings.TrimSpace(k))
+			if key == "" {
+				continue
+			}
+			switch {
+			case v <= 0:
+				cleaned[key] = 0
+			case v < 1:
+				cleaned[key] = 1
+			default:
+				cleaned[key] = v
+			}
+		}
+		q.DetectorMultipliers = cleaned
+	}
+	return q
+}
+
 // IntelligenceConfig 外挂式主动测活与模型智力监测运行时配置。
 type IntelligenceConfig struct {
-	LMFPDDataDir               string `mapstructure:"lmfpdDataDir" yaml:"lmfpdDataDir" json:"lmfpdDataDir"`
-	TickIntervalSeconds        int    `mapstructure:"tickIntervalSeconds" yaml:"tickIntervalSeconds" json:"tickIntervalSeconds"`
-	Concurrency                int    `mapstructure:"concurrency" yaml:"concurrency" json:"concurrency"`
-	BackoffEnabled             *bool  `mapstructure:"backoffEnabled" yaml:"backoffEnabled" json:"backoffEnabled"`
-	BackoffTransientMaxSeconds int    `mapstructure:"backoffTransientMaxSeconds" yaml:"backoffTransientMaxSeconds" json:"backoffTransientMaxSeconds"`
-	BackoffRateLimitMaxSeconds int    `mapstructure:"backoffRateLimitMaxSeconds" yaml:"backoffRateLimitMaxSeconds" json:"backoffRateLimitMaxSeconds"`
-	BackoffAuthMaxSeconds      int    `mapstructure:"backoffAuthMaxSeconds" yaml:"backoffAuthMaxSeconds" json:"backoffAuthMaxSeconds"`
+	LMFPDDataDir               string           `mapstructure:"lmfpdDataDir" yaml:"lmfpdDataDir" json:"lmfpdDataDir"`
+	TickIntervalSeconds        int              `mapstructure:"tickIntervalSeconds" yaml:"tickIntervalSeconds" json:"tickIntervalSeconds"`
+	Concurrency                int              `mapstructure:"concurrency" yaml:"concurrency" json:"concurrency"`
+	BackoffEnabled             *bool            `mapstructure:"backoffEnabled" yaml:"backoffEnabled" json:"backoffEnabled"`
+	BackoffTransientMaxSeconds int              `mapstructure:"backoffTransientMaxSeconds" yaml:"backoffTransientMaxSeconds" json:"backoffTransientMaxSeconds"`
+	BackoffRateLimitMaxSeconds int              `mapstructure:"backoffRateLimitMaxSeconds" yaml:"backoffRateLimitMaxSeconds" json:"backoffRateLimitMaxSeconds"`
+	BackoffAuthMaxSeconds      int              `mapstructure:"backoffAuthMaxSeconds" yaml:"backoffAuthMaxSeconds" json:"backoffAuthMaxSeconds"`
+	QuietHours                 QuietHoursConfig `mapstructure:"quietHours" yaml:"quietHours" json:"quietHours"`
+	JitterPct                  *int             `mapstructure:"jitterPct" yaml:"jitterPct" json:"jitterPct"`
 }
 
 const (
 	DefaultBackoffTransientMaxSeconds = 3600  // 1 小时
 	DefaultBackoffRateLimitMaxSeconds = 7200  // 2 小时
 	DefaultBackoffAuthMaxSeconds      = 21600 // 6 小时
+
+	DefaultQuietHoursTimezone           = "Asia/Shanghai"
+	DefaultQuietHoursStart              = "01:00"
+	DefaultQuietHoursEnd                = "09:00"
+	DefaultQuietHoursLivenessMultiplier = 1.0
+	DefaultQuietHoursSpeedMultiplier    = 2.0
+	DefaultQuietHoursHeavyMultiplier    = 2.0
+	MaxIntelligenceJitterPct            = 30
 
 	DefaultEmbedCacheTTLSeconds = 5
 	DefaultEmbedRateLimitRPS    = 5.0
@@ -486,6 +573,17 @@ func (c IntelligenceConfig) IsBackoffEnabled() bool {
 		return true
 	}
 	return *c.BackoffEnabled
+}
+
+// EffectiveJitterPct 返回合法范围 [0, 30] 内的正常调度抖动百分比。
+func (c IntelligenceConfig) EffectiveJitterPct() int {
+	if c.JitterPct == nil || *c.JitterPct <= 0 {
+		return 0
+	}
+	if *c.JitterPct > MaxIntelligenceJitterPct {
+		return MaxIntelligenceJitterPct
+	}
+	return *c.JitterPct
 }
 
 func (c IntelligenceConfig) WithDefaults() IntelligenceConfig {
@@ -513,6 +611,9 @@ func (c IntelligenceConfig) WithDefaults() IntelligenceConfig {
 	if c.BackoffAuthMaxSeconds <= 0 {
 		c.BackoffAuthMaxSeconds = DefaultBackoffAuthMaxSeconds
 	}
+	c.QuietHours = c.QuietHours.WithDefaults()
+	jitter := c.EffectiveJitterPct()
+	c.JitterPct = intPtr(jitter)
 	return c
 }
 
@@ -937,6 +1038,14 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("intelligence.backoffTransientMaxSeconds", DefaultBackoffTransientMaxSeconds)
 	v.SetDefault("intelligence.backoffRateLimitMaxSeconds", DefaultBackoffRateLimitMaxSeconds)
 	v.SetDefault("intelligence.backoffAuthMaxSeconds", DefaultBackoffAuthMaxSeconds)
+	v.SetDefault("intelligence.quietHours.enabled", false)
+	v.SetDefault("intelligence.quietHours.timezone", DefaultQuietHoursTimezone)
+	v.SetDefault("intelligence.quietHours.start", DefaultQuietHoursStart)
+	v.SetDefault("intelligence.quietHours.end", DefaultQuietHoursEnd)
+	v.SetDefault("intelligence.quietHours.livenessMultiplier", DefaultQuietHoursLivenessMultiplier)
+	v.SetDefault("intelligence.quietHours.speedMultiplier", DefaultQuietHoursSpeedMultiplier)
+	v.SetDefault("intelligence.quietHours.heavyMultiplier", DefaultQuietHoursHeavyMultiplier)
+	v.SetDefault("intelligence.jitterPct", 0)
 
 	v.SetDefault("embed.cacheTTLSeconds", DefaultEmbedCacheTTLSeconds)
 	v.SetDefault("embed.rateLimitEnabled", true)

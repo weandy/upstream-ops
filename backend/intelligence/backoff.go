@@ -11,12 +11,13 @@ import (
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
-// BackoffPolicy 异常目标分级指数退避策略。
+// BackoffPolicy 异常目标分级指数退避策略与正常调度低谷/抖动策略。
 type BackoffPolicy struct {
 	Enabled      bool
 	TransientMax time.Duration
 	RateLimitMax time.Duration
 	AuthMax      time.Duration
+	Schedule     SchedulePolicy
 }
 
 // DefaultBackoffPolicy 返回推荐的生产默认退避策略（1h 瞬时 / 2h 限流 / 6h 鉴权配置）。
@@ -24,7 +25,7 @@ func DefaultBackoffPolicy() BackoffPolicy {
 	return BackoffPolicyFromConfig(config.IntelligenceConfig{}.WithDefaults())
 }
 
-// BackoffPolicyFromConfig 从全局 IntelligenceConfig 构造退避策略。
+// BackoffPolicyFromConfig 从全局 IntelligenceConfig 构造退避与高低谷调度策略。
 func BackoffPolicyFromConfig(cfg config.IntelligenceConfig) BackoffPolicy {
 	c := cfg.WithDefaults()
 	return BackoffPolicy{
@@ -32,6 +33,7 @@ func BackoffPolicyFromConfig(cfg config.IntelligenceConfig) BackoffPolicy {
 		TransientMax: time.Duration(c.BackoffTransientMaxSeconds) * time.Second,
 		RateLimitMax: time.Duration(c.BackoffRateLimitMaxSeconds) * time.Second,
 		AuthMax:      time.Duration(c.BackoffAuthMaxSeconds) * time.Second,
+		Schedule:     SchedulePolicyFromConfig(c),
 	}
 }
 
@@ -79,19 +81,15 @@ func ComputeNextSchedule(
 		}
 	}
 
-	// 已完成且无运行错误的探测清零退避，维持原周期监测。
-	// 为避免请求耗时 + Tick 延迟累加导致时间漂移（从而在 60s 测活下跳过整分钟留下灰格），
-	// 当原计划时间在最近一个周期内且步进后仍晚于当前完成时间时，按原计划锚点推进。
+	// 已完成且无运行错误的探测清零退避，并按正常调度策略（含高低谷与随机抖动）推进下次执行时间。
 	if execErr == nil && res != nil && res.Status != storage.IntelligenceStatusError {
-		nextAt := nowUTC.Add(base)
-		if cfg != nil && cfg.NextRunAt != nil && !cfg.NextRunAt.IsZero() {
-			anchor := cfg.NextRunAt.UTC()
-			if !anchor.After(nowUTC) && nowUTC.Sub(anchor) < base {
-				if candidate := anchor.Add(base); candidate.After(nowUTC) {
-					nextAt = candidate
-				}
-			}
+		detectorKey := ""
+		var anchor *time.Time
+		if cfg != nil {
+			detectorKey = cfg.DetectorKey
+			anchor = cfg.NextRunAt
 		}
+		nextAt := policy.Schedule.ComputeNormalNextRun(detectorKey, base, anchor, nowUTC, jitterFn)
 		return BackoffDecision{
 			NextRunAt:         nextAt,
 			ConsecutiveErrors: 0,
