@@ -91,6 +91,44 @@ func TestIntelligenceRunHistoryFilters(t *testing.T) {
 	}
 }
 
+func TestDetectorQuietHoursMigration(t *testing.T) {
+	db := openTestDB(t)
+	for _, col := range []string{"quiet_multiplier", "quiet_start", "quiet_end", "speed_quiet_multiplier", "speed_quiet_start", "speed_quiet_end"} {
+		if err := db.Exec("ALTER TABLE probe_detector_configs DROP COLUMN " + col).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Exec("INSERT INTO probe_detector_configs (target_id, detector_key, interval_seconds, enabled) VALUES (?, ?, ?, ?)", 1, "liveness", 120, true).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewProbeDetectorConfigs(db)
+	row, err := repo.Find(1, "liveness")
+	if err != nil || row.QuietHours != (QuietHoursOverride{}) || row.SpeedQuietHours != (QuietHoursOverride{}) || row.IntervalSeconds != 120 {
+		t.Fatalf("旧配置迁移后未默认继承全局：%+v，%v", row, err)
+	}
+	now := time.Now().UTC()
+	if ok, err := repo.AdvanceDueSchedule(*row, now, now.Add(time.Minute)); err != nil || !ok {
+		t.Fatalf("无法领取缺少更新时间的旧配置：%v", err)
+	}
+	zero, mult := 0.0, 1.5
+	row.QuietHours = QuietHoursOverride{Multiplier: &zero}
+	row.SpeedQuietHours = QuietHoursOverride{Multiplier: &mult, Start: "23:00", End: "06:00"}
+	if err := repo.Upsert(row); err != nil {
+		t.Fatal(err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	row, err = repo.Find(1, "liveness")
+	if err != nil || row.QuietHours.Multiplier == nil || *row.QuietHours.Multiplier != 0 ||
+		row.SpeedQuietHours.Multiplier == nil || *row.SpeedQuietHours.Multiplier != mult || row.SpeedQuietHours.End != "06:00" {
+		t.Fatalf("重复迁移丢失了独立配置：%+v，%v", row, err)
+	}
+}
+
 func TestLivenessGenerationDurationMigration(t *testing.T) {
 	db := openTestDB(t)
 	for _, column := range []string{"tps_invalid_reason", "generation_ms", "probe_kind", "metrics_version", "visible_span_us", "stream_verdict",

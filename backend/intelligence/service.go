@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -163,19 +164,74 @@ func NewService(
 }
 
 // UpdateBackoffConfig 热更新异常目标分级指数退避及高低谷/抖动调度策略。
-func (s *Service) UpdateBackoffConfig(cfg config.IntelligenceConfig) {
+func (s *Service) UpdateBackoffConfig(cfg config.IntelligenceConfig) error {
+	old := s.currentBackoffPolicy().Schedule
+	policy := BackoffPolicyFromConfig(cfg)
+	if s.db != nil && old.QuietEnabled && !reflect.DeepEqual(old.QuietHoursConfig, policy.Schedule.QuietHoursConfig) {
+		if err := s.refreshQuietSchedules(old, policy.Schedule, time.Now().UTC()); err != nil {
+			return fmt.Errorf("更新低谷排期失败：%w", err)
+		}
+	}
 	s.mu.Lock()
-	s.backoffPolicy = BackoffPolicyFromConfig(cfg)
+	s.backoffPolicy = policy
 	s.mu.Unlock()
 	s.notifyPublicDataChanged()
+	return nil
 }
 
-// EffectiveTrendIntervalSeconds 返回结合低谷测活倍率后的有效趋势条单格间隔（秒）。
-func (s *Service) EffectiveTrendIntervalSeconds(baseInterval int, now time.Time) int {
+func (s *Service) refreshQuietSchedules(old, current SchedulePolicy, now time.Time) error {
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		var rows []storage.ProbeDetectorConfig
+		if err := tx.Where("enabled = ? AND (next_run_at > ? OR next_speed_at > ?)", true, now, now).
+			Where("backoff_until IS NULL OR backoff_until <= ?", now).Find(&rows).Error; err != nil {
+			return err
+		}
+		for _, row := range rows {
+			changes := map[string]any{}
+			key := row.DetectorKey
+			if next := earlierQuietRun(old.forDetector(key, row.QuietHours), current.forDetector(key, row.QuietHours),
+				key, row.IntervalSeconds, row.NextRunAt, row.LastRunAt, now); next != nil {
+				changes["next_run_at"] = *next
+			}
+			if key == DetectorKeyLiveness && row.NextSpeedAt != nil {
+				speed := storage.ProbeKindSpeed
+				params, _ := parseLivenessParams(row.ParamsJSON)
+				if next := earlierQuietRun(old.forDetector(speed, row.SpeedQuietHours), current.forDetector(speed, row.SpeedQuietHours),
+					speed, params.SpeedIntervalSeconds, row.NextSpeedAt, nil, now); next != nil {
+					changes["next_speed_at"] = *next
+				}
+			}
+			if len(changes) > 0 {
+				q := tx.Model(&storage.ProbeDetectorConfig{}).Where("id = ?", row.ID)
+				if row.UpdatedAt.IsZero() {
+					q = q.Where("updated_at IS NULL OR updated_at = ?", row.UpdatedAt)
+				} else {
+					q = q.Where("updated_at = ?", row.UpdatedAt)
+				}
+				if err := q.Updates(changes).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// CurrentQuietHours 返回调度器已应用的全局配置，供插件面板预览。
+func (s *Service) CurrentQuietHours() config.QuietHoursConfig {
+	p := s.currentBackoffPolicy().Schedule
+	q := p.QuietHoursConfig.WithDefaults()
+	q.Enabled = &p.QuietEnabled
+	return q
+}
+
+// EffectiveTrendIntervalSeconds 返回该目标结合低谷测活倍率后的趋势条单格间隔（秒）。
+func (s *Service) EffectiveTrendIntervalSeconds(cfg storage.ProbeDetectorConfig, now time.Time) int {
 	if s == nil {
-		return baseInterval
+		return cfg.IntervalSeconds
 	}
-	return s.currentBackoffPolicy().Schedule.EffectiveTrendIntervalSeconds(baseInterval, now)
+	p := s.currentBackoffPolicy().Schedule.forDetector(DetectorKeyLiveness, cfg.QuietHours)
+	return p.EffectiveTrendIntervalSeconds(cfg.IntervalSeconds, now)
 }
 
 func (s *Service) currentBackoffPolicy() BackoffPolicy {
@@ -746,7 +802,7 @@ func (s *Service) ListTargetOverviews() ([]TargetOverview, error) {
 	for _, tid := range targetIDs {
 		for _, cfg := range cfgsByTarget[tid] {
 			if cfg.DetectorKey == DetectorKeyLiveness && cfg.IntervalSeconds > 0 {
-				effInterval := s.EffectiveTrendIntervalSeconds(cfg.IntervalSeconds, now)
+				effInterval := s.EffectiveTrendIntervalSeconds(cfg, now)
 				intervalByTarget[tid] = effInterval
 				if lb := TrendLookback(effInterval); lb > maxLookback {
 					maxLookback = lb
@@ -1023,7 +1079,7 @@ func (s *Service) buildTargetOverview(target *storage.ProbeTarget, now time.Time
 	intervalSec := 0
 	for _, cfg := range cfgs {
 		if cfg.DetectorKey == DetectorKeyLiveness && cfg.IntervalSeconds > 0 {
-			intervalSec = s.EffectiveTrendIntervalSeconds(cfg.IntervalSeconds, now)
+			intervalSec = s.EffectiveTrendIntervalSeconds(cfg, now)
 			break
 		}
 	}

@@ -224,10 +224,7 @@ func (s *Service) BuildSiteSnapshot(site *SiteDTO) (*SiteSnapshot, error) {
 		for _, cfg := range cfgsByTarget[tid] {
 			if cfg.DetectorKey == intelligence.DetectorKeyLiveness && isPublicDetector(&cfg) {
 				livenessTargetIDs = append(livenessTargetIDs, tid)
-				effInterval := cfg.IntervalSeconds
-				if s.intel != nil {
-					effInterval = s.intel.EffectiveTrendIntervalSeconds(cfg.IntervalSeconds, now)
-				}
+				effInterval := s.intel.EffectiveTrendIntervalSeconds(cfg, now)
 				intervalByTarget[tid] = effInterval
 				if lb := intelligence.TrendLookback(effInterval); lb > maxLookback {
 					maxLookback = lb

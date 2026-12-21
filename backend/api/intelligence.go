@@ -30,6 +30,10 @@ func registerIntelligence(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": d.Intelligence.ListDetectorMetas()})
 	})
 
+	ig.GET("/quiet-hours", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"data": d.Intelligence.CurrentQuietHours()})
+	})
+
 	ig.GET("/overviews", func(c *gin.Context) {
 		list, err := d.Intelligence.ListTargetOverviews()
 		if err != nil {

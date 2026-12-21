@@ -37,6 +37,10 @@ type DetectorConfigInput struct {
 	AlertThreshold  int    `json:"alert_threshold"`
 	ParamsJSON      string `json:"params_json"`
 	EmbedVisible    bool   `json:"embed_visible"`
+
+	// 旧客户端省略字段时保留原值，传空对象表示恢复继承。
+	QuietHours      *storage.QuietHoursOverride `json:"quiet_hours"`
+	SpeedQuietHours *storage.QuietHoursOverride `json:"speed_quiet_hours"`
 }
 
 // RunOptions 执行单次检测的可选控制参数。
@@ -137,6 +141,7 @@ func (s *Service) saveTargetDetectors(tx *gorm.DB, targetID uint, items []Detect
 	var pendingHeavy []pendingHeavySchedule
 
 	configs := make([]*storage.ProbeDetectorConfig, 0, len(items))
+	schedule := s.currentBackoffPolicy().Schedule
 	for _, in := range items {
 		key := strings.TrimSpace(in.DetectorKey)
 		det, ok := s.Registry.Get(key)
@@ -151,6 +156,22 @@ func (s *Service) saveTargetDetectors(tx *gorm.DB, targetID uint, items []Detect
 			return fmt.Errorf("启用探测器 %q 时请填写模型名称", key)
 		}
 		prev, hasPrev := existingMap[key]
+		quiet, speedQuiet := prev.QuietHours, prev.SpeedQuietHours
+		if in.QuietHours != nil {
+			quiet = *in.QuietHours
+			if err := validateQuietOverride(quiet); err != nil {
+				return fmt.Errorf("探测器 %q：%w", key, err)
+			}
+		}
+		if in.SpeedQuietHours != nil {
+			speedQuiet = *in.SpeedQuietHours
+			if key != DetectorKeyLiveness && speedQuiet != (storage.QuietHoursOverride{}) {
+				return errors.New("只有测活插件支持独立测速策略")
+			}
+			if err := validateQuietOverride(speedQuiet); err != nil {
+				return fmt.Errorf("测速：%w", err)
+			}
+		}
 		params := strings.TrimSpace(in.ParamsJSON)
 		validationParams := params
 		if hasPrev && params == strings.TrimSpace(prev.ParamsJSON) {
@@ -258,6 +279,14 @@ func (s *Service) saveTargetDetectors(tx *gorm.DB, targetID uint, items []Detect
 		if !in.Enabled {
 			nextRunAt = nil
 			needHeavySlot = false
+		} else if prev.Enabled && !needHeavySlot && in.QuietHours != nil {
+			earlier := earlierQuietRun(schedule.forDetector(key, prev.QuietHours), schedule.forDetector(key, quiet),
+				key, interval, nextRunAt, prev.LastRunAt, now)
+			if earlier != nil {
+				nextRunAt = earlier
+				needHeavySlot = isHeavy
+				heavyBase = *earlier
+			}
 		}
 
 		cfg := &storage.ProbeDetectorConfig{
@@ -271,6 +300,8 @@ func (s *Service) saveTargetDetectors(tx *gorm.DB, targetID uint, items []Detect
 			AlertEnabled:      in.AlertEnabled,
 			AlertThreshold:    threshold,
 			ParamsJSON:        params,
+			QuietHours:        quiet,
+			SpeedQuietHours:   speedQuiet,
 			EmbedVisible:      in.EmbedVisible,
 			ConsecutiveErrors: 0,
 			LastErrorClass:    "",
@@ -316,12 +347,18 @@ func (s *Service) saveTargetDetectors(tx *gorm.DB, targetID uint, items []Detect
 			prev := existingMap[cfg.DetectorKey]
 			previous, _ := parseLivenessParams(prev.ParamsJSON)
 			current, _ := parseLivenessParams(cfg.ParamsJSON)
-			if prev.Enabled != cfg.Enabled || previous.SpeedIntervalSeconds != current.SpeedIntervalSeconds {
-				var next *time.Time
+			speed := storage.ProbeKindSpeed
+			next := earlierQuietRun(schedule.forDetector(speed, prev.SpeedQuietHours), schedule.forDetector(speed, cfg.SpeedQuietHours),
+				speed, current.SpeedIntervalSeconds, prev.NextSpeedAt, nil, now)
+			reset := prev.Enabled != cfg.Enabled || previous.SpeedIntervalSeconds != current.SpeedIntervalSeconds
+			if reset {
+				next = nil
 				if cfg.Enabled && current.SpeedIntervalSeconds > 0 {
-					at := now.Add(time.Duration(current.SpeedIntervalSeconds) * time.Second)
+					at := schedule.forDetector(speed, cfg.SpeedQuietHours).NextSpeedRunAt(time.Duration(current.SpeedIntervalSeconds)*time.Second, now, nil)
 					next = &at
 				}
+			}
+			if reset || next != nil {
 				if err := tx.Model(&storage.ProbeDetectorConfig{}).
 					Where("target_id = ? AND detector_key = ?", targetID, cfg.DetectorKey).
 					UpdateColumns(map[string]any{"next_speed_at": next}).Error; err != nil {
@@ -903,10 +940,10 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, slots runnerS
 			interval = MinDetectorIntervalSec * time.Second
 		}
 		// 低谷窗口内若该检测器配置为暂停（倍率 0），直接将排期推迟至低谷结束，不触发上游请求。
-		schedPolicy := s.currentBackoffPolicy().Schedule
+		schedPolicy := s.currentBackoffPolicy().Schedule.forDetector(cfg.DetectorKey, cfg.QuietHours)
 		if pauseUntil, paused := schedPolicy.QuietPauseUntil(cfg.DetectorKey, now, interval, nil); paused {
-			if _, err := s.Configs.AdvanceDueSchedule(cfg.ID, now, pauseUntil); err != nil && s.Log != nil {
-				s.Log.Warn("defer paused quiet-hours detector failed", "config_id", cfg.ID, "err", err)
+			if err := s.Configs.DeferDueSchedule(cfg, now, pauseUntil); err != nil && s.Log != nil {
+				s.Log.Warn("低谷推迟检测排期失败", "config_id", cfg.ID, "err", err)
 			}
 			<-sem
 			continue
@@ -933,7 +970,7 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, slots runnerS
 
 		// 拿到槽位后检查任务是否仍到期，再推进 next_run_at。
 		preAdvancedNext := schedPolicy.ComputeNormalNextRun(cfg.DetectorKey, interval, nil, now, nil)
-		advanced, err := s.Configs.AdvanceDueSchedule(cfg.ID, now, preAdvancedNext)
+		advanced, err := s.Configs.AdvanceDueSchedule(cfg, now, preAdvancedNext)
 		if err != nil || !advanced {
 			siteLock.Unlock()
 			lock.Unlock()
@@ -1031,7 +1068,7 @@ func (s *Service) dispatchSpeedJobs(tickCtx, jobCtx context.Context, slots chan 
 			continue
 		}
 		baseSpeed := time.Duration(params.SpeedIntervalSeconds) * time.Second
-		schedPolicy := s.currentBackoffPolicy().Schedule
+		schedPolicy := s.currentBackoffPolicy().Schedule.forDetector(storage.ProbeKindSpeed, cfg.SpeedQuietHours)
 		if pauseUntil, paused := schedPolicy.QuietPauseUntil(storage.ProbeKindSpeed, now, baseSpeed, nil); paused {
 			if _, err := s.Configs.ClaimSpeed(cfg, now, pauseUntil); err != nil && s.Log != nil {
 				s.Log.Warn("低谷推迟测速排期失败", "target_id", cfg.TargetID, "err", err)

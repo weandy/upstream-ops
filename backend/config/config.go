@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -472,6 +473,51 @@ type QuietHoursConfig struct {
 // IsEnabled 返回是否启用低谷降频（默认关闭，确保升级零行为变化）。
 func (q QuietHoursConfig) IsEnabled() bool {
 	return q.Enabled != nil && *q.Enabled
+}
+
+// ValidateQuietWindow 校验面板提交的本地时间，允许跨午夜。
+func ValidateQuietWindow(start, end string) error {
+	for _, clock := range []string{start, end} {
+		if _, err := time.Parse("15:04", clock); len(clock) != 5 || err != nil {
+			return errors.New("低谷时间须为 HH:MM（00:00 至 23:59）")
+		}
+	}
+	if start == end {
+		return errors.New("低谷开始与结束时间不能相同")
+	}
+	return nil
+}
+
+func ValidQuietMultiplier(v float64) bool {
+	return v == 0 || (v >= 1 && !math.IsInf(v, 0))
+}
+
+// ValidateSchedule 在补默认值之前校验显式输入，避免将错误倍率静默改为暂停。
+func (c IntelligenceConfig) ValidateSchedule() error {
+	if c.JitterPct != nil && (*c.JitterPct < 0 || *c.JitterPct > MaxIntelligenceJitterPct) {
+		return errors.New("随机抖动须为 0 至 30 的整数")
+	}
+	q := c.QuietHours
+	if q.IsUnset() || !q.IsEnabled() {
+		return nil
+	}
+	if _, err := time.LoadLocation(q.Timezone); q.Timezone == "" || q.Timezone == "Local" || err != nil {
+		return errors.New("请填写有效的时区，例如 Asia/Shanghai 或 UTC")
+	}
+	if err := ValidateQuietWindow(q.Start, q.End); err != nil {
+		return err
+	}
+	for _, v := range []float64{q.LivenessMultiplier, q.SpeedMultiplier, q.HeavyMultiplier} {
+		if v == 0 || !ValidQuietMultiplier(v) {
+			return errors.New("测活、测速和重型默认倍率须大于或等于 1")
+		}
+	}
+	for key, v := range q.DetectorMultipliers {
+		if key == "" || key != strings.ToLower(strings.TrimSpace(key)) || !ValidQuietMultiplier(v) {
+			return errors.New("检测器名称须为非空小写标识，覆盖倍率须为 0 或大于等于 1")
+		}
+	}
+	return nil
 }
 
 // IsUnset 判断输入是否完全未提供 quietHours 字段（供设置保存时保留既有配置）。

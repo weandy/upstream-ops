@@ -88,6 +88,7 @@ func ComputeNextSchedule(
 		if cfg != nil {
 			detectorKey = cfg.DetectorKey
 			anchor = cfg.NextRunAt
+			policy.Schedule = policy.Schedule.forDetector(detectorKey, cfg.QuietHours)
 		}
 		nextAt := policy.Schedule.ComputeNormalNextRun(detectorKey, base, anchor, nowUTC, jitterFn)
 		return BackoffDecision{

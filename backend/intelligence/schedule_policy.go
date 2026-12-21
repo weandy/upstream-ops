@@ -1,6 +1,7 @@
 package intelligence
 
 import (
+	"errors"
 	"math"
 	"math/rand"
 	"strconv"
@@ -13,15 +14,12 @@ import (
 
 // SchedulePolicy 控制正常探测的低谷降频时段与反固定节拍随机抖动。
 type SchedulePolicy struct {
-	QuietEnabled        bool
-	Location            *time.Location
-	StartMinutes        int
-	EndMinutes          int
-	LivenessMultiplier  float64
-	SpeedMultiplier     float64
-	HeavyMultiplier     float64
-	DetectorMultipliers map[string]float64
-	JitterPct           int
+	config.QuietHoursConfig
+	QuietEnabled bool
+	Location     *time.Location
+	StartMinutes int
+	EndMinutes   int
+	JitterPct    int
 }
 
 // SchedulePolicyFromConfig 从全局 IntelligenceConfig 解析低谷时段与随机抖动策略。
@@ -29,16 +27,8 @@ func SchedulePolicyFromConfig(cfg config.IntelligenceConfig) SchedulePolicy {
 	c := cfg.WithDefaults()
 	qh := c.QuietHours
 	p := SchedulePolicy{
-		LivenessMultiplier: qh.LivenessMultiplier,
-		SpeedMultiplier:    qh.SpeedMultiplier,
-		HeavyMultiplier:    qh.HeavyMultiplier,
-		JitterPct:          c.EffectiveJitterPct(),
-	}
-	if len(qh.DetectorMultipliers) > 0 {
-		p.DetectorMultipliers = make(map[string]float64, len(qh.DetectorMultipliers))
-		for k, v := range qh.DetectorMultipliers {
-			p.DetectorMultipliers[strings.ToLower(strings.TrimSpace(k))] = v
-		}
+		QuietHoursConfig: qh,
+		JitterPct:        c.EffectiveJitterPct(),
 	}
 	if !qh.IsEnabled() {
 		return p
@@ -63,6 +53,82 @@ func SchedulePolicyFromConfig(cfg config.IntelligenceConfig) SchedulePolicy {
 	return p
 }
 
+func validateQuietOverride(q storage.QuietHoursOverride) error {
+	if q.Multiplier == nil {
+		if q.Start != "" || q.End != "" {
+			return errors.New("自定义低谷窗口须同时指定倍率")
+		}
+		return nil
+	}
+	if !config.ValidQuietMultiplier(*q.Multiplier) {
+		return errors.New("低谷倍率须为 0 或大于等于 1")
+	}
+	if q.Start != "" || q.End != "" {
+		return config.ValidateQuietWindow(q.Start, q.End)
+	}
+	return nil
+}
+
+// forDetector 只为本次排期或趋势计算覆盖倍率和窗口，保留全局总开关、时区与抖动。
+func (p SchedulePolicy) forDetector(key string, q storage.QuietHoursOverride) SchedulePolicy {
+	if !p.QuietEnabled || q.Multiplier == nil {
+		return p
+	}
+	// 全局映射供多个目标并发读取，不能原地修改。
+	p.DetectorMultipliers = map[string]float64{key: *q.Multiplier}
+	if q.Start != "" && q.End != "" {
+		if startMin, okStart := parseClockMinutes(q.Start); okStart {
+			if endMin, okEnd := parseClockMinutes(q.End); okEnd && startMin != endMin {
+				p.StartMinutes = startMin
+				p.EndMinutes = endMin
+			}
+		}
+	}
+	return p
+}
+
+// earlierQuietRun 在解除暂停、缩短窗口或调低倍率时收回旧策略造成的额外等待。
+// 已到期任务交给派发器检查，未来任务只在新策略允许更早运行时调整。
+func earlierQuietRun(old, current SchedulePolicy, key string, seconds int, next, last *time.Time, now time.Time) *time.Time {
+	if next == nil || !next.After(now) || seconds <= 0 {
+		return nil
+	}
+	active, _, oldEnd := old.QuietWindowBounds(now)
+	oldMult, paused := old.DetectorMultiplier(key)
+	if !active || oldMult == 1 || (paused && next.Before(oldEnd)) {
+		return nil
+	}
+	active, _, end := current.QuietWindowBounds(now)
+	mult, stillPaused := current.DetectorMultiplier(key)
+	if active && oldMult == mult && oldEnd.Equal(end) {
+		return nil
+	}
+	if active && !paused && !stillPaused && mult >= oldMult && !end.Before(oldEnd) {
+		return nil
+	}
+	base := time.Duration(seconds) * time.Second
+	candidate := now
+	if active && stillPaused {
+		candidate = end
+	} else if !paused {
+		anchor := now
+		if last != nil && last.Before(now) {
+			anchor = last.UTC()
+		}
+		wait := base
+		if active && mult > 1 {
+			wait = max(base, time.Duration(math.Min(float64(base)*mult, float64(end.Sub(anchor)))))
+		}
+		if at := anchor.Add(wait); at.After(candidate) {
+			candidate = at
+		}
+	}
+	if candidate.Before(*next) {
+		return &candidate
+	}
+	return nil
+}
+
 func parseClockMinutes(raw string) (int, bool) {
 	parts := strings.Split(strings.TrimSpace(raw), ":")
 	if len(parts) != 2 {
@@ -83,69 +149,34 @@ func (p SchedulePolicy) loc() *time.Location {
 	return time.UTC
 }
 
-// QuietWindowBounds 判断 now 是否位于低谷窗口内，若在则返回该窗口的 [startUTC, endUTC)。
+// QuietWindowBounds 返回当前低谷窗口，包含开始时刻，不含结束时刻。
 func (p SchedulePolicy) QuietWindowBounds(now time.Time) (active bool, startUTC, endUTC time.Time) {
-	if !p.QuietEnabled || p.StartMinutes == p.EndMinutes {
+	start, end, ok := p.recentQuietWindow(now)
+	if !ok || !now.Before(end) {
 		return false, time.Time{}, time.Time{}
 	}
-	loc := p.loc()
-	localNow := now.In(loc)
-	dayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
-	curMin := localNow.Hour()*60 + localNow.Minute()
-
-	if p.StartMinutes < p.EndMinutes {
-		// 不跨午夜，例如 01:00 -> 09:00。
-		if curMin >= p.StartMinutes && curMin < p.EndMinutes {
-			ws := dayStart.Add(time.Duration(p.StartMinutes) * time.Minute)
-			we := dayStart.Add(time.Duration(p.EndMinutes) * time.Minute)
-			return true, ws.UTC(), we.UTC()
-		}
-		return false, time.Time{}, time.Time{}
-	}
-
-	// 跨午夜，例如 23:00 -> 07:00。
-	if curMin >= p.StartMinutes {
-		ws := dayStart.Add(time.Duration(p.StartMinutes) * time.Minute)
-		we := dayStart.AddDate(0, 0, 1).Add(time.Duration(p.EndMinutes) * time.Minute)
-		return true, ws.UTC(), we.UTC()
-	}
-	if curMin < p.EndMinutes {
-		ws := dayStart.AddDate(0, 0, -1).Add(time.Duration(p.StartMinutes) * time.Minute)
-		we := dayStart.Add(time.Duration(p.EndMinutes) * time.Minute)
-		return true, ws.UTC(), we.UTC()
-	}
-	return false, time.Time{}, time.Time{}
+	return true, start, end
 }
 
-// lastQuietWindowEndBefore 返回不晚于 now 的最近一次低谷窗口的起止时间（用于趋势窗跨界判定）。
+// recentQuietWindow 返回最近已开始的窗口。按当地日历构造边界，跨夏令时也在当地设定时间恢复。
 func (p SchedulePolicy) recentQuietWindow(now time.Time) (startUTC, endUTC time.Time, ok bool) {
 	if !p.QuietEnabled || p.StartMinutes == p.EndMinutes {
 		return time.Time{}, time.Time{}, false
 	}
-	if active, ws, we := p.QuietWindowBounds(now); active {
-		return ws, we, true
-	}
 	loc := p.loc()
-	localNow := now.In(loc)
-	dayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
-	curMin := localNow.Hour()*60 + localNow.Minute()
-
-	if p.StartMinutes < p.EndMinutes {
-		if curMin >= p.EndMinutes {
-			ws := dayStart.Add(time.Duration(p.StartMinutes) * time.Minute)
-			we := dayStart.Add(time.Duration(p.EndMinutes) * time.Minute)
-			return ws.UTC(), we.UTC(), true
-		}
-		prevDay := dayStart.AddDate(0, 0, -1)
-		ws := prevDay.Add(time.Duration(p.StartMinutes) * time.Minute)
-		we := prevDay.Add(time.Duration(p.EndMinutes) * time.Minute)
-		return ws.UTC(), we.UTC(), true
+	year, month, day := now.In(loc).Date()
+	at := func(day, minutes int) time.Time {
+		return time.Date(year, month, day, minutes/60, minutes%60, 0, 0, loc).UTC()
 	}
-
-	// 跨午夜窗口且当前处于非低谷，说明 EndMinutes <= curMin < StartMinutes，最近一次窗口在今天 EndMinutes 结束。
-	ws := dayStart.AddDate(0, 0, -1).Add(time.Duration(p.StartMinutes) * time.Minute)
-	we := dayStart.Add(time.Duration(p.EndMinutes) * time.Minute)
-	return ws.UTC(), we.UTC(), true
+	start := at(day, p.StartMinutes)
+	if start.After(now) {
+		day--
+		start = at(day, p.StartMinutes)
+	}
+	if p.EndMinutes < p.StartMinutes {
+		day++
+	}
+	return start, at(day, p.EndMinutes), true
 }
 
 // DetectorMultiplier 返回指定检测器在低谷期应使用的倍率；paused 为 true 表示低谷期内暂停执行。
@@ -293,18 +324,13 @@ func (p SchedulePolicy) ComputeNormalNextRun(
 		}
 		if mult > 1.0 {
 			quietAdjusted = true
-			scaled := time.Duration(math.Round(float64(base) * mult))
-			if scaled > base {
-				effectiveWait = scaled
+			// 低谷测活仍按计划锚点步进，避免每轮执行耗时累积导致趋势漏格。
+			if detectorKey == DetectorKeyLiveness && anchor != nil && !anchor.After(nowUTC) && nowUTC.Sub(*anchor) < base {
+				nowUTC = anchor.UTC()
 			}
-			// 若拉长后的下一次执行越过低谷结束时间，封顶到 max(quietEnd, now+base)，保证高峰期准点恢复。
-			if nowUTC.Add(effectiveWait).After(quietEnd) {
-				capped := quietEnd.Sub(nowUTC)
-				if capped < base {
-					capped = base
-				}
-				effectiveWait = capped
-			}
+			// 先封顶到窗口结束再转换时长，极大倍率也不会溢出。至少保留基础间隔。
+			scaled := math.Min(float64(base)*mult, float64(quietEnd.Sub(nowUTC)))
+			effectiveWait = max(base, time.Duration(math.Round(scaled)))
 		}
 	}
 
@@ -325,7 +351,7 @@ func (p SchedulePolicy) ComputeNormalNextRun(
 		return nowUTC.Add(jittered)
 	}
 
-	// 未启用抖动且处于非低谷倍频（或 liveness）：沿用原锚点防漂移步进。
+	// 普通周期沿用原锚点防漂移步进。
 	nextAt := nowUTC.Add(effectiveWait)
 	if !quietAdjusted && anchor != nil && !anchor.IsZero() {
 		a := anchor.UTC()
@@ -363,8 +389,8 @@ func (p SchedulePolicy) EffectiveTrendIntervalSeconds(baseInterval int, now time
 	nowUTC := now.UTC()
 	normalWindowStart := nowUTC.Add(-time.Duration(TrendBucketCount) * LivenessBucketDuration(baseInterval))
 	// 正常 60 格窗口 [normalWindowStart, nowUTC] 与最近一次低谷窗 [ws, we) 有交集时，改用低谷有效间隔。
-	if nowUTC.After(ws) && normalWindowStart.Before(we) {
-		scaled := int(math.Round(float64(baseInterval) * mult))
+	if !nowUTC.Before(ws) && normalWindowStart.Before(we) {
+		scaled := int(math.Round(math.Min(float64(baseInterval)*mult, we.Sub(ws).Seconds())))
 		if scaled > baseInterval {
 			return scaled
 		}

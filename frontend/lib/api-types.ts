@@ -361,6 +361,23 @@ export interface SystemGatewayConfig {
   streamMaxLineBytes: number
 }
 
+export interface QuietHoursConfig {
+  enabled: boolean
+  timezone: string
+  start: string
+  end: string
+  livenessMultiplier: number
+  speedMultiplier: number
+  heavyMultiplier: number
+  detectorMultipliers?: Record<string, number>
+}
+
+export interface QuietHoursOverride {
+  multiplier?: number
+  start?: string
+  end?: string
+}
+
 export interface SystemIntelligenceConfig {
   lmfpdDataDir: string
   tickIntervalSeconds: number
@@ -369,6 +386,8 @@ export interface SystemIntelligenceConfig {
   backoffTransientMaxSeconds?: number
   backoffRateLimitMaxSeconds?: number
   backoffAuthMaxSeconds?: number
+  quietHours: QuietHoursConfig
+  jitterPct: number
 }
 
 export interface SystemEmbedConfig {
@@ -1206,6 +1225,8 @@ export interface ProbeTargetInput extends ProbeTargetPricing {
 }
 
 export interface ProbeDetectorConfig {
+  quiet_hours?: QuietHoursOverride
+  speed_quiet_hours?: QuietHoursOverride
   id: number
   target_id: number
   detector_key: string
@@ -1228,6 +1249,8 @@ export interface ProbeDetectorConfig {
 }
 
 export interface DetectorConfigInput {
+  quiet_hours?: QuietHoursOverride
+  speed_quiet_hours?: QuietHoursOverride
   detector_key: string
   enabled: boolean
   model_name: string

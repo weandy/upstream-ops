@@ -1,6 +1,9 @@
 package api
 
 import (
+	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -8,7 +11,9 @@ import (
 	"testing"
 
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/intelligence"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
+	"github.com/bejix/upstream-ops/backend/scheduler"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 )
@@ -343,6 +348,75 @@ func TestHealthzDoesNotLeakInternalDBError(t *testing.T) {
 	}
 	if strings.Contains(recDown.Body.String(), `"err"`) || strings.Contains(recDown.Body.String(), "database is closed") {
 		t.Fatalf("/healthz leaked internal error details: %s", recDown.Body.String())
+	}
+}
+
+func TestSettingsQuietHoursRoundTripAndApply(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.Save(path, &config.Config{App: config.AppConfig{Title: "测试"}}); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	manager := runtimeconfig.New(path, "", log, nil, nil, nil, nil, nil,
+		config.ProxyConfig{}, config.UpstreamConfig{}, config.GatewayConfig{},
+		func(sc config.SchedulerConfig, pc config.ProxyConfig) *scheduler.Scheduler {
+			return scheduler.New(sc, nil, nil, nil, nil, nil, nil, nil, nil, pc, log)
+		})
+	defer manager.Stop()
+	svc := intelligence.NewService(openTestDB(t), nil, nil, nil, log)
+	manager.SetIntelligenceService(svc)
+	r := gin.New()
+	deps := &Deps{Runtime: manager, Intelligence: svc}
+	registerSettings(r.Group("/api"), deps)
+	registerIntelligence(r.Group("/api"), deps)
+	request := func(method, route, body string, want int) []byte {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(method, "/api/"+route, strings.NewReader(body)))
+		if rec.Code != want {
+			t.Fatalf("%s %s 返回 %d，期望 %d：%s", method, route, rec.Code, want, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+	body := `{"app":{"title":"测试"},"auth":{"enabled":false},"notifications":{},"scheduler":{},
+		"intelligence":{"jitterPct":30,"quietHours":{"enabled":true,"timezone":"UTC","start":"23:00","end":"07:00",
+		"livenessMultiplier":1,"speedMultiplier":2.5,"heavyMultiplier":3,"detectorMultipliers":{"speed":0,"custom_prompt":4}}}}`
+	for _, test := range [][2]string{{"23:00", "3:00"}, {"23:00", "24:00"}, {"23:00", "07:00"},
+		{"UTC", "Bad/Zone"}, {"Pct\":30", "Pct\":31"}, {"Pct\":30", "Pct\":-1"}, {"Pct\":30", "Pct\":1.5"},
+		{"Multiplier\":1", "Multiplier\":0"}, {"speed\":0", "speed\":0.5"}, {"speed\":0", "speed\":-1"}} {
+		request("PUT", "settings/config", strings.Replace(body, test[0], test[1], 1), 400)
+	}
+	request("PUT", "settings/config", body, 200)
+	var view struct {
+		Data struct{ Config settingsConfigView }
+	}
+	if err := json.Unmarshal(request("GET", "settings/config", "", 200), &view); err != nil {
+		t.Fatal(err)
+	}
+	c := view.Data.Config.Intelligence
+	speed, ok := c.QuietHours.DetectorMultipliers["speed"]
+	if !ok || speed != 0 || c.EffectiveJitterPct() != 30 || c.QuietHours.SpeedMultiplier != 2.5 || svc.CurrentQuietHours().IsEnabled() {
+		t.Fatalf("配置读写或保存与应用的边界错误：%+v", c)
+	}
+	request("POST", "settings/apply", "", 200)
+	defer svc.Stop()
+	var live struct{ Data config.QuietHoursConfig }
+	if err := json.Unmarshal(request("GET", "intelligence/quiet-hours", "", 200), &live); err != nil {
+		t.Fatal(err)
+	}
+	if !live.Data.IsEnabled() || live.Data.Start != "23:00" || live.Data.End != "07:00" || live.Data.DetectorMultipliers["custom_prompt"] != 4 {
+		t.Fatalf("热应用未更新插件预览：%+v", live.Data)
+	}
+	request("PUT", "settings/config", `{"app":{"title":"测试"},"auth":{"enabled":false},"notifications":{},"scheduler":{},
+		"intelligence":{"quietHours":{"detectorMultipliers":{}},"jitterPct":0}}`, 200)
+	updated, err := config.LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quiet := updated.Intelligence.QuietHours
+	if len(quiet.DetectorMultipliers) != 0 || !quiet.IsEnabled() || quiet.Start != "23:00" ||
+		quiet.SpeedMultiplier != 2.5 || updated.Intelligence.EffectiveJitterPct() != 0 {
+		t.Fatalf("清除覆盖时丢失原配置：%+v", updated.Intelligence)
 	}
 }
 

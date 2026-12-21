@@ -72,6 +72,13 @@ type ProbeTarget struct {
 
 func (ProbeTarget) TableName() string { return "probe_targets" }
 
+// QuietHoursOverride 空倍率继承全局，显式零暂停；起止时间均为空时沿用全局窗口。
+type QuietHoursOverride struct {
+	Multiplier *float64 `json:"multiplier,omitempty"`
+	Start      string   `gorm:"size:5;not null;default:''" json:"start,omitempty"`
+	End        string   `gorm:"size:5;not null;default:''" json:"end,omitempty"`
+}
+
 // ProbeDetectorConfig 目标 × 检测插件配置（实现可插拔、按目标自由开关）。
 type ProbeDetectorConfig struct {
 	ID                uint       `gorm:"primaryKey" json:"id"`
@@ -94,6 +101,9 @@ type ProbeDetectorConfig struct {
 	NextRunAt         *time.Time `gorm:"index" json:"next_run_at,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
+
+	QuietHours      QuietHoursOverride `gorm:"embedded;embeddedPrefix:quiet_" json:"quiet_hours"`
+	SpeedQuietHours QuietHoursOverride `gorm:"embedded;embeddedPrefix:speed_quiet_" json:"speed_quiet_hours"`
 }
 
 func (ProbeDetectorConfig) TableName() string { return "probe_detector_configs" }

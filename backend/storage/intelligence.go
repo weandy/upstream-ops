@@ -253,6 +253,8 @@ func (r *ProbeDetectorConfigs) Upsert(cfg *ProbeDetectorConfig) error {
 			"alert_enabled",
 			"alert_threshold",
 			"params_json",
+			"quiet_multiplier", "quiet_start", "quiet_end",
+			"speed_quiet_multiplier", "speed_quiet_start", "speed_quiet_end",
 			"embed_visible",
 			"consecutive_errors",
 			"last_error_class",
@@ -290,18 +292,33 @@ func (r *ProbeDetectorConfigs) ListDueSpeed(now time.Time) ([]ProbeDetectorConfi
 	return list, err
 }
 
+// scannedConfig 防止扫描后用旧策略领取任务。旧行可能没有更新时间。
+func (r *ProbeDetectorConfigs) scannedConfig(cfg ProbeDetectorConfig) *gorm.DB {
+	query := r.db.Model(&ProbeDetectorConfig{}).Where("id = ? AND enabled = ?", cfg.ID, true)
+	if cfg.UpdatedAt.IsZero() {
+		return query.Where("updated_at IS NULL OR updated_at = ?", cfg.UpdatedAt)
+	}
+	return query.Where("updated_at = ?", cfg.UpdatedAt)
+}
+
 func (r *ProbeDetectorConfigs) ClaimSpeed(cfg ProbeDetectorConfig, now, next time.Time) (bool, error) {
-	result := r.db.Model(&ProbeDetectorConfig{}).
-		Where("id = ? AND enabled = ? AND params_json = ?", cfg.ID, true, cfg.ParamsJSON).
+	result := r.scannedConfig(cfg).Where("params_json = ?", cfg.ParamsJSON).
 		Where("next_speed_at IS NULL OR next_speed_at <= ?", now).
 		UpdateColumns(map[string]any{"next_speed_at": next})
 	return result.RowsAffected > 0, result.Error
 }
 
-// AdvanceDueSchedule claims a config that is still enabled and due at the scan time.
-func (r *ProbeDetectorConfigs) AdvanceDueSchedule(id uint, now, next time.Time) (bool, error) {
-	result := r.db.Model(&ProbeDetectorConfig{}).
-		Where("id = ? AND enabled = ? AND (next_run_at IS NULL OR next_run_at <= ?)", id, true, now).
+// DeferDueSchedule 低谷暂停只推迟排期，不记录虚假的执行时间。
+func (r *ProbeDetectorConfigs) DeferDueSchedule(cfg ProbeDetectorConfig, now, next time.Time) error {
+	return r.scannedConfig(cfg).
+		Where("next_run_at IS NULL OR next_run_at <= ?", now).
+		UpdateColumn("next_run_at", next).Error
+}
+
+// AdvanceDueSchedule 仅领取扫描后仍到期、启用且配置未变的任务。
+func (r *ProbeDetectorConfigs) AdvanceDueSchedule(cfg ProbeDetectorConfig, now, next time.Time) (bool, error) {
+	result := r.scannedConfig(cfg).
+		Where("next_run_at IS NULL OR next_run_at <= ?", now).
 		Updates(map[string]any{"last_run_at": now, "next_run_at": next})
 	return result.RowsAffected > 0, result.Error
 }

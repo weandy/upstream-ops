@@ -112,6 +112,11 @@ func TestPostgresDialectorGeneratesValidPGSQL(t *testing.T) {
 		DoUpdates: clause.AssignmentColumns([]string{"enabled", "model_name"}),
 	}).Create(cfg).Statement
 	upsertSQL := stmt.SQL.String()
+	for _, col := range []string{"quiet_multiplier", "quiet_start", "quiet_end", "speed_quiet_multiplier", "speed_quiet_start", "speed_quiet_end"} {
+		if !strings.Contains(upsertSQL, `"`+col+`"`) {
+			t.Fatalf("低谷调度字段 %s 未写入 PostgreSQL", col)
+		}
+	}
 	if !strings.Contains(upsertSQL, `ON CONFLICT ("target_id","detector_key") DO UPDATE SET`) {
 		t.Fatalf("expected valid postgres ON CONFLICT SQL, got: %s", upsertSQL)
 	}

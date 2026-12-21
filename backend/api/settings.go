@@ -85,16 +85,26 @@ func getSettingsConfig(c *gin.Context, d *Deps) {
 }
 
 func saveSettingsConfig(c *gin.Context, d *Deps) {
-	var in settingsConfigInput
-	if err := c.ShouldBindJSON(&in); err != nil {
-		fail(c, http.StatusBadRequest, err)
-		return
-	}
-
 	path := d.Runtime.ConfigPath()
 	cfg, err := config.LoadFile(path)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
+		return
+	}
+
+	// 在原监测配置上解码增量字段。映射单独处理，省略时保留，显式传空对象时清空。
+	var in settingsConfigInput
+	in.Intelligence = cfg.Intelligence
+	in.Intelligence.QuietHours.DetectorMultipliers = nil
+	if err := c.ShouldBindJSON(&in); err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	if in.Intelligence.QuietHours.DetectorMultipliers == nil {
+		in.Intelligence.QuietHours.DetectorMultipliers = cfg.Intelligence.QuietHours.DetectorMultipliers
+	}
+	if err := in.Intelligence.ValidateSchedule(); err != nil {
+		fail(c, http.StatusBadRequest, err)
 		return
 	}
 
@@ -124,25 +134,7 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 	}
 	cfg.Upstream = in.Upstream.WithDefaults()
 	cfg.Gateway = in.Gateway.WithDefaults()
-	if in.Intelligence.LMFPDDataDir != "" ||
-		in.Intelligence.TickIntervalSeconds > 0 ||
-		in.Intelligence.Concurrency > 0 ||
-		in.Intelligence.BackoffEnabled != nil ||
-		in.Intelligence.BackoffTransientMaxSeconds > 0 ||
-		in.Intelligence.BackoffRateLimitMaxSeconds > 0 ||
-		in.Intelligence.BackoffAuthMaxSeconds > 0 ||
-		!in.Intelligence.QuietHours.IsUnset() ||
-		in.Intelligence.JitterPct != nil {
-		prevIntel := cfg.Intelligence
-		merged := in.Intelligence
-		if merged.QuietHours.IsUnset() {
-			merged.QuietHours = prevIntel.QuietHours
-		}
-		if merged.JitterPct == nil {
-			merged.JitterPct = prevIntel.JitterPct
-		}
-		cfg.Intelligence = merged.WithDefaults()
-	}
+	cfg.Intelligence = in.Intelligence.WithDefaults()
 	if in.Embed.CacheTTLSeconds != nil ||
 		in.Embed.RateLimitEnabled != nil ||
 		in.Embed.RateLimitRPS > 0 ||

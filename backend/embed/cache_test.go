@@ -291,6 +291,59 @@ func BenchmarkEmbedOverviewCache(b *testing.B) {
 	})
 }
 
+func TestQuietHoursTrendByTarget(t *testing.T) {
+	svc, _, site := setupEmbedBenchmarkFixture(t)
+	intel := svc.intel
+	now := time.Now().UTC()
+	svc.NowFunc = func() time.Time { return now }
+	on, mult := true, 3.0
+	if err := intel.UpdateBackoffConfig(config.IntelligenceConfig{QuietHours: config.QuietHoursConfig{
+		Enabled: &on, Timezone: "UTC", Start: now.Add(-time.Hour).Format("15:04"),
+		End: now.Add(time.Hour).Format("15:04"), LivenessMultiplier: 2,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := intel.ListTargets()
+	if err != nil || len(targets) < 2 {
+		t.Fatalf("获取测试目标失败：%v", err)
+	}
+	first := targets[0]
+	if _, err := intel.SaveTargetDetectors(first.ID, []intelligence.DetectorConfigInput{{
+		DetectorKey: intelligence.DetectorKeyLiveness, Enabled: true, ModelName: "test",
+		IntervalSeconds: 180, EmbedVisible: true, QuietHours: &storage.QuietHoursOverride{Multiplier: &mult},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	single, err := intel.GetTargetOverview(first.ID)
+	if err != nil || single.TrendWindowMinutes != 540 {
+		t.Fatalf("单目标趋势未按自定义倍率分桶：%v，%v", single, err)
+	}
+	all, err := intel.ListTargetOverviews()
+	if err != nil || len(all) != len(targets) {
+		t.Fatalf("批量概览失败：%v", err)
+	}
+	public, err := svc.BuildSiteSnapshot(site)
+	if err != nil || len(public.Targets) != len(targets) {
+		t.Fatalf("公开页快照失败：%v", err)
+	}
+	check := func(slug string, minutes int) {
+		t.Helper()
+		want := 360
+		if slug == first.Slug {
+			want = 540
+		}
+		if minutes != want {
+			t.Fatalf("目标 %s 趋势窗为 %d 分钟，期望 %d", slug, minutes, want)
+		}
+	}
+	for _, row := range all {
+		check(row.Target.Slug, row.TrendWindowMinutes)
+	}
+	for _, row := range public.Targets {
+		check(row.Slug, row.TrendWindowMinutes)
+	}
+}
+
 func TestDetectorSavePublicCacheInvalidation(t *testing.T) {
 	db := openTestEmbedDB(t)
 	intel := intelligence.NewService(db, nil, nil, nil, nil)

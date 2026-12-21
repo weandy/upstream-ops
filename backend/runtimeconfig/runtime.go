@@ -212,6 +212,12 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	if err := newScheduler.Start(); err != nil {
 		return nil, err
 	}
+	if intelligenceSvc != nil {
+		if err := intelligenceSvc.UpdateBackoffConfig(cfg.Intelligence); err != nil {
+			newScheduler.Stop()
+			return nil, err
+		}
+	}
 
 	if dispatcher != nil {
 		dispatcher.UpdatePolicy(notify.Policy{
@@ -244,7 +250,6 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 		intelligenceSvc.UpdateProxyConfig(cfg.Proxy)
 		intelligenceSvc.UpdateUpstreamConfig(cfg.Upstream)
 		intelligenceSvc.SetLMFPDDataDir(intelCfg.LMFPDDataDir)
-		intelligenceSvc.UpdateBackoffConfig(intelCfg)
 		if err := intelligenceSvc.ReloadLMFPD(); err != nil && m.log != nil {
 			m.log.Warn("reload lmfpd reference bank failed, fallback active", "dir", intelCfg.LMFPDDataDir, "err", err)
 		}

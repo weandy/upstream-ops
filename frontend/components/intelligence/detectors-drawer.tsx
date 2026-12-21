@@ -31,6 +31,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { serializeDetectorFields } from "@/lib/detector-params"
+import { DetectorQuietHours, validateOverride } from "@/components/intelligence/quiet-hours"
 import { apiFetch } from "@/lib/api"
 import type {
   DetectorConfigInput,
@@ -38,6 +39,8 @@ import type {
   DetectorParamField,
   ProbeDetectorConfig,
   ProbeTarget,
+  QuietHoursConfig,
+  QuietHoursOverride,
 } from "@/lib/api-types"
 import {
   formatIntervalHuman,
@@ -54,6 +57,8 @@ interface DetectorsDrawerProps {
 }
 
 interface EditableDetector {
+  quiet_hours: QuietHoursOverride
+  speed_quiet_hours: QuietHoursOverride
   detector_key: string
   enabled: boolean
   model_name: string
@@ -266,6 +271,7 @@ export function DetectorsDrawer({
 }: DetectorsDrawerProps) {
   const targetID = target?.id ?? null
   const [rows, setRows] = useState<Record<string, EditableDetector>>({})
+  const [quietHours, setQuietHours] = useState<QuietHoursConfig | null>(null)
   const [loading, setLoading] = useState(false)
   const [loadedTargetID, setLoadedTargetID] = useState<number | null>(null)
   const canSave = targetID !== null && loadedTargetID === targetID && !loading
@@ -291,6 +297,7 @@ export function DetectorsDrawer({
     setAdvancedOpen({})
     setModels([])
     setRows({})
+    setQuietHours(null)
     setLoadedTargetID(null)
 
     if (!open || !targetID) {
@@ -302,9 +309,13 @@ export function DetectorsDrawer({
     setLoading(true)
     setEnsuringKey(ensuringKeyTargetIDs.has(targetID))
 
-    apiFetch<ProbeDetectorConfig[]>(`/intelligence/targets/${targetID}/detectors`)
-      .then((savedList) => {
+    Promise.all([
+      apiFetch<ProbeDetectorConfig[]>(`/intelligence/targets/${targetID}/detectors`),
+      apiFetch<QuietHoursConfig>("/intelligence/quiet-hours"),
+    ])
+      .then(([savedList, globalQuietHours]) => {
         if (cancelled || sessionRef.current !== session) return
+        setQuietHours(globalQuietHours)
         const byKey = new Map<string, ProbeDetectorConfig>()
         for (const item of savedList ?? []) {
           byKey.set(item.detector_key, item)
@@ -329,6 +340,8 @@ export function DetectorsDrawer({
             ? savedBudget
             : undefined
           next[meta.key] = {
+            quiet_hours: existing?.quiet_hours ?? {},
+            speed_quiet_hours: existing?.speed_quiet_hours ?? {},
             detector_key: meta.key,
             enabled: existing ? existing.enabled : false,
             model_name: existing?.model_name ?? "",
@@ -499,6 +512,12 @@ export function DetectorsDrawer({
     for (const meta of detectors) {
       const row = rows[meta.key]
       if (!row) continue
+      const quietError = validateOverride(row.quiet_hours)
+      const speedError = validateOverride(row.speed_quiet_hours)
+      if (quietError || speedError) {
+        toast.error(`「${meta.name}」${quietError ?? "测速" + speedError}`)
+        return
+      }
       if (row.enabled) {
         if (!row.model_name.trim()) {
           toast.error(`请为已开启的「${meta.name}」填写测试模型 ID`)
@@ -586,6 +605,8 @@ export function DetectorsDrawer({
       }
       items.push({
         detector_key: meta.key,
+        quiet_hours: row.quiet_hours,
+        speed_quiet_hours: meta.key === "liveness" ? row.speed_quiet_hours : undefined,
         enabled: row.enabled,
         model_name: row.model_name.trim(),
         reasoning_effort: meta.supports_reasoning
@@ -972,6 +993,27 @@ export function DetectorsDrawer({
                       </p>
                     ) : null}
                   </div>
+
+                  {quietHours && (
+                    <div className="mt-3 space-y-2">
+                      <DetectorQuietHours
+                        detector={meta.key}
+                        global={quietHours}
+                        interval={Number(row.interval_seconds || meta.default_interval_seconds)}
+                        value={row.quiet_hours}
+                        onChange={quiet_hours => updateRow(meta.key, { quiet_hours })}
+                      />
+                      {meta.key === "liveness" && (
+                        <DetectorQuietHours
+                          detector="speed"
+                          global={quietHours}
+                          interval={Number(row.params.speed_interval_seconds === "" ? 900 : row.params.speed_interval_seconds ?? 900)}
+                          value={row.speed_quiet_hours}
+                          onChange={speed_quiet_hours => updateRow(meta.key, { speed_quiet_hours })}
+                        />
+                      )}
+                    </div>
+                  )}
 
                   {isPromptCache ? (
                     <div className="mt-3 rounded-lg border border-border/70 bg-muted/25">

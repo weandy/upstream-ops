@@ -32,6 +32,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useConfirm } from "@/components/ui/confirm-dialog";
+import { GlobalQuietHours, validateSchedule } from "@/components/intelligence/quiet-hours";
 import { CaptchaFormDialog } from "@/components/monitor/captcha-form-dialog";
 import { NotificationFormDialog } from "@/components/monitor/notification-form-dialog";
 import { apiFetch } from "@/lib/api";
@@ -77,6 +78,16 @@ const defaultGatewayConfig: SystemGatewayConfig = {
 };
 
 const defaultIntelligenceConfig: SystemIntelligenceConfig = {
+  quietHours: {
+    enabled: false,
+    timezone: "Asia/Shanghai",
+    start: "01:00",
+    end: "09:00",
+    livenessMultiplier: 1,
+    speedMultiplier: 2,
+    heavyMultiplier: 2,
+  },
+  jitterPct: 0,
   lmfpdDataDir: "./data/lmfpd",
   tickIntervalSeconds: 5,
   concurrency: 3,
@@ -285,6 +296,13 @@ export default function SettingsPage() {
   }
 
   async function handleSave() {
+    if (form?.intelligence) {
+      const error = validateSchedule(form.intelligence);
+      if (error) {
+        toast.error(error);
+        return;
+      }
+    }
     setSaving(true);
     try {
       await apiFetch("/settings/config", {
@@ -1486,6 +1504,10 @@ export default function SettingsPage() {
                 />
               </Field>
             </div>
+            <GlobalQuietHours
+              value={form.intelligence ?? defaultIntelligenceConfig}
+              onChange={(intelligence) => setForm({ ...form, intelligence })}
+            />
           </SectionCard>
 
           <SectionCard
