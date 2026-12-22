@@ -18,6 +18,35 @@ func init() {
 	gin.SetMode(gin.TestMode)
 }
 
+func TestOverviewDisplaysStandardSpeedMedians(t *testing.T) {
+	snapshot := SiteSnapshot{Targets: []PublicTargetStatus{
+		{Performance: &intelligence.PerformanceSummary{
+			SpeedSummary: intelligence.SpeedSummary{SpeedSteadyTPSP50: 147.3, SpeedE2ETPSP50: 22.4},
+		}},
+		{Performance: &intelligence.PerformanceSummary{
+			TPSStats:     intelligence.TPSStats{TPS: 999.9},
+			SpeedSummary: intelligence.SpeedSummary{SpeedE2ETPSP50: 18.2},
+		}},
+	}}
+	rendered, err := executeHTMLTemplate(ssrTemplates.overview, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(rendered)
+	for _, want := range []string{
+		`class="tps-pair"`, `class="tps-primary"><small>稳态</small>147.3`,
+		`class="tps-secondary"><small>端到端</small>22.4`,
+		"<small>稳态</small>—", "<small>端到端</small>18.2", "不含首字等待", "包含首字等待",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(page, "999.9") || strings.Count(page, `class="tps-note"`) != 1 {
+		t.Error("expected standard speed data only and one explanation per page")
+	}
+}
+
 func TestEmbedSSROverviewSubpagesXSSAndZeroScript(t *testing.T) {
 	svc, intel := openTestEmbedEnv(t)
 	now := time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC)

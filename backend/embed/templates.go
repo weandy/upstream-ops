@@ -358,18 +358,16 @@ table.perf-table {
   table-layout: fixed;
 }
 table.perf-table .col-channel  { width: 18%; }
-table.perf-table .col-tps      { width: 8%; }
+table.perf-table .col-tps      { width: 124px; }
 table.perf-table .col-first    { width: 9%; }
 table.perf-table .col-latency  { width: 8%; }
 table.perf-table .col-success  { width: 8%; }
 table.perf-table .col-identity { width: 19%; }
-table.perf-table .col-trend    { width: 30%; }
+table.perf-table .col-trend    { width: auto; }
 table.perf-table.no-identity .col-channel { width: 22%; }
-table.perf-table.no-identity .col-tps     { width: 9%; }
 table.perf-table.no-identity .col-first   { width: 11%; }
 table.perf-table.no-identity .col-latency { width: 9%; }
 table.perf-table.no-identity .col-success { width: 9%; }
-table.perf-table.no-identity .col-trend   { width: 40%; }
 
 table.perf-table th,
 table.perf-table td {
@@ -413,6 +411,11 @@ table.perf-table tbody tr:hover {
   margin-left: 2px;
   font-size: 11px;
 }
+.tps-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: baseline; gap: 6px; text-align: center; }
+.tps-pair small { display: block; font: 500 10px/1.6 system-ui, sans-serif; color: var(--ink-muted); }
+.tps-primary { font-size: 13px; }
+.tps-secondary { color: var(--ink-muted); font-size: 11px; font-weight: 500; }
+.tps-note { margin: 0; padding: 10px 16px; border-top: 1px solid var(--border); color: var(--ink-muted); font-size: 12px; line-height: 1.65; }
 
 /* 渠道名胶囊（复刻圆点+家族柔和色） */
 .channel-pill {
@@ -1090,7 +1093,7 @@ details.day-group[open] > summary.day-header .day-chevron {
   table.perf-table thead { display: none; }
   table.perf-table tbody tr {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 8px;
     padding: 13px 14px;
     border-top: 1px solid var(--border);
@@ -1105,15 +1108,16 @@ details.day-group[open] > summary.day-header .day-chevron {
     min-width: 0;
   }
   table.perf-table tbody td.cell-channel {
-    grid-column: 1 / 3;
+    grid-column: 1 / 4;
     align-self: center;
   }
   table.perf-table tbody td.cell-rate {
-    grid-column: 3 / 4;
+    grid-column: 4 / 5;
     text-align: right;
     align-self: center;
     font-size: 14px;
   }
+  table.perf-table tbody td.cell-tps { grid-column: span 2; }
   table.perf-table tbody td.cell-metric {
     background: var(--surface-alt);
     border: 1px solid var(--border);
@@ -1220,7 +1224,7 @@ const tplOverview = `<!doctype html>
           <thead>
             <tr>
               <th>渠道</th>
-              <th>TPS</th>
+              <th>TPS · 24h</th>
               <th>平均首 TOKEN 延迟</th>
               <th>平均延迟</th>
               <th>成功率 · 24h</th>
@@ -1239,8 +1243,11 @@ const tplOverview = `<!doctype html>
                 </span>
               </td>
               {{- with .Performance }}
-              <td class="num cell-metric" data-label="TPS">
-                {{ fmtFloat1 .TPS }}{{- if gt .TPS 0.0 }}<span class="unit">t/s</span>{{- end }}
+              <td class="num cell-metric cell-tps" data-label="TPS · 24h">
+                <div class="tps-pair">
+                  <span class="tps-primary"><small>稳态</small>{{ if gt .SpeedSteadyTPSP50 0.0 }}{{ fmtFloat1 .SpeedSteadyTPSP50 }}{{ else }}—{{ end }}</span>
+                  <span class="tps-secondary"><small>端到端</small>{{ if gt .SpeedE2ETPSP50 0.0 }}{{ fmtFloat1 .SpeedE2ETPSP50 }}{{ else }}—{{ end }}</span>
+                </div>
               </td>
               <td class="num cell-metric" data-label="平均首字">{{ fmtMS .AvgFirstTokenMS }}</td>
               <td class="num cell-metric" data-label="平均延迟">{{ fmtMS .AvgLatencyMS }}</td>
@@ -1248,7 +1255,7 @@ const tplOverview = `<!doctype html>
                 {{ fmtPct .SuccessRate .SampleCount }}
               </td>
               {{- else }}
-              <td class="num cell-metric" data-label="TPS">—</td>
+              <td class="num cell-metric cell-tps" data-label="TPS · 24h">—</td>
               <td class="num cell-metric" data-label="平均首字">—</td>
               <td class="num cell-metric" data-label="平均延迟">—</td>
               <td class="num cell-rate" data-label="24h 成功率">—</td>
@@ -1316,6 +1323,7 @@ const tplOverview = `<!doctype html>
           </tbody>
         </table>
       </div>
+      <p class="tps-note">TPS 为近 24 小时标准测速的中位数（P50），单位为 token/秒。<strong>稳态 TPS</strong> 只看正文中段（20%–85%）的输出速度，不含首字等待；<strong>端到端 TPS</strong> 用可见正文的 token 数除以从发出请求到回答完成的总耗时，包含首字等待。</p>
       {{- end }}
     </main>
 

@@ -72,6 +72,7 @@ import {
   TrendStrip,
   trendWindowLabel,
   TPSMetric,
+  TPSNote,
 } from "@/components/intelligence/shared"
 import { MultiModelDialog } from "@/components/intelligence/multi-model-dialog"
 import { TargetFormDialog } from "@/components/intelligence/target-form-dialog"
@@ -770,8 +771,8 @@ export default function IntelligencePage() {
 
                     {/* 中部：性能、费用与可用率趋势 */}
                     <div className="flex min-w-0 flex-1 flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center xl:gap-x-5">
-                      <div className="grid grid-cols-4 gap-3 sm:w-[270px] sm:shrink-0">
-                        <TPSMetric stats={ov?.performance} compact />
+                      <div className="grid grid-cols-3 gap-2 sm:w-[320px] sm:shrink-0 sm:grid-cols-[2fr_1fr_1fr_1fr]">
+                        <div className="col-span-3 grid sm:col-span-1"><TPSMetric stats={ov?.performance} compact /></div>
                         <div>
                           <p className="text-[10px] text-muted-foreground">首字</p>
                           <p className="font-mono text-sm font-semibold tabular-nums">
@@ -1078,6 +1079,7 @@ export default function IntelligencePage() {
               </Card>
             )
           })}
+          <TPSNote />
         </div>
       )}
         </>

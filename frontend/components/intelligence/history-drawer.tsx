@@ -67,6 +67,7 @@ import {
   TrendStrip,
   trendWindowLabel,
   TPSMetric,
+  TPSNote,
   tpsReason,
 } from "@/components/intelligence/shared"
 import { referenceTPS } from "@/lib/speed"
@@ -325,13 +326,13 @@ export function HistoryDrawer({
             ) : null}
           </div>
           <SheetDescription>
-            轻量测活统计可用率与延迟。标准测速单独请求 280–300 词英文段落，按可见正文 20%–85% 区间计算稳态 TPS。
+            轻量测活统计可用率与延迟。标准测速单独请求 280–300 词英文段落。
           </SheetDescription>
 
           {perf ? (
             <div className="mt-2 space-y-2">
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                <TPSMetric stats={perf} />
+              <div className="grid grid-cols-3 gap-2 sm:grid-cols-[1.5fr_1fr_1fr_1fr]">
+                <div className="col-span-3 grid sm:col-span-1"><TPSMetric stats={perf} /></div>
                 <MetricTile
                   label="平均首字 TTFT"
                   value={
@@ -361,6 +362,7 @@ export function HistoryDrawer({
                   )}
                 />
               </div>
+              <TPSNote />
               <div className="rounded-lg border border-border/70 bg-muted/15 px-3 py-2">
                 <p className="mb-1 text-[10px] text-muted-foreground">
                   {trendWindowLabel(overview?.trend_window_minutes)}

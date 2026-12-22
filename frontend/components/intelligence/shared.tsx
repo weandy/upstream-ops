@@ -5,8 +5,8 @@ import type {
   AvailabilityBucket,
   IntelligenceStatus,
   ProbeFamily,
+  ProbePerformanceSummary,
   ProbeProtocol,
-  TPSStats,
 } from "@/lib/api-types"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
@@ -47,19 +47,14 @@ export function tpsReason(reason?: string) {
   return reason ? tpsReasons[reason] ?? "采样质量不足" : "—"
 }
 
-export function typicalTPS(stats: TPSStats) {
-  return stats.tps_p50 ?? stats.tps
-}
-
-export function TPSDetails({ stats }: { stats: TPSStats }) {
+export function TPSDetails({ stats }: { stats: ProbePerformanceSummary }) {
   const total = stats.tps_total_samples ?? 0
   const valid = stats.tps_valid_samples ?? 0
-  const source = stats.tps_source === "speed" ? "标准长输出测速"
-    : stats.tps_source === "liveness" ? "轻量测活回退" : "历史测活"
-  const rate = typicalTPS(stats)
+  const rate = stats.speed_steady_tps_p50
   return (
     <div className="space-y-1 text-xs tabular-nums">
-      <p>{stats.tps_source ? source : "正文生成速率"} · {rate > 0 ? `P50 ${rate.toFixed(1)} tok/s` : tpsReason(stats.tps_invalid_reason)}</p>
+      <p>稳态 TPS P50 · {rate > 0 ? `${rate.toFixed(1)} tok/s` : tpsReason(stats.tps_invalid_reason)}</p>
+      <p>端到端 TPS P50 · {stats.speed_e2e_tps_p50 > 0 ? `${stats.speed_e2e_tps_p50.toFixed(1)} tok/s` : "—"}</p>
       <p>时长加权均值 {stats.tps_weighted ? `${stats.tps_weighted.toFixed(1)} tok/s` : "—"}</p>
       <p>有效测速覆盖率 {total ? `${valid}/${total}（${Math.round(100 * valid / total)}%）` : "—"}</p>
       <p>该来源缓冲或疑似缓冲 {stats.suspect_buffered_count ?? 0} 次</p>
@@ -67,10 +62,21 @@ export function TPSDetails({ stats }: { stats: TPSStats }) {
   )
 }
 
-export function TPSMetric({ stats, compact = false }: { stats?: TPSStats; compact?: boolean }) {
-  const total = stats?.tps_total_samples ?? 0
+export function TPSNote() {
+  return (
+    <p className="text-xs leading-relaxed text-muted-foreground">
+      TPS 为近 24 小时标准测速的中位数（P50），单位为 token/秒。
+      <strong>稳态 TPS</strong> 只看正文中段（20%–85%）的输出速度，不含首字等待；
+      <strong>端到端 TPS</strong> 用可见正文的 token 数除以从发出请求到回答完成的总耗时，包含首字等待。
+    </p>
+  )
+}
+
+export function TPSMetric({ stats, compact = false }: { stats?: ProbePerformanceSummary; compact?: boolean }) {
+  const total = stats?.speed_total ?? 0
   const lowCoverage = (stats?.tps_valid_samples ?? 0) * 2 < total
-  const rate = stats ? typicalTPS(stats) : 0
+  const steady = stats?.speed_steady_tps_p50 ?? 0
+  const e2e = stats?.speed_e2e_tps_p50 ?? 0
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -78,15 +84,15 @@ export function TPSMetric({ stats, compact = false }: { stats?: TPSStats; compac
           type="button"
           className={cn("cursor-help text-left", !compact && "rounded-lg border border-border bg-muted/30 px-3 py-2")}
         >
-          <span className="block text-[10px] text-muted-foreground">{compact ? "TPS P50" : "24h TPS P50"}</span>
-          <span className="block font-mono text-sm font-semibold tabular-nums">
-            {rate > 0 ? rate.toFixed(1) : total || stats?.tps_invalid_reason ? "缺测" : "—"}
+          <span className="grid grid-cols-2 items-baseline gap-2 whitespace-nowrap text-[10px] text-muted-foreground">
+            <span>稳态 TPS<span className="block font-mono text-base font-semibold tabular-nums text-foreground">{steady > 0 ? steady.toFixed(1) : "—"}</span></span>
+            <span>端到端 TPS<span className="block font-mono text-sm tabular-nums">{e2e > 0 ? e2e.toFixed(1) : "—"}</span></span>
           </span>
           {lowCoverage && <span className="block text-[10px] text-amber-700 dark:text-amber-300">覆盖率低</span>}
         </button>
       </TooltipTrigger>
       <TooltipContent sideOffset={5}>
-        {stats && (total || rate || stats.tps_invalid_reason) ? <TPSDetails stats={stats} /> : "近 24 小时暂无测速样本"}
+        {stats && total ? <TPSDetails stats={stats} /> : "近 24 小时暂无标准测速样本"}
       </TooltipContent>
     </Tooltip>
   )

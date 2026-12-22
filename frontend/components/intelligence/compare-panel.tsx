@@ -24,7 +24,7 @@ import {
   FAMILY_META,
   formatSuccessRateClass,
   statusBadgeProps,
-  typicalTPS,
+  TPSNote,
 } from "@/components/intelligence/shared"
 import { cn } from "@/lib/utils"
 
@@ -55,7 +55,7 @@ const METRIC_META: Record<
     lowerBetter: true,
   },
   tps: {
-    label: "生成速率 TPS P50",
+    label: "稳态 TPS P50",
     format: (v) => `${v.toFixed(1)} tok/s`,
   },
   speed_genuine_rate: { label: "真流式率", format: (v) => `${v.toFixed(1)}%` },
@@ -155,7 +155,7 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
           continue
         }
         if (metric === "tps") {
-          row[key] = typicalTPS(p) || null
+          row[key] = p.speed_steady_tps_p50 || null
         } else if (metric === "speed_genuine_rate" || metric === "speed_buffered_rate") {
           row[key] = p.speed_success > 0 ? p[metric] : null
         } else if (metric === "speed_e2e_tps_p50") {
@@ -180,7 +180,7 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
   )
 
   const bestTPS = useMemo(() => {
-    const vals = items.map((i) => typicalTPS(i.performance)).filter((v) => v > 0)
+    const vals = items.map((i) => i.performance.speed_steady_tps_p50).filter((v) => v > 0)
     return vals.length > 1 ? Math.max(...vals) : 0
   }, [items])
 
@@ -393,10 +393,10 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
                 <thead className="border-b border-border bg-muted/40 text-muted-foreground">
                   <tr>
                     <th className="px-3 py-2 font-medium">渠道目标</th>
-                    <th className="px-3 py-2 font-medium">24h TPS P50</th>
+                    <th className="px-3 py-2 font-medium">24h 稳态 TPS P50</th>
+                    <th className="px-3 py-2 font-medium">24h 端到端 TPS P50</th>
                     <th className="px-3 py-2 font-medium">24h 测速真流式率</th>
                     <th className="px-3 py-2 font-medium">24h 测速假流式率</th>
-                    <th className="px-3 py-2 font-medium">24h 端到端 TPS P50</th>
                     <th className="px-3 py-2 font-medium">平均首字</th>
                     <th className="px-3 py-2 font-medium">平均延迟</th>
                     <th className="px-3 py-2 font-medium">24h 成功率</th>
@@ -411,7 +411,7 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
                     const fam =
                       FAMILY_META[item.target.family] ?? FAMILY_META.other
                     const isBestTPS =
-                      bestTPS > 0 && typicalTPS(item.performance) === bestTPS
+                      bestTPS > 0 && item.performance.speed_steady_tps_p50 === bestTPS
                     const isBestTTFT =
                       bestTTFT > 0 &&
                       item.performance.avg_first_token_ms === bestTTFT
@@ -437,23 +437,21 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
                         </td>
                         <td
                           className={cn(
-                            "px-3 py-2.5 font-mono",
+                            "px-3 py-2.5 font-mono font-semibold",
                             isBestTPS &&
-                              "font-semibold text-emerald-600 dark:text-emerald-400",
+                              "text-emerald-600 dark:text-emerald-400",
                           )}
                         >
-                          {typicalTPS(item.performance) > 0
-                            ? `${typicalTPS(item.performance).toFixed(1)}`
-                            : "—"}
+                          {item.performance.speed_steady_tps_p50 > 0 ? item.performance.speed_steady_tps_p50.toFixed(1) : "—"}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-muted-foreground">
+                          {item.performance.speed_e2e_tps_p50 > 0 ? item.performance.speed_e2e_tps_p50.toFixed(1) : "—"}
                         </td>
                         <td className="px-3 py-2.5 font-mono">
                           {item.performance.speed_success > 0 ? `${item.performance.speed_genuine_rate}%` : "—"}
                         </td>
                         <td className="px-3 py-2.5 font-mono">
                           {item.performance.speed_success > 0 ? `${item.performance.speed_buffered_rate}%` : "—"}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono">
-                          {item.performance.speed_e2e_tps_p50 > 0 ? item.performance.speed_e2e_tps_p50.toFixed(1) : "—"}
                         </td>
                         <td
                           className={cn(
@@ -517,6 +515,7 @@ export function ComparePanel({ targets }: { targets: ProbeTarget[] }) {
               </table>
             </div>
           ) : null}
+          {items.length > 0 && <TPSNote />}
         </CardContent>
       </Card>
     </div>
