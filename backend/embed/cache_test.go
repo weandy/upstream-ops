@@ -296,10 +296,11 @@ func TestQuietHoursTrendByTarget(t *testing.T) {
 	intel := svc.intel
 	now := time.Now().UTC()
 	svc.NowFunc = func() time.Time { return now }
-	on, mult := true, 3.0
+	on := true
 	if err := intel.UpdateBackoffConfig(config.IntelligenceConfig{QuietHours: config.QuietHoursConfig{
 		Enabled: &on, Timezone: "UTC", Start: now.Add(-time.Hour).Format("15:04"),
-		End: now.Add(time.Hour).Format("15:04"), LivenessMultiplier: 2,
+		End:   now.Add(time.Hour).Format("15:04"),
+		Rules: map[string]config.QuietHoursRule{"liveness": {Mode: "interval", IntervalSeconds: 360}},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -310,13 +311,13 @@ func TestQuietHoursTrendByTarget(t *testing.T) {
 	first := targets[0]
 	if _, err := intel.SaveTargetDetectors(first.ID, []intelligence.DetectorConfigInput{{
 		DetectorKey: intelligence.DetectorKeyLiveness, Enabled: true, ModelName: "test",
-		IntervalSeconds: 180, EmbedVisible: true, QuietHours: &storage.QuietHoursOverride{Multiplier: &mult},
+		IntervalSeconds: 180, EmbedVisible: true, QuietHours: &storage.QuietHoursOverride{Mode: "interval", IntervalSeconds: 540},
 	}}); err != nil {
 		t.Fatal(err)
 	}
 	single, err := intel.GetTargetOverview(first.ID)
 	if err != nil || single.TrendWindowMinutes != 540 {
-		t.Fatalf("单目标趋势未按自定义倍率分桶：%v，%v", single, err)
+		t.Fatalf("单目标趋势未按自定义周期分桶：%v，%v", single, err)
 	}
 	all, err := intel.ListTargetOverviews()
 	if err != nil || len(all) != len(targets) {

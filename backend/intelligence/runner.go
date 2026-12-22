@@ -158,17 +158,17 @@ func (s *Service) saveTargetDetectors(tx *gorm.DB, targetID uint, items []Detect
 		prev, hasPrev := existingMap[key]
 		quiet, speedQuiet := prev.QuietHours, prev.SpeedQuietHours
 		if in.QuietHours != nil {
-			quiet = *in.QuietHours
-			if err := validateQuietOverride(quiet); err != nil {
+			quiet, err = normalizeQuietOverride(*in.QuietHours)
+			if err != nil {
 				return fmt.Errorf("探测器 %q：%w", key, err)
 			}
 		}
 		if in.SpeedQuietHours != nil {
-			speedQuiet = *in.SpeedQuietHours
-			if key != DetectorKeyLiveness && speedQuiet != (storage.QuietHoursOverride{}) {
+			if key != DetectorKeyLiveness {
 				return errors.New("只有测活插件支持独立测速策略")
 			}
-			if err := validateQuietOverride(speedQuiet); err != nil {
+			speedQuiet, err = normalizeQuietOverride(*in.SpeedQuietHours)
+			if err != nil {
 				return fmt.Errorf("测速：%w", err)
 			}
 		}
@@ -276,7 +276,17 @@ func (s *Service) saveTargetDetectors(tx *gorm.DB, targetID uint, items []Detect
 				nextRunAt = &t
 			}
 		}
-		if !in.Enabled {
+		probeChanged := !hasPrev ||
+			prev.ModelName != modelName ||
+			prev.ReasoningEffort != effort ||
+			prev.IntervalSeconds != interval ||
+			prev.TimeoutSeconds != timeout ||
+			strings.TrimSpace(prev.ParamsJSON) != params
+		backingOff := prev.Enabled && in.Enabled && !probeChanged && prev.BackoffUntil != nil && prev.BackoffUntil.After(now)
+		if backingOff {
+			nextRunAt = prev.NextRunAt
+			needHeavySlot = false
+		} else if !in.Enabled {
 			nextRunAt = nil
 			needHeavySlot = false
 		} else if prev.Enabled && !needHeavySlot && in.QuietHours != nil {
@@ -290,23 +300,25 @@ func (s *Service) saveTargetDetectors(tx *gorm.DB, targetID uint, items []Detect
 		}
 
 		cfg := &storage.ProbeDetectorConfig{
-			TargetID:          targetID,
-			DetectorKey:       key,
-			Enabled:           in.Enabled,
-			ModelName:         modelName,
-			ReasoningEffort:   effort,
-			IntervalSeconds:   interval,
-			TimeoutSeconds:    timeout,
-			AlertEnabled:      in.AlertEnabled,
-			AlertThreshold:    threshold,
-			ParamsJSON:        params,
-			QuietHours:        quiet,
-			SpeedQuietHours:   speedQuiet,
-			EmbedVisible:      in.EmbedVisible,
-			ConsecutiveErrors: 0,
-			LastErrorClass:    "",
-			BackoffUntil:      nil,
-			NextRunAt:         nextRunAt,
+			TargetID:        targetID,
+			DetectorKey:     key,
+			Enabled:         in.Enabled,
+			ModelName:       modelName,
+			ReasoningEffort: effort,
+			IntervalSeconds: interval,
+			TimeoutSeconds:  timeout,
+			AlertEnabled:    in.AlertEnabled,
+			AlertThreshold:  threshold,
+			ParamsJSON:      params,
+			QuietHours:      quiet,
+			SpeedQuietHours: speedQuiet,
+			EmbedVisible:    in.EmbedVisible,
+			NextRunAt:       nextRunAt,
+		}
+		if backingOff {
+			cfg.ConsecutiveErrors = prev.ConsecutiveErrors
+			cfg.LastErrorClass = prev.LastErrorClass
+			cfg.BackoffUntil = prev.BackoffUntil
 		}
 		if in.Enabled && isHeavy {
 			if needHeavySlot {
@@ -343,7 +355,7 @@ func (s *Service) saveTargetDetectors(tx *gorm.DB, targetID uint, items []Detect
 				return err
 			}
 		}
-		if cfg.DetectorKey == DetectorKeyLiveness {
+		if cfg.DetectorKey == DetectorKeyLiveness && cfg.BackoffUntil == nil {
 			prev := existingMap[cfg.DetectorKey]
 			previous, _ := parseLivenessParams(prev.ParamsJSON)
 			current, _ := parseLivenessParams(cfg.ParamsJSON)
@@ -939,7 +951,7 @@ func (s *Service) dispatchDueJobs(tickCtx, jobCtx context.Context, slots runnerS
 		if interval < MinDetectorIntervalSec*time.Second {
 			interval = MinDetectorIntervalSec * time.Second
 		}
-		// 低谷窗口内若该检测器配置为暂停（倍率 0），直接将排期推迟至低谷结束，不触发上游请求。
+		// 低谷窗口内若该检测器配置为暂停，直接将排期推迟至低谷结束，不触发上游请求。
 		schedPolicy := s.currentBackoffPolicy().Schedule.forDetector(cfg.DetectorKey, cfg.QuietHours)
 		if pauseUntil, paused := schedPolicy.QuietPauseUntil(cfg.DetectorKey, now, interval, nil); paused {
 			if err := s.Configs.DeferDueSchedule(cfg, now, pauseUntil); err != nil && s.Log != nil {

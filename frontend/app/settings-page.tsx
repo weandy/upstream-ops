@@ -83,9 +83,7 @@ const defaultIntelligenceConfig: SystemIntelligenceConfig = {
     timezone: "Asia/Shanghai",
     start: "01:00",
     end: "09:00",
-    livenessMultiplier: 1,
-    speedMultiplier: 2,
-    heavyMultiplier: 2,
+    rules: {},
   },
   jitterPct: 0,
   lmfpdDataDir: "./data/lmfpd",
@@ -305,9 +303,14 @@ export default function SettingsPage() {
     }
     setSaving(true);
     try {
+      // 低谷关闭时仅提交开关，隐藏的草稿由服务端已保存的规则替代。
+      const intelligence = form?.intelligence;
+      const payload = intelligence?.quietHours?.enabled === false
+        ? { ...form, intelligence: { ...intelligence, quietHours: { enabled: false } } }
+        : form;
       await apiFetch("/settings/config", {
         method: "PUT",
-        body: JSON.stringify(form),
+        body: JSON.stringify(payload),
       });
       toast.success("已写入配置文件");
       setConfigSavedPendingApply(true);

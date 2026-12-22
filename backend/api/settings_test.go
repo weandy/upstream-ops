@@ -380,10 +380,10 @@ func TestSettingsQuietHoursRoundTripAndApply(t *testing.T) {
 	}
 	body := `{"app":{"title":"测试"},"auth":{"enabled":false},"notifications":{},"scheduler":{},
 		"intelligence":{"jitterPct":30,"quietHours":{"enabled":true,"timezone":"UTC","start":"23:00","end":"07:00",
-		"livenessMultiplier":1,"speedMultiplier":2.5,"heavyMultiplier":3,"detectorMultipliers":{"speed":0,"custom_prompt":4}}}}`
+		"rules":{"speed":{"mode":"pause"},"custom_prompt":{"mode":"interval","intervalSeconds":7200}}}}}`
 	for _, test := range [][2]string{{"23:00", "3:00"}, {"23:00", "24:00"}, {"23:00", "07:00"},
 		{"UTC", "Bad/Zone"}, {"Pct\":30", "Pct\":31"}, {"Pct\":30", "Pct\":-1"}, {"Pct\":30", "Pct\":1.5"},
-		{"Multiplier\":1", "Multiplier\":0"}, {"speed\":0", "speed\":0.5"}, {"speed\":0", "speed\":-1"}} {
+		{"pause", "inherit"}, {"speed", "unknown"}, {"7200", "59"}, {"7200", "9223372037"}, {"7200", "60.1"}} {
 		request("PUT", "settings/config", strings.Replace(body, test[0], test[1], 1), 400)
 	}
 	request("PUT", "settings/config", body, 200)
@@ -394,8 +394,8 @@ func TestSettingsQuietHoursRoundTripAndApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := view.Data.Config.Intelligence
-	speed, ok := c.QuietHours.DetectorMultipliers["speed"]
-	if !ok || speed != 0 || c.EffectiveJitterPct() != 30 || c.QuietHours.SpeedMultiplier != 2.5 || svc.CurrentQuietHours().IsEnabled() {
+	speed, ok := c.QuietHours.Rules["speed"]
+	if !ok || speed.Mode != config.QuietPause || c.EffectiveJitterPct() != 30 || c.QuietHours.Rules["custom_prompt"].IntervalSeconds != 7200 || svc.CurrentQuietHours().IsEnabled() {
 		t.Fatalf("配置读写或保存与应用的边界错误：%+v", c)
 	}
 	request("POST", "settings/apply", "", 200)
@@ -404,18 +404,28 @@ func TestSettingsQuietHoursRoundTripAndApply(t *testing.T) {
 	if err := json.Unmarshal(request("GET", "intelligence/quiet-hours", "", 200), &live); err != nil {
 		t.Fatal(err)
 	}
-	if !live.Data.IsEnabled() || live.Data.Start != "23:00" || live.Data.End != "07:00" || live.Data.DetectorMultipliers["custom_prompt"] != 4 {
+	if !live.Data.IsEnabled() || live.Data.Start != "23:00" || live.Data.End != "07:00" || live.Data.Rules["custom_prompt"].IntervalSeconds != 7200 {
 		t.Fatalf("热应用未更新插件预览：%+v", live.Data)
 	}
 	request("PUT", "settings/config", `{"app":{"title":"测试"},"auth":{"enabled":false},"notifications":{},"scheduler":{},
-		"intelligence":{"quietHours":{"detectorMultipliers":{}},"jitterPct":0}}`, 200)
+		"intelligence":{"quietHours":{"enabled":false},"jitterPct":12}}`, 200)
+	disabled, err := config.LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disabled.Intelligence.QuietHours.IsEnabled() || disabled.Intelligence.QuietHours.Rules["speed"].Mode != "pause" ||
+		disabled.Intelligence.EffectiveJitterPct() != 12 {
+		t.Fatalf("关闭低谷时丢失规则或抖动设置：%+v", disabled.Intelligence)
+	}
+	request("PUT", "settings/config", `{"app":{"title":"测试"},"auth":{"enabled":false},"notifications":{},"scheduler":{},
+		"intelligence":{"quietHours":{"enabled":true,"rules":{}},"jitterPct":0}}`, 200)
 	updated, err := config.LoadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	quiet := updated.Intelligence.QuietHours
-	if len(quiet.DetectorMultipliers) != 0 || !quiet.IsEnabled() || quiet.Start != "23:00" ||
-		quiet.SpeedMultiplier != 2.5 || updated.Intelligence.EffectiveJitterPct() != 0 {
+	if len(quiet.Rules) != 0 || !quiet.IsEnabled() || quiet.Start != "23:00" ||
+		quiet.End != "07:00" || updated.Intelligence.EffectiveJitterPct() != 0 {
 		t.Fatalf("清除覆盖时丢失原配置：%+v", updated.Intelligence)
 	}
 }
@@ -431,16 +441,13 @@ func TestSettingsConfigPreservesQuietHoursAndJitterWhenOmitted(t *testing.T) {
 			TickIntervalSeconds: 5,
 			Concurrency:         3,
 			QuietHours: config.QuietHoursConfig{
-				Enabled:            &enabled,
-				Timezone:           "Asia/Shanghai",
-				Start:              "01:00",
-				End:                "09:00",
-				LivenessMultiplier: 3,
-				SpeedMultiplier:    4,
-				HeavyMultiplier:    2,
-				DetectorMultipliers: map[string]float64{
-					"candy":   4,
-					"pelican": 2,
+				Enabled:  &enabled,
+				Timezone: "Asia/Shanghai",
+				Start:    "01:00",
+				End:      "09:00",
+				Rules: map[string]config.QuietHoursRule{
+					"liveness": {Mode: "interval", IntervalSeconds: 180},
+					"candy":    {Mode: "pause"},
 				},
 			},
 			JitterPct: &jitter,
@@ -483,9 +490,9 @@ func TestSettingsConfigPreservesQuietHoursAndJitterWhenOmitted(t *testing.T) {
 	if !got.Intelligence.QuietHours.IsEnabled() ||
 		got.Intelligence.QuietHours.Start != "01:00" ||
 		got.Intelligence.QuietHours.End != "09:00" ||
-		got.Intelligence.QuietHours.LivenessMultiplier != 3 ||
-		got.Intelligence.QuietHours.DetectorMultipliers["candy"] != 4 ||
+		got.Intelligence.QuietHours.Rules["liveness"].IntervalSeconds != 180 ||
+		got.Intelligence.QuietHours.Rules["candy"].Mode != "pause" ||
 		got.Intelligence.EffectiveJitterPct() != 12 {
-		t.Fatalf("expected quietHours and jitterPct preserved, got %+v", got.Intelligence)
+		t.Fatalf("省略字段后配置发生变化：%+v", got.Intelligence)
 	}
 }

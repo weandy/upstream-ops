@@ -93,12 +93,21 @@ func TestIntelligenceRunHistoryFilters(t *testing.T) {
 
 func TestDetectorQuietHoursMigration(t *testing.T) {
 	db := openTestDB(t)
-	for _, col := range []string{"quiet_multiplier", "quiet_start", "quiet_end", "speed_quiet_multiplier", "speed_quiet_start", "speed_quiet_end"} {
+	for _, col := range []string{"quiet_mode", "quiet_interval_seconds", "speed_quiet_mode", "speed_quiet_interval_seconds"} {
 		if err := db.Exec("ALTER TABLE probe_detector_configs DROP COLUMN " + col).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := db.Exec("INSERT INTO probe_detector_configs (target_id, detector_key, interval_seconds, enabled) VALUES (?, ?, ?, ?)", 1, "liveness", 120, true).Error; err != nil {
+	for _, prefix := range []string{"quiet_", "speed_quiet_"} {
+		for _, column := range []string{"multiplier REAL", "start TEXT NOT NULL DEFAULT ''", "end TEXT NOT NULL DEFAULT ''"} {
+			if err := db.Exec("ALTER TABLE probe_detector_configs ADD COLUMN " + prefix + column).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := db.Exec(`INSERT INTO probe_detector_configs
+		(target_id, detector_key, interval_seconds, enabled, quiet_multiplier, quiet_start, quiet_end, speed_quiet_multiplier)
+		VALUES (1, 'liveness', 120, true, 0, '23:00', '07:00', 2)`).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := AutoMigrate(db); err != nil {
@@ -113,9 +122,8 @@ func TestDetectorQuietHoursMigration(t *testing.T) {
 	if ok, err := repo.AdvanceDueSchedule(*row, now, now.Add(time.Minute)); err != nil || !ok {
 		t.Fatalf("无法领取缺少更新时间的旧配置：%v", err)
 	}
-	zero, mult := 0.0, 1.5
-	row.QuietHours = QuietHoursOverride{Multiplier: &zero}
-	row.SpeedQuietHours = QuietHoursOverride{Multiplier: &mult, Start: "23:00", End: "06:00"}
+	row.QuietHours = QuietHoursOverride{Mode: "pause"}
+	row.SpeedQuietHours = QuietHoursOverride{Mode: "interval", IntervalSeconds: 7200}
 	if err := repo.Upsert(row); err != nil {
 		t.Fatal(err)
 	}
@@ -123,8 +131,7 @@ func TestDetectorQuietHoursMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	row, err = repo.Find(1, "liveness")
-	if err != nil || row.QuietHours.Multiplier == nil || *row.QuietHours.Multiplier != 0 ||
-		row.SpeedQuietHours.Multiplier == nil || *row.SpeedQuietHours.Multiplier != mult || row.SpeedQuietHours.End != "06:00" {
+	if err != nil || row.QuietHours.Mode != "pause" || row.SpeedQuietHours.Mode != "interval" || row.SpeedQuietHours.IntervalSeconds != 7200 {
 		t.Fatalf("重复迁移丢失了独立配置：%+v，%v", row, err)
 	}
 }

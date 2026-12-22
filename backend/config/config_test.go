@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -390,5 +391,67 @@ func TestRequireSecureAuthEnvAndValidation(t *testing.T) {
 		if err := ValidateSecureAuth(tc.auth, tc.secret); !errors.Is(err, ErrInsecureAuth) {
 			t.Fatalf("%s: got err=%v, want ErrInsecureAuth", tc.name, err)
 		}
+	}
+}
+
+func TestQuietHoursLegacyConfigAndRules(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	legacy := `intelligence:
+  quietHours:
+    enabled: true
+    livenessMultiplier: 3
+    speedMultiplier: 4
+    heavyMultiplier: 2
+    detectorMultipliers:
+      pelican: 0
+`
+	for _, extra := range []string{"", `    rules:
+      speed:
+        mode: interval
+        intervalSeconds: 7200
+`} {
+		if err := os.WriteFile(path, []byte(legacy+extra), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := cfg.Intelligence.QuietHours
+		if !q.IsEnabled() || q.Timezone != "Asia/Shanghai" || q.Start != "01:00" || q.End != "09:00" {
+			t.Fatalf("旧配置的默认窗口错误：%+v", q)
+		}
+		if extra == "" && len(q.Rules) != 0 {
+			t.Fatalf("旧字段意外生成了新规则：%+v", q.Rules)
+		}
+		if extra != "" && q.Rules["speed"] != (QuietHoursRule{Mode: QuietInterval, IntervalSeconds: 7200}) {
+			t.Fatalf("新规则读取错误：%+v", q.Rules)
+		}
+	}
+}
+
+func TestQuietHoursValidation(t *testing.T) {
+	cfg := IntelligenceConfig{}.WithDefaults()
+	cfg.QuietHours.Enabled = boolPtr(true)
+	for _, rule := range []QuietHoursRule{{Mode: QuietSame}, {Mode: QuietPause}, {Mode: QuietInterval, IntervalSeconds: 60}} {
+		cfg.QuietHours.Rules["speed"] = rule
+		if err := cfg.ValidateSchedule(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rule := range []QuietHoursRule{{Mode: "inherit"}, {}, {Mode: QuietInterval, IntervalSeconds: 59}, {Mode: QuietInterval, IntervalSeconds: 9223372037}} {
+		cfg.QuietHours.Rules["speed"] = rule
+		if cfg.ValidateSchedule() == nil {
+			t.Fatalf("接受了无效全局规则：%+v", rule)
+		}
+	}
+	cfg.QuietHours.Enabled = boolPtr(false)
+	cfg.QuietHours.Start = "无效"
+	if err := cfg.ValidateSchedule(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.JitterPct = intPtr(31)
+	if cfg.ValidateSchedule() == nil {
+		t.Fatal("低谷关闭时仍需校验抖动")
 	}
 }

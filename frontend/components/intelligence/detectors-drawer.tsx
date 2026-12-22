@@ -513,7 +513,7 @@ export function DetectorsDrawer({
       const row = rows[meta.key]
       if (!row) continue
       const quietError = validateOverride(row.quiet_hours)
-      const speedError = validateOverride(row.speed_quiet_hours)
+      const speedError = meta.key === "liveness" && validateOverride(row.speed_quiet_hours)
       if (quietError || speedError) {
         toast.error(`「${meta.name}」${quietError ?? "测速" + speedError}`)
         return
@@ -649,7 +649,9 @@ export function DetectorsDrawer({
             插拔式检测配置 · {target?.name ?? ""}
           </SheetTitle>
           <SheetDescription>
-            后台内置全部检测类型，可按需勾选开启并分别指定模型、周期与告警阈值。
+            {quietHours?.enabled
+              ? `全站低谷 ${quietHours.start} 至 ${quietHours.end < quietHours.start ? "次日 " : ""}${quietHours.end}（${quietHours.timezone}）`
+              : "可按需开启检测器并分别指定模型、周期与告警阈值。"}
           </SheetDescription>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <Button
@@ -915,7 +917,7 @@ export function DetectorsDrawer({
 
                       <div className="min-w-0 space-y-1.5">
                         <Label className="text-xs">
-                          {isPromptCache ? "检测间隔" : "执行周期"}（秒 · 当前{" "}
+                          平时周期（秒 · 当前{" "}
                           {formatIntervalHuman(Number(row.interval_seconds))}）
                         </Label>
                         <Input
@@ -995,7 +997,7 @@ export function DetectorsDrawer({
                   </div>
 
                   {quietHours && (
-                    <div className="mt-3 space-y-2">
+                    <div className="mt-3 divide-y rounded-lg border border-border/70 bg-muted/25 px-2.5">
                       <DetectorQuietHours
                         detector={meta.key}
                         global={quietHours}

@@ -458,16 +458,39 @@ type LogConfig struct {
 	Format string `mapstructure:"format" yaml:"format" json:"format"`
 }
 
-// QuietHoursConfig 监测调度低谷降频时段配置（夜间降低探测频率与上游风控暴露）。
+// QuietHoursRule 指定一种检测器在全站低谷时段内的行为。
+type QuietHoursRule struct {
+	Mode            string `mapstructure:"mode" yaml:"mode" json:"mode"`
+	IntervalSeconds int    `mapstructure:"intervalSeconds" yaml:"intervalSeconds,omitempty" json:"intervalSeconds,omitempty"`
+}
+
+const (
+	QuietSame     = "same"
+	QuietPause    = "pause"
+	QuietInterval = "interval"
+)
+
+func (r QuietHoursRule) Validate() error {
+	switch r.Mode {
+	case QuietSame, QuietPause:
+		return nil
+	case QuietInterval:
+		if r.IntervalSeconds < 60 || int64(r.IntervalSeconds) > math.MaxInt64/int64(time.Second) {
+			return errors.New("低谷固定周期须为至少 60 秒且在有效时长范围内")
+		}
+		return nil
+	default:
+		return errors.New("低谷行为须为保持不变、暂停或固定周期")
+	}
+}
+
+// QuietHoursConfig 所有检测器共用同一低谷时段，未配置的检测器保持平时周期。
 type QuietHoursConfig struct {
-	Enabled             *bool              `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
-	Timezone            string             `mapstructure:"timezone" yaml:"timezone" json:"timezone"`
-	Start               string             `mapstructure:"start" yaml:"start" json:"start"`
-	End                 string             `mapstructure:"end" yaml:"end" json:"end"`
-	LivenessMultiplier  float64            `mapstructure:"livenessMultiplier" yaml:"livenessMultiplier" json:"livenessMultiplier"`
-	SpeedMultiplier     float64            `mapstructure:"speedMultiplier" yaml:"speedMultiplier" json:"speedMultiplier"`
-	HeavyMultiplier     float64            `mapstructure:"heavyMultiplier" yaml:"heavyMultiplier" json:"heavyMultiplier"`
-	DetectorMultipliers map[string]float64 `mapstructure:"detectorMultipliers" yaml:"detectorMultipliers,omitempty" json:"detectorMultipliers,omitempty"`
+	Enabled  *bool                     `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
+	Timezone string                    `mapstructure:"timezone" yaml:"timezone" json:"timezone"`
+	Start    string                    `mapstructure:"start" yaml:"start" json:"start"`
+	End      string                    `mapstructure:"end" yaml:"end" json:"end"`
+	Rules    map[string]QuietHoursRule `mapstructure:"rules" yaml:"rules" json:"rules"`
 }
 
 // IsEnabled 返回是否启用低谷降频（默认关闭，确保升级零行为变化）。
@@ -488,17 +511,13 @@ func ValidateQuietWindow(start, end string) error {
 	return nil
 }
 
-func ValidQuietMultiplier(v float64) bool {
-	return v == 0 || (v >= 1 && !math.IsInf(v, 0))
-}
-
-// ValidateSchedule 在补默认值之前校验显式输入，避免将错误倍率静默改为暂停。
+// ValidateSchedule 关闭低谷调度时只校验独立生效的抖动。
 func (c IntelligenceConfig) ValidateSchedule() error {
 	if c.JitterPct != nil && (*c.JitterPct < 0 || *c.JitterPct > MaxIntelligenceJitterPct) {
 		return errors.New("随机抖动须为 0 至 30 的整数")
 	}
 	q := c.QuietHours
-	if q.IsUnset() || !q.IsEnabled() {
+	if !q.IsEnabled() {
 		return nil
 	}
 	if _, err := time.LoadLocation(q.Timezone); q.Timezone == "" || q.Timezone == "Local" || err != nil {
@@ -507,29 +526,17 @@ func (c IntelligenceConfig) ValidateSchedule() error {
 	if err := ValidateQuietWindow(q.Start, q.End); err != nil {
 		return err
 	}
-	for _, v := range []float64{q.LivenessMultiplier, q.SpeedMultiplier, q.HeavyMultiplier} {
-		if v == 0 || !ValidQuietMultiplier(v) {
-			return errors.New("测活、测速和重型默认倍率须大于或等于 1")
+	for key, rule := range q.Rules {
+		switch key {
+		case "liveness", "speed", "candy", "pelican", "prompt_cache", "lmfpd", "custom_prompt":
+		default:
+			return fmt.Errorf("未知低谷检测器 %q", key)
 		}
-	}
-	for key, v := range q.DetectorMultipliers {
-		if key == "" || key != strings.ToLower(strings.TrimSpace(key)) || !ValidQuietMultiplier(v) {
-			return errors.New("检测器名称须为非空小写标识，覆盖倍率须为 0 或大于等于 1")
+		if err := rule.Validate(); err != nil {
+			return fmt.Errorf("检测器 %q：%w", key, err)
 		}
 	}
 	return nil
-}
-
-// IsUnset 判断输入是否完全未提供 quietHours 字段（供设置保存时保留既有配置）。
-func (q QuietHoursConfig) IsUnset() bool {
-	return q.Enabled == nil &&
-		strings.TrimSpace(q.Timezone) == "" &&
-		strings.TrimSpace(q.Start) == "" &&
-		strings.TrimSpace(q.End) == "" &&
-		q.LivenessMultiplier == 0 &&
-		q.SpeedMultiplier == 0 &&
-		q.HeavyMultiplier == 0 &&
-		len(q.DetectorMultipliers) == 0
 }
 
 // WithDefaults 补全并规范化低谷时段默认值。
@@ -546,37 +553,14 @@ func (q QuietHoursConfig) WithDefaults() QuietHoursConfig {
 	if strings.TrimSpace(q.End) == "" {
 		q.End = DefaultQuietHoursEnd
 	}
-	if q.LivenessMultiplier < 1 {
-		q.LivenessMultiplier = DefaultQuietHoursLivenessMultiplier
-	}
-	if q.SpeedMultiplier <= 0 {
-		q.SpeedMultiplier = DefaultQuietHoursSpeedMultiplier
-	} else if q.SpeedMultiplier < 1 {
-		q.SpeedMultiplier = 1
-	}
-	if q.HeavyMultiplier <= 0 {
-		q.HeavyMultiplier = DefaultQuietHoursHeavyMultiplier
-	} else if q.HeavyMultiplier < 1 {
-		q.HeavyMultiplier = 1
-	}
-	if len(q.DetectorMultipliers) > 0 {
-		cleaned := make(map[string]float64, len(q.DetectorMultipliers))
-		for k, v := range q.DetectorMultipliers {
-			key := strings.ToLower(strings.TrimSpace(k))
-			if key == "" {
-				continue
-			}
-			switch {
-			case v <= 0:
-				cleaned[key] = 0
-			case v < 1:
-				cleaned[key] = 1
-			default:
-				cleaned[key] = v
-			}
+	rules := make(map[string]QuietHoursRule, len(q.Rules))
+	for key, rule := range q.Rules {
+		if rule.Mode != QuietInterval {
+			rule.IntervalSeconds = 0
 		}
-		q.DetectorMultipliers = cleaned
+		rules[key] = rule
 	}
+	q.Rules = rules
 	return q
 }
 
@@ -598,13 +582,10 @@ const (
 	DefaultBackoffRateLimitMaxSeconds = 7200  // 2 小时
 	DefaultBackoffAuthMaxSeconds      = 21600 // 6 小时
 
-	DefaultQuietHoursTimezone           = "Asia/Shanghai"
-	DefaultQuietHoursStart              = "01:00"
-	DefaultQuietHoursEnd                = "09:00"
-	DefaultQuietHoursLivenessMultiplier = 1.0
-	DefaultQuietHoursSpeedMultiplier    = 2.0
-	DefaultQuietHoursHeavyMultiplier    = 2.0
-	MaxIntelligenceJitterPct            = 30
+	DefaultQuietHoursTimezone = "Asia/Shanghai"
+	DefaultQuietHoursStart    = "01:00"
+	DefaultQuietHoursEnd      = "09:00"
+	MaxIntelligenceJitterPct  = 30
 
 	DefaultEmbedCacheTTLSeconds = 5
 	DefaultEmbedRateLimitRPS    = 5.0
@@ -1088,9 +1069,6 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("intelligence.quietHours.timezone", DefaultQuietHoursTimezone)
 	v.SetDefault("intelligence.quietHours.start", DefaultQuietHoursStart)
 	v.SetDefault("intelligence.quietHours.end", DefaultQuietHoursEnd)
-	v.SetDefault("intelligence.quietHours.livenessMultiplier", DefaultQuietHoursLivenessMultiplier)
-	v.SetDefault("intelligence.quietHours.speedMultiplier", DefaultQuietHoursSpeedMultiplier)
-	v.SetDefault("intelligence.quietHours.heavyMultiplier", DefaultQuietHoursHeavyMultiplier)
 	v.SetDefault("intelligence.jitterPct", 0)
 
 	v.SetDefault("embed.cacheTTLSeconds", DefaultEmbedCacheTTLSeconds)

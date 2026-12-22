@@ -112,7 +112,7 @@ func TestPostgresDialectorGeneratesValidPGSQL(t *testing.T) {
 		DoUpdates: clause.AssignmentColumns([]string{"enabled", "model_name"}),
 	}).Create(cfg).Statement
 	upsertSQL := stmt.SQL.String()
-	for _, col := range []string{"quiet_multiplier", "quiet_start", "quiet_end", "speed_quiet_multiplier", "speed_quiet_start", "speed_quiet_end"} {
+	for _, col := range []string{"quiet_mode", "quiet_interval_seconds", "speed_quiet_mode", "speed_quiet_interval_seconds"} {
 		if !strings.Contains(upsertSQL, `"`+col+`"`) {
 			t.Fatalf("低谷调度字段 %s 未写入 PostgreSQL", col)
 		}

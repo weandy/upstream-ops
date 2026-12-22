@@ -366,16 +366,17 @@ export interface QuietHoursConfig {
   timezone: string
   start: string
   end: string
-  livenessMultiplier: number
-  speedMultiplier: number
-  heavyMultiplier: number
-  detectorMultipliers?: Record<string, number>
+  rules: Record<string, QuietHoursRule>
+}
+
+export interface QuietHoursRule {
+  mode: "same" | "pause" | "interval"
+  intervalSeconds?: number
 }
 
 export interface QuietHoursOverride {
-  multiplier?: number
-  start?: string
-  end?: string
+  mode?: "inherit" | QuietHoursRule["mode"]
+  interval_seconds?: number
 }
 
 export interface SystemIntelligenceConfig {

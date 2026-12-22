@@ -202,7 +202,8 @@ func (s *Service) refreshQuietSchedules(old, current SchedulePolicy, now time.Ti
 				}
 			}
 			if len(changes) > 0 {
-				q := tx.Model(&storage.ProbeDetectorConfig{}).Where("id = ?", row.ID)
+				q := tx.Model(&storage.ProbeDetectorConfig{}).Where("id = ?", row.ID).
+					Where("backoff_until IS NULL OR backoff_until <= ?", now)
 				if row.UpdatedAt.IsZero() {
 					q = q.Where("updated_at IS NULL OR updated_at = ?", row.UpdatedAt)
 				} else {
@@ -225,7 +226,7 @@ func (s *Service) CurrentQuietHours() config.QuietHoursConfig {
 	return q
 }
 
-// EffectiveTrendIntervalSeconds 返回该目标结合低谷测活倍率后的趋势条单格间隔（秒）。
+// EffectiveTrendIntervalSeconds 返回该目标应用低谷规则后的趋势条单格间隔（秒）。
 func (s *Service) EffectiveTrendIntervalSeconds(cfg storage.ProbeDetectorConfig, now time.Time) int {
 	if s == nil {
 		return cfg.IntervalSeconds

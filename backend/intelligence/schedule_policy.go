@@ -1,7 +1,6 @@
 package intelligence
 
 import (
-	"errors"
 	"math"
 	"math/rand"
 	"strconv"
@@ -20,6 +19,8 @@ type SchedulePolicy struct {
 	StartMinutes int
 	EndMinutes   int
 	JitterPct    int
+	overrideKey  string
+	override     config.QuietHoursRule
 }
 
 // SchedulePolicyFromConfig 从全局 IntelligenceConfig 解析低谷时段与随机抖动策略。
@@ -53,73 +54,83 @@ func SchedulePolicyFromConfig(cfg config.IntelligenceConfig) SchedulePolicy {
 	return p
 }
 
-func validateQuietOverride(q storage.QuietHoursOverride) error {
-	if q.Multiplier == nil {
-		if q.Start != "" || q.End != "" {
-			return errors.New("自定义低谷窗口须同时指定倍率")
-		}
-		return nil
+func normalizeQuietOverride(q storage.QuietHoursOverride) (storage.QuietHoursOverride, error) {
+	if q.Mode == "" || q.Mode == "inherit" {
+		return storage.QuietHoursOverride{}, nil
 	}
-	if !config.ValidQuietMultiplier(*q.Multiplier) {
-		return errors.New("低谷倍率须为 0 或大于等于 1")
+	if q.Mode != config.QuietInterval {
+		q.IntervalSeconds = 0
 	}
-	if q.Start != "" || q.End != "" {
-		return config.ValidateQuietWindow(q.Start, q.End)
-	}
-	return nil
+	rule := config.QuietHoursRule{Mode: q.Mode, IntervalSeconds: q.IntervalSeconds}
+	return q, rule.Validate()
 }
 
-// forDetector 只为本次排期或趋势计算覆盖倍率和窗口，保留全局总开关、时区与抖动。
+// forDetector 在策略副本上记录本目标的特例，所有目标共用只读规则和时间窗。
 func (p SchedulePolicy) forDetector(key string, q storage.QuietHoursOverride) SchedulePolicy {
-	if !p.QuietEnabled || q.Multiplier == nil {
-		return p
-	}
-	// 全局映射供多个目标并发读取，不能原地修改。
-	p.DetectorMultipliers = map[string]float64{key: *q.Multiplier}
-	if q.Start != "" && q.End != "" {
-		if startMin, okStart := parseClockMinutes(q.Start); okStart {
-			if endMin, okEnd := parseClockMinutes(q.End); okEnd && startMin != endMin {
-				p.StartMinutes = startMin
-				p.EndMinutes = endMin
-			}
-		}
-	}
+	p.overrideKey = key
+	p.override = config.QuietHoursRule{Mode: q.Mode, IntervalSeconds: q.IntervalSeconds}
 	return p
 }
 
-// earlierQuietRun 在解除暂停、缩短窗口或调低倍率时收回旧策略造成的额外等待。
-// 已到期任务交给派发器检查，未来任务只在新策略允许更早运行时调整。
+func (p SchedulePolicy) rule(key string) config.QuietHoursRule {
+	rule := p.Rules[key]
+	if key == p.overrideKey && p.override.Mode != "" && p.override.Mode != "inherit" {
+		rule = p.override
+	}
+	if rule.Mode == "" || rule.Validate() != nil {
+		return config.QuietHoursRule{Mode: config.QuietSame}
+	}
+	return rule
+}
+
+// quietInterval 在窗口结束时恢复平时节奏，同时保证两次计划之间至少相隔一个平时周期。
+func quietInterval(rule config.QuietHoursRule, base, remaining time.Duration) time.Duration {
+	if rule.Mode != config.QuietInterval {
+		return base
+	}
+	return max(base, min(time.Duration(rule.IntervalSeconds)*time.Second, remaining))
+}
+
+// earlierQuietRun 只收回旧低谷策略增加的等待，已到期任务留给派发器。
 func earlierQuietRun(old, current SchedulePolicy, key string, seconds int, next, last *time.Time, now time.Time) *time.Time {
 	if next == nil || !next.After(now) || seconds <= 0 {
 		return nil
 	}
 	active, _, oldEnd := old.QuietWindowBounds(now)
-	oldMult, paused := old.DetectorMultiplier(key)
-	if !active || oldMult == 1 || (paused && next.Before(oldEnd)) {
+	prev := old.rule(key)
+	paused := prev.Mode == config.QuietPause
+	if !active || (paused && next.Before(oldEnd)) || prev.Mode == config.QuietSame ||
+		(prev.Mode == config.QuietInterval && prev.IntervalSeconds <= seconds) {
 		return nil
 	}
 	active, _, end := current.QuietWindowBounds(now)
-	mult, stillPaused := current.DetectorMultiplier(key)
-	if active && oldMult == mult && oldEnd.Equal(end) {
-		return nil
+	rule := current.rule(key)
+	if !active {
+		rule = config.QuietHoursRule{Mode: config.QuietSame}
 	}
-	if active && !paused && !stillPaused && mult >= oldMult && !end.Before(oldEnd) {
-		return nil
-	}
-	base := time.Duration(seconds) * time.Second
+	base := time.Duration(max(seconds, MinDetectorIntervalSec)) * time.Second
 	candidate := now
-	if active && stillPaused {
+	switch {
+	case rule.Mode == config.QuietPause:
+		if !paused || !end.Before(oldEnd) {
+			return nil
+		}
 		candidate = end
-	} else if !paused {
+	case paused:
+		// 已到期后被暂停的任务可以立即恢复，刚执行过的任务仍保留基础间隔。
+		if last != nil && last.Add(base).After(now) {
+			candidate = last.Add(base)
+		}
+	default:
+		if active && rule.IntervalSeconds >= prev.IntervalSeconds && !end.Before(oldEnd) {
+			return nil
+		}
 		anchor := now
 		if last != nil && last.Before(now) {
 			anchor = last.UTC()
 		}
-		wait := base
-		if active && mult > 1 {
-			wait = max(base, time.Duration(math.Min(float64(base)*mult, float64(end.Sub(anchor)))))
-		}
-		if at := anchor.Add(wait); at.After(candidate) {
+		wait := quietInterval(rule, base, end.Sub(anchor))
+		if at := anchor.Add(wait); at.After(now) {
 			candidate = at
 		}
 	}
@@ -179,47 +190,10 @@ func (p SchedulePolicy) recentQuietWindow(now time.Time) (startUTC, endUTC time.
 	return start, at(day, p.EndMinutes), true
 }
 
-// DetectorMultiplier 返回指定检测器在低谷期应使用的倍率；paused 为 true 表示低谷期内暂停执行。
-func (p SchedulePolicy) DetectorMultiplier(detectorKey string) (mult float64, paused bool) {
-	key := strings.ToLower(strings.TrimSpace(detectorKey))
-	if len(p.DetectorMultipliers) > 0 {
-		if v, ok := p.DetectorMultipliers[key]; ok {
-			if v <= 0 {
-				return 0, true
-			}
-			if v < 1 {
-				return 1, false
-			}
-			return v, false
-		}
-	}
-	switch key {
-	case DetectorKeyLiveness:
-		if p.LivenessMultiplier < 1 {
-			return 1, false
-		}
-		return p.LivenessMultiplier, false
-	case storage.ProbeKindSpeed:
-		if p.SpeedMultiplier < 1 {
-			return 1, false
-		}
-		return p.SpeedMultiplier, false
-	default:
-		if p.HeavyMultiplier < 1 {
-			return 1, false
-		}
-		return p.HeavyMultiplier, false
-	}
-}
-
-// QuietPauseUntil 若当前处于低谷窗且指定检测器在低谷期配置为暂停（倍率 0），返回应延迟到的恢复执行时刻。
+// QuietPauseUntil 返回低谷暂停任务的恢复时刻。
 func (p SchedulePolicy) QuietPauseUntil(detectorKey string, now time.Time, base time.Duration, jitterFn func() float64) (time.Time, bool) {
 	active, _, quietEnd := p.QuietWindowBounds(now)
-	if !active {
-		return time.Time{}, false
-	}
-	_, paused := p.DetectorMultiplier(detectorKey)
-	if !paused {
+	if !active || p.rule(detectorKey).Mode != config.QuietPause {
 		return time.Time{}, false
 	}
 	next := quietEnd
@@ -302,66 +276,35 @@ func (p SchedulePolicy) ComputeNormalNextRun(
 		base = minWait
 	}
 
-	effectiveWait := base
-	quietAdjusted := false
-	var quietEnd time.Time
-	if active, _, we := p.QuietWindowBounds(nowUTC); active {
-		quietEnd = we
-		mult, paused := p.DetectorMultiplier(detectorKey)
-		if paused {
-			next := quietEnd
-			if candidate := nowUTC.Add(base); candidate.After(next) {
-				next = candidate
-			}
-			if p.shouldApplyJitter(detectorKey) {
-				spread := time.Duration(float64(base) * float64(p.JitterPct) / 100.0)
-				if spread > 10*time.Minute {
-					spread = 10 * time.Minute
-				}
-				next = next.Add(p.positiveSpread(spread, jitterFn))
-			}
-			return next
+	active, _, end := p.QuietWindowBounds(nowUTC)
+	rule := p.rule(detectorKey)
+	if active && rule.Mode == config.QuietPause {
+		next, _ := p.QuietPauseUntil(detectorKey, nowUTC, base, jitterFn)
+		if earliest := nowUTC.Add(base); earliest.After(next) {
+			return earliest
 		}
-		if mult > 1.0 {
-			quietAdjusted = true
-			// 低谷测活仍按计划锚点步进，避免每轮执行耗时累积导致趋势漏格。
-			if detectorKey == DetectorKeyLiveness && anchor != nil && !anchor.After(nowUTC) && nowUTC.Sub(*anchor) < base {
-				nowUTC = anchor.UTC()
-			}
-			// 先封顶到窗口结束再转换时长，极大倍率也不会溢出。至少保留基础间隔。
-			scaled := math.Min(float64(base)*mult, float64(quietEnd.Sub(nowUTC)))
-			effectiveWait = max(base, time.Duration(math.Round(scaled)))
-		}
+		return next
 	}
 
-	applyJitter := p.shouldApplyJitter(detectorKey)
-	if applyJitter {
-		factor := p.symmetricJitterFactor(jitterFn)
-		jittered := time.Duration(math.Round(float64(effectiveWait) * factor))
-		if jittered < minWait {
-			jittered = minWait
-		}
-		// 低谷窗口内且已触达低谷边界时，抖动后不要大幅退回低谷深处或过度拖延高峰恢复。
-		if quietAdjusted && !quietEnd.IsZero() && nowUTC.Add(jittered).After(quietEnd.Add(base)) {
-			jittered = quietEnd.Sub(nowUTC) + base/2
-			if jittered < minWait {
-				jittered = minWait
-			}
-		}
-		return nowUTC.Add(jittered)
+	fixed := active && rule.Mode == config.QuietInterval
+	jitter := p.shouldApplyJitter(detectorKey)
+	// 测活始终沿用计划锚点，避免探测耗时累积造成趋势漏格。
+	if !jitter && (!fixed || detectorKey == DetectorKeyLiveness) &&
+		anchor != nil && !anchor.After(nowUTC) && nowUTC.Sub(*anchor) < base {
+		nowUTC = anchor.UTC()
 	}
-
-	// 普通周期沿用原锚点防漂移步进。
-	nextAt := nowUTC.Add(effectiveWait)
-	if !quietAdjusted && anchor != nil && !anchor.IsZero() {
-		a := anchor.UTC()
-		if !a.After(nowUTC) && nowUTC.Sub(a) < effectiveWait {
-			if candidate := a.Add(effectiveWait); candidate.After(nowUTC) {
-				nextAt = candidate
-			}
+	wait := base
+	if fixed {
+		wait = quietInterval(rule, base, end.Sub(nowUTC))
+	}
+	if jitter {
+		wait = max(minWait, time.Duration(math.Round(float64(wait)*p.symmetricJitterFactor(jitterFn))))
+		if fixed {
+			// 抖动也必须遵守平时周期下限和恢复边界。
+			wait = max(base, min(wait, end.Sub(nowUTC)))
 		}
 	}
-	return nextAt
+	return nowUTC.Add(wait)
 }
 
 // NextSpeedRunAt 计算独立测速任务的下一次执行时刻。
@@ -372,14 +315,11 @@ func (p SchedulePolicy) NextSpeedRunAt(base time.Duration, now time.Time, jitter
 // EffectiveTrendIntervalSeconds 计算趋势条（60 格）在指定时刻应使用的有效测活间隔。
 // 当低谷期拉长了测活间隔且当前 60 格窗口覆盖到低谷时段时，按低谷间隔分桶，避免凌晨及恢复过渡期出现大面积灰格。
 func (p SchedulePolicy) EffectiveTrendIntervalSeconds(baseInterval int, now time.Time) int {
-	if baseInterval <= 0 {
+	if baseInterval <= 0 || !p.QuietEnabled {
 		return baseInterval
 	}
-	if !p.QuietEnabled {
-		return baseInterval
-	}
-	mult, paused := p.DetectorMultiplier(DetectorKeyLiveness)
-	if paused || mult <= 1.0 {
+	rule := p.rule(DetectorKeyLiveness)
+	if rule.Mode != config.QuietInterval || rule.IntervalSeconds <= baseInterval {
 		return baseInterval
 	}
 	ws, we, ok := p.recentQuietWindow(now.UTC())
@@ -390,10 +330,7 @@ func (p SchedulePolicy) EffectiveTrendIntervalSeconds(baseInterval int, now time
 	normalWindowStart := nowUTC.Add(-time.Duration(TrendBucketCount) * LivenessBucketDuration(baseInterval))
 	// 正常 60 格窗口 [normalWindowStart, nowUTC] 与最近一次低谷窗 [ws, we) 有交集时，改用低谷有效间隔。
 	if !nowUTC.Before(ws) && normalWindowStart.Before(we) {
-		scaled := int(math.Round(math.Min(float64(baseInterval)*mult, we.Sub(ws).Seconds())))
-		if scaled > baseInterval {
-			return scaled
-		}
+		return int(quietInterval(rule, LivenessBucketDuration(baseInterval), we.Sub(ws)) / time.Second)
 	}
 	return baseInterval
 }

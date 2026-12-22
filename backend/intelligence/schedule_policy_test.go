@@ -16,16 +16,19 @@ func intRef(v int) *int    { return &v }
 func TestDetectorQuietPolicyIsolation(t *testing.T) {
 	policy := BackoffPolicyFromConfig(config.IntelligenceConfig{
 		QuietHours: config.QuietHoursConfig{
-			Enabled: boolRef(true), Timezone: "UTC", Start: "01:00", End: "08:00",
-			DetectorMultipliers: map[string]float64{"liveness": 2, "speed": 0, "candy": 4},
+			Enabled: boolRef(true), Timezone: "UTC", Start: "23:00", End: "05:00",
+			Rules: map[string]config.QuietHoursRule{
+				"liveness": {Mode: "interval", IntervalSeconds: 120},
+				"speed":    {Mode: "pause"},
+				"candy":    {Mode: "interval", IntervalSeconds: 3600},
+			},
 		},
 		JitterPct: intRef(30),
 	})
-	three, one := 3.0, 1.0
 	anchor := time.Date(2026, 12, 22, 23, 15, 0, 0, time.UTC)
 	cfg := storage.ProbeDetectorConfig{
 		DetectorKey: DetectorKeyLiveness, IntervalSeconds: 60, NextRunAt: &anchor,
-		QuietHours: storage.QuietHoursOverride{Multiplier: &three, Start: "23:00", End: "05:00"},
+		QuietHours: storage.QuietHoursOverride{Mode: "interval", IntervalSeconds: 180},
 	}
 	result := &DetectorRunResult{Status: storage.IntelligenceStatusNormal}
 	next := ComputeNextSchedule(policy, &cfg, result, nil, anchor.Add(7*time.Second), func() float64 { return 1.1 })
@@ -43,7 +46,7 @@ func TestDetectorQuietPolicyIsolation(t *testing.T) {
 			t.Fatalf("跨午夜趋势间隔为 %d，期望 %d", got, test.want)
 		}
 	}
-	if got := policy.Schedule.EffectiveTrendIntervalSeconds(60, anchor); got != 60 {
+	if got := policy.Schedule.EffectiveTrendIntervalSeconds(60, anchor); got != 120 {
 		t.Fatalf("覆盖影响其他目标：%d", got)
 	}
 	now := anchor.Add(3 * time.Hour)
@@ -51,13 +54,13 @@ func TestDetectorQuietPolicyIsolation(t *testing.T) {
 		t.Fatal("测速未继承全局暂停")
 	}
 	for _, key := range []string{"speed", "candy", "pelican", "prompt_cache", "lmfpd", "custom_prompt"} {
-		p := policy.Schedule.forDetector(key, storage.QuietHoursOverride{Multiplier: &one})
+		p := policy.Schedule.forDetector(key, storage.QuietHoursOverride{Mode: "same"})
 		if got := p.ComputeNormalNextRun(key, 5*time.Minute, nil, now, noJitter); !got.Equal(now.Add(5 * time.Minute)) {
 			t.Fatalf("%s 未按原周期执行：%v", key, got)
 		}
 	}
-	if mult, _ := policy.Schedule.DetectorMultiplier("candy"); mult != 4 {
-		t.Fatal("全局倍率被目标覆盖污染")
+	if policy.Schedule.rule("candy").IntervalSeconds != 3600 {
+		t.Fatal("全局规则被目标覆盖污染")
 	}
 }
 
@@ -85,16 +88,16 @@ func TestDetectorQuietOverrideSaveDispatchAndReload(t *testing.T) {
 	now := time.Now().UTC()
 	start, end := now.Add(-time.Hour).Format("15:04"), now.Add(time.Hour).Format("15:04")
 	global := config.IntelligenceConfig{QuietHours: config.QuietHoursConfig{
-		Enabled: boolRef(true), Timezone: "UTC", Start: start, End: end, LivenessMultiplier: 2,
+		Enabled: boolRef(true), Timezone: "UTC", Start: start, End: end,
+		Rules: map[string]config.QuietHoursRule{"liveness": {Mode: "interval", IntervalSeconds: 120}},
 	}}
 	if err := svc.UpdateBackoffConfig(global); err != nil {
 		t.Fatal(err)
 	}
-	zero, bad := 0.0, 0.5
 	input := DetectorConfigInput{
 		DetectorKey: DetectorKeyLiveness, Enabled: true, ModelName: "test", IntervalSeconds: 60,
-		QuietHours:      &storage.QuietHoursOverride{Multiplier: &zero},
-		SpeedQuietHours: &storage.QuietHoursOverride{Multiplier: &zero, Start: start, End: end},
+		QuietHours:      &storage.QuietHoursOverride{Mode: "pause"},
+		SpeedQuietHours: &storage.QuietHoursOverride{Mode: "pause"},
 	}
 	save := func() storage.ProbeDetectorConfig {
 		t.Helper()
@@ -104,15 +107,20 @@ func TestDetectorQuietOverrideSaveDispatchAndReload(t *testing.T) {
 		}
 		return rows[0]
 	}
+	if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{{
+		DetectorKey: DetectorKeyCandy, SpeedQuietHours: &storage.QuietHoursOverride{},
+	}}); err == nil {
+		t.Fatal("非测活插件不应接受测速规则")
+	}
 	save()
 	input.QuietHours, input.SpeedQuietHours = nil, nil
 	row := save()
-	if row.QuietHours.Multiplier == nil || *row.QuietHours.Multiplier != 0 || row.SpeedQuietHours.Start != start {
+	if row.QuietHours.Mode != "pause" || row.SpeedQuietHours.Mode != "pause" {
 		t.Fatalf("旧客户端覆盖了原配置：%+v", row)
 	}
 	for _, invalid := range []storage.QuietHoursOverride{
-		{Multiplier: &bad}, {Start: start, End: end}, {Multiplier: &zero, Start: start},
-		{Multiplier: &zero, Start: "1:30", End: "02:30"}, {Multiplier: &zero, Start: end, End: end},
+		{Mode: "bad"}, {Mode: "interval"}, {Mode: "interval", IntervalSeconds: 59},
+		{Mode: "interval", IntervalSeconds: 9223372037},
 	} {
 		input.QuietHours = &invalid
 		if _, err := svc.SaveTargetDetectors(target.ID, []DetectorConfigInput{input}); err == nil {
@@ -133,7 +141,7 @@ func TestDetectorQuietOverrideSaveDispatchAndReload(t *testing.T) {
 	}
 	input.QuietHours = &storage.QuietHoursOverride{}
 	row = save()
-	if row.QuietHours.Multiplier != nil || row.NextRunAt.After(time.Now()) || !row.NextSpeedAt.Equal(until) {
+	if row.QuietHours.Mode != "" || row.NextRunAt.After(time.Now()) || !row.NextSpeedAt.Equal(until) {
 		t.Fatalf("恢复测活继承时应保留测速暂停：%+v", row)
 	}
 	if err := svc.UpdateBackoffConfig(config.IntelligenceConfig{}); err != nil {
@@ -143,26 +151,40 @@ func TestDetectorQuietOverrideSaveDispatchAndReload(t *testing.T) {
 	if err != nil || saved.NextSpeedAt == nil || saved.NextSpeedAt.After(time.Now()) {
 		t.Fatalf("关闭总开关后测速仍被旧排期推迟：%+v，%v", saved, err)
 	}
-	input.SpeedQuietHours = &storage.QuietHoursOverride{}
+	input.SpeedQuietHours = &storage.QuietHoursOverride{Mode: "inherit"}
 	if row = save(); row.SpeedQuietHours != (storage.QuietHoursOverride{}) {
 		t.Fatalf("测速恢复继承失败：%+v", row)
 	}
+
+	until = now.Add(2 * time.Hour)
+	if err := db.Model(&row).Updates(map[string]any{
+		"backoff_until": until, "next_run_at": until, "next_speed_at": until, "consecutive_errors": 3,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	input.QuietHours = &storage.QuietHoursOverride{Mode: "interval", IntervalSeconds: 600}
+	input.SpeedQuietHours = &storage.QuietHoursOverride{Mode: "same"}
+	row = save()
+	if row.BackoffUntil == nil || !row.BackoffUntil.Equal(until) || row.ConsecutiveErrors != 3 ||
+		!row.NextRunAt.Equal(until) || !row.NextSpeedAt.Equal(until) || row.QuietHours.IntervalSeconds != 600 {
+		t.Fatalf("修改低谷规则时破坏了故障退避：%+v", row)
+	}
 }
 
-func TestSchedulePolicyQuietHoursWindowAndMultipliers(t *testing.T) {
+func TestSchedulePolicyQuietHoursWindowAndRules(t *testing.T) {
 	shanghai := time.FixedZone("Asia/Shanghai", 8*3600)
 	cfg := config.IntelligenceConfig{
 		QuietHours: config.QuietHoursConfig{
-			Enabled:            boolRef(true),
-			Timezone:           "Asia/Shanghai",
-			Start:              "01:00",
-			End:                "09:00",
-			LivenessMultiplier: 3,
-			SpeedMultiplier:    4,
-			HeavyMultiplier:    2,
-			DetectorMultipliers: map[string]float64{
-				"candy":   4,
-				"pelican": 2,
+			Enabled:  boolRef(true),
+			Timezone: "Asia/Shanghai",
+			Start:    "01:00",
+			End:      "09:00",
+			Rules: map[string]config.QuietHoursRule{
+				"liveness":     {Mode: "interval", IntervalSeconds: 180},
+				"speed":        {Mode: "interval", IntervalSeconds: 7200},
+				"candy":        {Mode: "interval", IntervalSeconds: 3600},
+				"pelican":      {Mode: "interval", IntervalSeconds: 14400},
+				"prompt_cache": {Mode: "interval", IntervalSeconds: 7200},
 			},
 		},
 		JitterPct: intRef(0),
@@ -177,17 +199,17 @@ func TestSchedulePolicyQuietHoursWindowAndMultipliers(t *testing.T) {
 		IntervalSeconds: 7200,
 	}, resOK, nil, peakNow, noJitter)
 	if !dPeak.NextRunAt.Equal(peakNow.UTC().Add(2 * time.Hour)) {
-		t.Fatalf("peak pelican expected +2h, got %v", dPeak.NextRunAt.Sub(peakNow.UTC()))
+		t.Fatalf("高峰画鹈鹕预期间隔 2 小时，实际 %v", dPeak.NextRunAt.Sub(peakNow.UTC()))
 	}
 
-	// 低谷期（北京时间 02:00）：按分类/检测器覆盖倍率放大。
+	// 低谷期（北京时间 02:00）：按检测器指定的周期运行。
 	valleyNow := time.Date(2026, 12, 22, 2, 0, 0, 0, shanghai)
 	dLive := ComputeNextSchedule(policy, &storage.ProbeDetectorConfig{
 		DetectorKey:     DetectorKeyLiveness,
 		IntervalSeconds: 60,
 	}, resOK, nil, valleyNow, noJitter)
 	if !dLive.NextRunAt.Equal(valleyNow.UTC().Add(180 * time.Second)) {
-		t.Fatalf("valley liveness expected +180s, got %v", dLive.NextRunAt.Sub(valleyNow.UTC()))
+		t.Fatalf("低谷测活预期间隔 180 秒，实际 %v", dLive.NextRunAt.Sub(valleyNow.UTC()))
 	}
 
 	dCandy := ComputeNextSchedule(policy, &storage.ProbeDetectorConfig{
@@ -195,7 +217,7 @@ func TestSchedulePolicyQuietHoursWindowAndMultipliers(t *testing.T) {
 		IntervalSeconds: 900,
 	}, resOK, nil, valleyNow, noJitter)
 	if !dCandy.NextRunAt.Equal(valleyNow.UTC().Add(60 * time.Minute)) {
-		t.Fatalf("valley candy expected +60m (4x), got %v", dCandy.NextRunAt.Sub(valleyNow.UTC()))
+		t.Fatalf("低谷智力题预期间隔 60 分钟，实际 %v", dCandy.NextRunAt.Sub(valleyNow.UTC()))
 	}
 
 	dPelican := ComputeNextSchedule(policy, &storage.ProbeDetectorConfig{
@@ -203,7 +225,7 @@ func TestSchedulePolicyQuietHoursWindowAndMultipliers(t *testing.T) {
 		IntervalSeconds: 7200,
 	}, resOK, nil, valleyNow, noJitter)
 	if !dPelican.NextRunAt.Equal(valleyNow.UTC().Add(4 * time.Hour)) {
-		t.Fatalf("valley pelican expected +4h (2x), got %v", dPelican.NextRunAt.Sub(valleyNow.UTC()))
+		t.Fatalf("低谷画鹈鹕预期间隔 4 小时，实际 %v", dPelican.NextRunAt.Sub(valleyNow.UTC()))
 	}
 
 	dCache := ComputeNextSchedule(policy, &storage.ProbeDetectorConfig{
@@ -211,12 +233,12 @@ func TestSchedulePolicyQuietHoursWindowAndMultipliers(t *testing.T) {
 		IntervalSeconds: 3600,
 	}, resOK, nil, valleyNow, noJitter)
 	if !dCache.NextRunAt.Equal(valleyNow.UTC().Add(2 * time.Hour)) {
-		t.Fatalf("valley prompt_cache expected +2h (heavyMultiplier 2x), got %v", dCache.NextRunAt.Sub(valleyNow.UTC()))
+		t.Fatalf("低谷缓存预期间隔 2 小时，实际 %v", dCache.NextRunAt.Sub(valleyNow.UTC()))
 	}
 
 	speedNext := policy.Schedule.NextSpeedRunAt(30*time.Minute, valleyNow, noJitter)
 	if !speedNext.Equal(valleyNow.UTC().Add(2 * time.Hour)) {
-		t.Fatalf("valley speed expected +2h (4x), got %v", speedNext.Sub(valleyNow.UTC()))
+		t.Fatalf("低谷测速预期间隔 2 小时，实际 %v", speedNext.Sub(valleyNow.UTC()))
 	}
 
 	// 低谷边界封顶：07:30 跑完 2h pelican（低谷 4h 会落到 11:30），应封顶到 max(09:00, 07:30+2h)=09:30。
@@ -233,6 +255,7 @@ func TestSchedulePolicyQuietHoursWindowAndMultipliers(t *testing.T) {
 	// 06:30 跑完 1h candy（低谷 4h 会落到 10:30），应封顶到低谷结束时刻 09:00。
 	earlyNearEnd := time.Date(2026, 12, 22, 6, 30, 0, 0, shanghai)
 	dEarlyCap := ComputeNextSchedule(policy, &storage.ProbeDetectorConfig{
+		QuietHours:      storage.QuietHoursOverride{Mode: "interval", IntervalSeconds: 14400},
 		DetectorKey:     DetectorKeyCandy,
 		IntervalSeconds: 3600,
 	}, resOK, nil, earlyNearEnd, noJitter)
@@ -250,8 +273,8 @@ func TestSchedulePolicyCrossMidnightAndQuietPause(t *testing.T) {
 			Timezone: "Asia/Shanghai",
 			Start:    "23:00",
 			End:      "07:00",
-			DetectorMultipliers: map[string]float64{
-				"pelican": 0, // 低谷暂停
+			Rules: map[string]config.QuietHoursRule{
+				"pelican": {Mode: "pause"},
 			},
 		},
 		JitterPct: intRef(10),
@@ -322,11 +345,11 @@ func TestSchedulePolicyEffectiveTrendIntervalSmoothTransition(t *testing.T) {
 	shanghai := time.FixedZone("Asia/Shanghai", 8*3600)
 	sp := SchedulePolicyFromConfig(config.IntelligenceConfig{
 		QuietHours: config.QuietHoursConfig{
-			Enabled:            boolRef(true),
-			Timezone:           "Asia/Shanghai",
-			Start:              "01:00",
-			End:                "09:00",
-			LivenessMultiplier: 3,
+			Enabled:  boolRef(true),
+			Timezone: "Asia/Shanghai",
+			Start:    "01:00",
+			End:      "09:00",
+			Rules:    map[string]config.QuietHoursRule{"liveness": {Mode: "interval", IntervalSeconds: 180}},
 		},
 	})
 
@@ -342,4 +365,79 @@ func TestSchedulePolicyEffectiveTrendIntervalSmoothTransition(t *testing.T) {
 	if got := sp.EffectiveTrendIntervalSeconds(60, time.Date(2026, 12, 22, 10, 5, 0, 0, shanghai)); got != 60 {
 		t.Fatalf("10:05 peak expected 60s, got %d", got)
 	}
+}
+
+func TestQuietFixedIntervalBounds(t *testing.T) {
+	p := SchedulePolicyFromConfig(config.IntelligenceConfig{
+		QuietHours: config.QuietHoursConfig{Enabled: boolRef(true), Timezone: "UTC"},
+		JitterPct:  intRef(30),
+	})
+	now := time.Date(2026, 12, 22, 3, 0, 0, 0, time.UTC)
+	for _, key := range []string{"speed", "candy", "liveness"} {
+		for _, seconds := range []int{60, 3600, 3660, 9223372036} {
+			local := p.forDetector(key, storage.QuietHoursOverride{Mode: "interval", IntervalSeconds: seconds})
+			for _, factor := range []float64{0.9, 1, 1.1} {
+				at := local.ComputeNormalNextRun(key, time.Hour, nil, now, func() float64 { return factor })
+				if seconds == 9223372036 && factor >= 1 && !at.Equal(now.Add(6*time.Hour)) {
+					t.Fatalf("%s 超长周期未在低谷结束时恢复：%v", key, at)
+				}
+				if at.Before(now.Add(time.Hour)) || at.After(now.Add(6*time.Hour)) {
+					t.Fatalf("%s 固定周期越过下限或低谷边界：%v", key, at)
+				}
+			}
+			if key == "liveness" && local.EffectiveTrendIntervalSeconds(3600, now) != min(max(3600, seconds), 28800) {
+				t.Fatalf("趋势分桶未采用实际周期：%d", seconds)
+			}
+		}
+	}
+	if got := p.ComputeNormalNextRun("custom_prompt", time.Hour, nil, now, noJitter); !got.Equal(now.Add(time.Hour)) {
+		t.Fatalf("未配置规则时应保持原周期：%v", got)
+	}
+}
+
+func TestRefreshQuietSchedulesPreservesBackoff(t *testing.T) {
+	db := openIntelTestDB(t)
+	svc := NewService(db, nil, nil, nil, nil)
+	now := time.Date(2026, 12, 22, 3, 0, 0, 0, time.UTC)
+	last, next := now.Add(-time.Minute), now.Add(3*time.Hour)
+	policy := func(seconds int) SchedulePolicy {
+		return SchedulePolicyFromConfig(config.IntelligenceConfig{QuietHours: config.QuietHoursConfig{
+			Enabled: boolRef(true), Timezone: "UTC",
+			Rules: map[string]config.QuietHoursRule{
+				"liveness": {Mode: "interval", IntervalSeconds: seconds},
+				"speed":    {Mode: "interval", IntervalSeconds: seconds},
+			},
+		}})
+	}
+	for id := uint(1); id <= 2; id++ {
+		row := storage.ProbeDetectorConfig{TargetID: id, DetectorKey: "liveness", Enabled: true,
+			IntervalSeconds: 60, LastRunAt: &last, NextRunAt: &next, NextSpeedAt: &next}
+		if id == 2 {
+			row.BackoffUntil = &next
+		}
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := svc.refreshQuietSchedules(policy(14400), policy(1800), now); err != nil {
+		t.Fatal(err)
+	}
+	check := func(id uint, live, speed time.Time) {
+		t.Helper()
+		row, err := svc.Configs.Find(id, "liveness")
+		if err != nil || row.NextRunAt == nil || row.NextSpeedAt == nil || !row.NextRunAt.Equal(live) || !row.NextSpeedAt.Equal(speed) {
+			t.Fatalf("目标 %d 排期错误：%+v，%v", id, row, err)
+		}
+	}
+	check(1, last.Add(30*time.Minute), now.Add(30*time.Minute))
+	check(2, next, next)
+	if err := svc.refreshQuietSchedules(policy(1800), policy(14400), now); err != nil {
+		t.Fatal(err)
+	}
+	check(1, last.Add(30*time.Minute), now.Add(30*time.Minute))
+	if err := svc.refreshQuietSchedules(policy(1800), SchedulePolicy{}, now); err != nil {
+		t.Fatal(err)
+	}
+	check(1, now, now.Add(15*time.Minute))
+	check(2, next, next)
 }

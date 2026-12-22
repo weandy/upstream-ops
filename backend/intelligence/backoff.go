@@ -45,7 +45,7 @@ type BackoffDecision struct {
 	BackoffUntil      *time.Time
 }
 
-// defaultJitterFactor 返回 [0.9, 1.1] 区间的均匀抖动倍率，防多目标同秒惊群。
+// defaultJitterFactor 返回 [0.9, 1.1] 区间的均匀随机因子，防多目标同秒惊群。
 func defaultJitterFactor() float64 {
 	return 0.9 + rand.Float64()*0.2
 }

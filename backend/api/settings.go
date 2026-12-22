@@ -95,13 +95,13 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 	// 在原监测配置上解码增量字段。映射单独处理，省略时保留，显式传空对象时清空。
 	var in settingsConfigInput
 	in.Intelligence = cfg.Intelligence
-	in.Intelligence.QuietHours.DetectorMultipliers = nil
+	in.Intelligence.QuietHours.Rules = nil
 	if err := c.ShouldBindJSON(&in); err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
-	if in.Intelligence.QuietHours.DetectorMultipliers == nil {
-		in.Intelligence.QuietHours.DetectorMultipliers = cfg.Intelligence.QuietHours.DetectorMultipliers
+	if in.Intelligence.QuietHours.Rules == nil {
+		in.Intelligence.QuietHours.Rules = cfg.Intelligence.QuietHours.Rules
 	}
 	if err := in.Intelligence.ValidateSchedule(); err != nil {
 		fail(c, http.StatusBadRequest, err)

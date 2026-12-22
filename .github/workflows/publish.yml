@@ -1,21 +1,19 @@
 name: Publish Docker Image
 
 # 触发：
-#   - 推送到 main 分支             → 发 :edge 跟踪标签
 #   - 推送形如 v0.0.1 的 git tag    → 发 :v0.0.1 + :0.0 + :latest
-#   - 手动触发                      → 可填自定义 tag
+#   - 手动触发（workflow_dispatch） → 可填自定义 tag（如 edge）
 #
+# 说明：日常 push 到 main 不再自动编译多架构 Docker 镜像，避免高频重编译消耗 Actions 算力。
 # 所有构建都附带一个 :sha-xxxxxxx 短 hash tag，方便回滚到任意 commit。
 on:
   push:
-    branches:
-      - main
     tags:
       - 'v*.*.*'
   workflow_dispatch:
     inputs:
       tag:
-        description: '额外推送的镜像 tag（可选，如 dev-test）'
+        description: '额外推送的镜像 tag（可选，如 edge 或 dev-test）'
         required: false
         default: ''
 
